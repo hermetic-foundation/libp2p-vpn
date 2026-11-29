@@ -41,6 +41,7 @@ pub(super) struct ControlQuery {
 struct PendingQuery {
     peer: PeerId,
     control: Option<ControlQuery>,
+    round_deadline: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -188,6 +189,14 @@ impl RecoveryQueries {
         }
     }
 
+    pub(super) fn limit_data_deadline(&mut self, query: QueryId, deadline: Instant) {
+        if let Some(owner) = self.queries.get_mut(&query)
+            && owner.control.is_none()
+        {
+            owner.round_deadline = Some(deadline);
+        }
+    }
+
     /// Observe exact DATA ownership without treating scoped control as DATA.
     #[cfg(test)]
     pub(super) fn owns_data_query(&self, peer: PeerId, query: &QueryId) -> bool {
@@ -232,6 +241,7 @@ impl RecoveryQueries {
                         scope,
                         expires_at: scope.deadline.min(now + CONTROL_QUERY_TIMEOUT),
                     }),
+                    round_deadline: None,
                 },
             )],
             now,
@@ -428,6 +438,7 @@ impl RecoveryQueries {
                     PendingQuery {
                         peer,
                         control: None,
+                        round_deadline: None,
                     },
                 )
             }),
@@ -487,6 +498,7 @@ impl RecoveryQueries {
             .iter()
             .filter_map(|(query, owner)| {
                 (expired_peers.contains(&owner.peer)
+                    || owner.round_deadline.is_some_and(|deadline| now >= deadline)
                     || owner
                         .control
                         .is_some_and(|control| now >= control.expires_at))

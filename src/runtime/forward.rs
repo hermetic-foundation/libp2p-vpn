@@ -516,7 +516,23 @@ impl Forwarder {
         queues: &mut PeerQueues,
         packet: Vec<u8>,
     ) -> Result<(), ForwardError> {
-        let packet = self.prepare_tun_packet(packet)?;
+        self.enqueue_tun_packet_with_recovery(queues, packet, |_| false)
+    }
+
+    pub(crate) fn enqueue_tun_packet_with_recovery(
+        &mut self,
+        queues: &mut PeerQueues,
+        packet: Vec<u8>,
+        retain_first: impl FnOnce(Libp2pPeerId) -> bool,
+    ) -> Result<(), ForwardError> {
+        let mut packet = self.prepare_tun_packet(packet)?;
+        if queues.peer_stats(packet.peer()).queued_packets == 0
+            && self
+                .transport_peer_for_overlay(packet.peer())
+                .is_some_and(retain_first)
+        {
+            packet.retain_for_first_wake();
+        }
         Ok(queues.enqueue(packet)?)
     }
 

@@ -14,6 +14,41 @@ fn capabilities() -> ControlCapabilities {
     ControlCapabilities::local("lab", None, 1280)
 }
 
+#[tokio::test]
+async fn managed_publication_never_dials_a_member_and_distinguishes_real_updates() {
+    let (mut node, forwarder, peer) = fixture();
+    let mut syncs = MembershipRecordSyncs {
+        member_recovery_owned_by_runner: true,
+        ..MembershipRecordSyncs::default()
+    };
+    let mut local = capabilities();
+    let now = Instant::now();
+    let metrics = RuntimeMetrics::default();
+    syncs.queue_capabilities(local.clone(), &forwarder);
+    local.direct_address_candidates = vec!["/ip4/192.0.2.1/tcp/4001".into()];
+    syncs.queue_capabilities(local.clone(), &forwarder);
+    assert!(!syncs.member_control_work(peer, now));
+
+    local.membership_records_snapshot = Some("new-snapshot".into());
+    syncs.queue_capabilities(local.clone(), &forwarder);
+    assert!(syncs.member_control_work(peer, now));
+    syncs.drive_capabilities(&mut node.swarm, &forwarder, &metrics, now);
+    syncs.drive_capabilities(
+        &mut node.swarm,
+        &forwarder,
+        &metrics,
+        now + PEER_RECOVERY_LAN_FIRST_GRACE,
+    );
+    assert!(syncs.pending.is_empty());
+    assert!(!node.swarm.behaviour().control.has_pending_requests(&peer));
+
+    syncs.acknowledge_capabilities(current_ticket(&syncs, peer, now), &forwarder, true, now);
+    assert!(!syncs.member_control_work(peer, now));
+    syncs.control_connection_available(peer, ConnectionId::new_unchecked(101));
+    syncs.queue_capabilities(local, &forwarder);
+    assert!(!syncs.member_control_work(peer, now));
+}
+
 fn current_ticket(
     syncs: &MembershipRecordSyncs,
     peer: Libp2pPeerId,

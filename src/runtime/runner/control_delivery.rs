@@ -67,6 +67,7 @@ struct Round {
 pub(super) struct Recipient {
     acknowledged: u64,
     packet_acknowledged: u64,
+    last_delivered: u64,
     exhausted: bool,
     retry_at: Option<Instant>,
     last_connection: Option<ConnectionId>,
@@ -78,6 +79,7 @@ pub(super) struct CapabilityPublication {
     current: Option<ControlCapabilities>,
     generation: u64,
     packet_generation: u64,
+    member_update: Option<(u64, Instant)>,
     exhausted: bool,
     pub peers: HashMap<Libp2pPeerId, Recipient>,
     rounds: HashMap<Libp2pPeerId, Round>,
@@ -117,6 +119,16 @@ fn same_packet_capabilities(left: &ControlCapabilities, right: &ControlCapabilit
             == right.owned_quic_packet_plane_certificate_der
 }
 
+fn same_member_state(left: &ControlCapabilities, right: &ControlCapabilities) -> bool {
+    left.membership_tag == right.membership_tag
+        && left.advertised_routes == right.advertised_routes
+        && left.member_records == right.member_records
+        && left.hostname_records == right.hostname_records
+        && left.membership_records_snapshot == right.membership_records_snapshot
+        && left.checkpoint == right.checkpoint
+        && left.checkpoint_hostname_inventory == right.checkpoint_hostname_inventory
+}
+
 impl CapabilityPublication {
     fn observe(&mut self, current: ControlCapabilities, forwarder: &Forwarder) {
         if self.exhausted {
@@ -134,6 +146,13 @@ impl CapabilityPublication {
                 .is_none_or(|previous| !same_packet_capabilities(previous, &current))
             {
                 self.packet_generation = next;
+            }
+            if self
+                .current
+                .as_ref()
+                .is_some_and(|previous| !same_member_state(previous, &current))
+            {
+                self.member_update = Some((next, Instant::now() + DELIVERY_WINDOW));
             }
             self.current = Some(current);
             self.generation = next;
@@ -161,6 +180,19 @@ impl CapabilityPublication {
 }
 
 impl MembershipRecordSyncs {
+    pub(super) fn member_control_work(&self, peer: Libp2pPeerId, now: Instant) -> bool {
+        self.capabilities
+            .member_update
+            .is_some_and(|(revision, deadline)| {
+                now < deadline
+                    && self
+                        .capabilities
+                        .peers
+                        .get(&peer)
+                        .is_some_and(|recipient| recipient.last_delivered < revision)
+            })
+    }
+
     pub(super) fn packet_capabilities_acknowledged(
         &self,
         peer: Libp2pPeerId,
@@ -475,6 +507,22 @@ impl MembershipRecordSyncs {
                 continue;
             }
             let connected = swarm.behaviour().control.is_connected(&peer);
+            let managed_member = self.member_recovery_owned_by_runner
+                && forwarder.is_configured_transport_peer(peer);
+            let control = &swarm.behaviour().control;
+            let preferred = recipient
+                .last_connection
+                .filter(|binding| control.connection_outbound_enabled(&peer, *binding));
+            let pinned = if managed_member {
+                let Some(binding) =
+                    preferred.or_else(|| control.enabled_outbound_connection(&peer))
+                else {
+                    continue;
+                };
+                Some(binding)
+            } else {
+                preferred
+            };
             let recipient = self.capabilities.peers.get_mut(&peer).unwrap();
             let round = self
                 .capabilities
@@ -503,14 +551,12 @@ impl MembershipRecordSyncs {
             let request =
                 ControlRequest::Capabilities(self.capabilities.current.as_ref().unwrap().clone());
             let control = &mut swarm.behaviour_mut().control;
-            let pinned = recipient
-                .last_connection
-                .filter(|binding| control.connection_outbound_enabled(&peer, *binding));
             let (id, cancellation, connection) = match pinned {
                 Some(binding) => match control
                     .send_request_on_connection_cancellable(&peer, binding, request, deadline)
                 {
                     Ok((id, cancellation)) => (id, cancellation, pinned),
+                    Err(_) if managed_member => continue,
                     Err(request) => {
                         let (id, cancellation) =
                             control.send_request_cancellable(&peer, request, deadline);
@@ -647,6 +693,7 @@ impl MembershipRecordSyncs {
         {
             recipient.acknowledged = ticket.generation;
             recipient.packet_acknowledged = self.capabilities.packet_generation;
+            recipient.last_delivered = ticket.generation;
             self.capabilities.rounds.remove(&ticket.peer);
             recipient.retry_at = None;
         }
@@ -685,6 +732,8 @@ pub(super) fn drive(
             || now >= round.lan_until
             || now >= round.deadline
             || !forwarder.authorizes_control_capabilities(*peer)
+            || (syncs.member_recovery_owned_by_runner
+                && forwarder.is_configured_transport_peer(*peer))
             || node.swarm.is_connected(peer)
         {
             continue;

@@ -7,7 +7,7 @@ use super::{
 /// Ages and relative deadlines are floored milliseconds; absent/due is zero.
 /// Cooldown counts include only future deadlines, never retained idle entries.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct ApplicationRecoverySnapshot([(&'static str, u64); 33]);
+pub(super) struct ApplicationRecoverySnapshot([(&'static str, u64); 36]);
 
 impl ApplicationRecoverySnapshot {
     pub(super) fn capture(
@@ -124,6 +124,26 @@ impl ApplicationRecoverySnapshot {
                         .map(|attempt| attempt.last_attempt),
                     now,
                 ),
+            ),
+            (
+                "member_recovery_rounds_searching",
+                discovered
+                    .member_rounds
+                    .values()
+                    .filter(|round| round.searching_at(now))
+                    .count() as u64,
+            ),
+            (
+                "member_recovery_rounds_idle",
+                discovered
+                    .member_rounds
+                    .values()
+                    .filter(|round| round.awaiting_demand())
+                    .count() as u64,
+            ),
+            (
+                "member_recovery_candidates_admitted",
+                discovered.member_recovery_candidates_admitted,
             ),
             (
                 "public_discovery_suppressed",
@@ -308,7 +328,10 @@ mod tests {
         let mut lines = vec!["existing_field 42".to_owned()];
         filled.extend_lines(&mut lines);
         assert_eq!(lines[0], "existing_field 42");
-        assert_eq!(lines.len(), 34);
+        assert_eq!(lines.len(), 37);
+        assert_eq!(value(&filled, "member_recovery_rounds_searching"), 0);
+        assert_eq!(value(&filled, "member_recovery_rounds_idle"), 0);
+        assert_eq!(value(&filled, "member_recovery_candidates_admitted"), 0);
         let mut keys = std::collections::HashSet::new();
         for line in &lines[1..] {
             let (key, value) = line.split_once(' ').unwrap();

@@ -148,6 +148,8 @@ pub(super) fn drive(
             || now >= round.deadline
             || node.swarm.behaviour().control.is_connected(peer)
             || !forwarder.authorizes_control_capabilities(*peer)
+            || (syncs.member_recovery_owned_by_runner
+                && forwarder.is_configured_transport_peer(*peer))
             || discovered.lan_first_recovery_active(*peer, now)
         {
             continue;

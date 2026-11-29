@@ -193,6 +193,7 @@ mod dormant_paths;
 mod idle_infrastructure;
 mod incoming_anchor;
 mod incoming_recovery;
+mod peer_recovery;
 mod quiet_discovery;
 mod recovery_snapshot;
 use recovery_snapshot::ApplicationRecoverySnapshot;
@@ -842,6 +843,7 @@ struct MembershipRecordSyncs {
     capabilities: CapabilityPublication,
     history: MembershipSyncHistory,
     checked_policy_revision: Option<(u64, u64)>,
+    member_recovery_owned_by_runner: bool,
 }
 
 impl MembershipRecordSyncs {
@@ -1417,7 +1419,7 @@ where
         effective_bootstrap_peers.clone()
     };
     let mut connection_epochs = ConnectionEpochs::default();
-    let mut node = crate::runtime::p2p::build_node_with_dial_observer(
+    let mut node = crate::runtime::p2p::build_node_with_startup_members(
         &HostConfig {
             identity,
             network_name: config.network.name.clone(),
@@ -1435,6 +1437,7 @@ where
             resources: config.resources,
             discovery: config.network.discovery.clone(),
         },
+        crate::runtime::p2p::StartupMemberDials::RunnerOwned,
         |connection_id| connection_epochs.record_started(connection_id),
     )?;
     node.bootstrap_peer_addresses = effective_bootstrap_peers;
@@ -1904,7 +1907,10 @@ where
         PeerRateLimiters::new(resources.pairing_request_rate_limit());
     let mut membership_page_rate_limiters =
         PeerRateLimiters::new(MEMBERSHIP_PAGE_REQUESTS_PER_SECOND);
-    let mut membership_record_syncs = MembershipRecordSyncs::default();
+    let mut membership_record_syncs = MembershipRecordSyncs {
+        member_recovery_owned_by_runner: true,
+        ..MembershipRecordSyncs::default()
+    };
     let mut pairing_handshake_rate_limiter = GlobalRateLimiter::new(
         resources
             .pairing_request_rate_limit()
@@ -2346,6 +2352,13 @@ where
                 &mut queue_runtime.discovered_peer_addresses,
                 &mut node.swarm.behaviour_mut().kad,
             );
+            queue_runtime
+                .discovered_peer_addresses
+                .add_authorized_member_rounds(
+                    &forwarder,
+                    now,
+                    public_discovery_holdoff_until.filter(|_| node.discovery.kademlia),
+                );
             reconcile_packet_cache_authorization(
                 &forwarder,
                 &mut queues,
@@ -2618,9 +2631,17 @@ where
                 match event {
                     RuntimeDataEvent::Tun(Some(packet)) => {
                         processed_runtime_data = true;
-                        if let Err(error) = forwarder.enqueue_tun_packet(&mut queues, packet) {
+                        let members = &queue_runtime.discovered_peer_addresses.member_rounds;
+                        let mut wakes_member = false;
+                        if let Err(error) = forwarder.enqueue_tun_packet_with_recovery(&mut queues, packet, |peer| {
+                            wakes_member = members.get(&peer).is_some_and(peer_recovery::PeerRecovery::awaiting_demand);
+                            wakes_member
+                        }) {
                             metrics.record_outbound_drop(outbound_drop_reason(&error));
                             eprintln!("dropping outbound packet: {error:?}");
+                        } else if wakes_member {
+                            queue_runtime.last_blocked_queue_redial = None;
+                            timers.redial.reset_immediately();
                         }
                         drain_runtime_outbound_queue(RuntimeOutboundDrain {
                             connection_epochs: &mut connection_epochs,
@@ -2806,6 +2827,34 @@ where
                     holdoff_until: public_discovery_holdoff_until,
                     metrics: &metrics,
                 }, Instant::now());
+                queue_runtime.discovered_peer_addresses.reconcile_member_rounds(
+                    &forwarder,
+                    Instant::now(),
+                    (!node.discovery.mdns
+                        && !node.discovery.kademlia
+                        && node.relay_peer_addresses.is_empty())
+                        .then_some(node.configured_peer_addresses.as_slice()),
+                    |peer| packet_transport_decision_with_stream(
+                        &paths,
+                        &peer_capabilities,
+                        Some(&packet_plane),
+                        packet_plane_quic.as_ref(),
+                        peer,
+                        || admitted_packet_stream(&node.swarm, &forwarder, &paths, &connection_epochs, peer),
+                    ).can_send(),
+                    |peer| queues.peer_stats(peer).queued_packets > 0
+                        || queue_runtime.packet_in_flight.has_application_work(peer)
+                        || forwarder.transport_peer_for_overlay(peer).is_some_and(|transport| {
+                            membership_record_syncs.member_control_work(transport, Instant::now())
+                        }),
+                );
+                let recovery = &mut queue_runtime.discovered_peer_addresses;
+                let cancelled = recovery.recovery_queries.cancel_data_queries(
+                    |peer| recovery.member_rounds.get(&peer)
+                        .is_none_or(|round| round.searching_at(Instant::now())),
+                    Instant::now(),
+                );
+                finish_targeted_recovery_queries(&mut node.swarm.behaviour_mut().kad, cancelled);
                 handle_redial_tick(
                     &mut node,
                     &mut connection_epochs,
@@ -7190,8 +7239,10 @@ fn handle_runtime_physical_network_change(
             let overlay = PeerId::from_libp2p(peer);
             if !context.node.swarm.is_connected(&peer)
                 && !context.forwarder.data_path_maintenance_is_paused(overlay)
-                && !context.discovered.lan_first_recovery_active(peer, now)
             {
+                if let Some(round) = context.discovered.member_rounds.get_mut(&peer) {
+                    round.path_changed(now);
+                }
                 context.discovered.finish_lan_first_recovery(peer);
                 start_peer_lan_first_recovery(
                     context.discovered,
@@ -7316,6 +7367,13 @@ fn handle_runtime_network_change(
         .reset_recovery_backoff(&mut context.node.swarm.behaviour_mut().kad);
     let recovery_started_at = Instant::now();
     for peer in context.forwarder.configured_transport_peers() {
+        if let Some(round) = context
+            .discovered_peer_addresses
+            .member_rounds
+            .get_mut(&peer)
+        {
+            *round = peer_recovery::PeerRecovery::start(recovery_started_at);
+        }
         start_peer_lan_first_recovery(
             context.discovered_peer_addresses,
             peer,
@@ -8965,12 +9023,14 @@ fn query_configured_peer_recovery_discovery(
     recovery_state: &mut DiscoveredPeerAddresses,
     metrics: &RuntimeMetrics,
 ) {
-    for peer in configured_peer_recovery_discovery_targets(
+    let mut peers = configured_peer_recovery_discovery_targets(
         *swarm.local_peer_id(),
         configured_peers,
         |candidate| redial_connection_state(paths, *candidate, swarm.is_connected(candidate)),
-    ) {
-        query_configured_peer_recovery_discovery_for_peer(
+    );
+    recovery_state.order_member_queries(&mut peers);
+    for peer in peers {
+        if query_configured_peer_recovery_discovery_for_peer(
             swarm,
             network_name,
             membership_tag,
@@ -8979,7 +9039,10 @@ fn query_configured_peer_recovery_discovery(
             recovery_state,
             metrics,
             "periodic",
-        );
+        ) {
+            recovery_state.last_member_query = Some(peer);
+            break;
+        }
     }
 }
 
@@ -9060,6 +9123,14 @@ fn query_configured_peer_recovery_discovery_for_peer(
             .record_public_data(peer, query, lookup, now);
     } else {
         recovery_state.record_recovery_discovery_queries(peer, [query], now);
+    }
+    if let Some(round) = recovery_state.member_rounds.get_mut(&peer) {
+        round.record_lookup(now);
+        if let Some(deadline) = round.lookup_deadline(now) {
+            recovery_state
+                .recovery_queries
+                .limit_data_deadline(query, deadline);
+        }
     }
     metrics.record_kademlia_provider_lookup();
     log_runtime_event(
@@ -10133,13 +10204,7 @@ fn redial_known_addresses(
                         &local_networks,
                     )
             })
-            .filter(|address| {
-                discovered_address_state.should_attempt_recovery_dial_at(peer, address, now)
-            })
             .collect::<Vec<_>>();
-        if ready_addresses.is_empty() {
-            continue;
-        }
         if overlay_peers.contains(&peer) {
             sort_peer_recovery_dial_addresses(
                 &mut ready_addresses,
@@ -10147,6 +10212,15 @@ fn redial_known_addresses(
                 configured_peer_addresses,
                 &local_networks,
             );
+        }
+        let ready_addresses = discovered_address_state.admit_recovery_addresses(
+            peer,
+            ready_addresses,
+            &local_networks,
+            now,
+        );
+        if ready_addresses.is_empty() {
+            continue;
         }
         metrics.record_redial_attempt();
         let condition = if overlay_peers.contains(&peer) {
@@ -10172,7 +10246,12 @@ fn redial_known_addresses(
             connection_epochs.dial(swarm, options)
         };
         if let Err(error) = result {
-            if matches!(error, DialError::DialPeerConditionFalse(_)) {
+            if discovered_address_state.recovery_dial_deferred(peer, &error) {
+                discovered_address_state.release_unstarted_member_dials(
+                    peer,
+                    &ready_addresses,
+                    now,
+                );
                 metrics.record_redial_skipped_connected();
                 continue;
             }
@@ -11570,10 +11649,9 @@ fn dial_relay_ready_configured_peers(
                         &[],
                     )
             })
-            .filter(|address| {
-                discovered_peer_addresses.should_attempt_recovery_dial_at(peer, address, now)
-            })
             .collect::<Vec<_>>();
+        let ready_addresses =
+            discovered_peer_addresses.admit_recovery_addresses(peer, ready_addresses, &[], now);
         if ready_addresses.is_empty() {
             continue;
         }
@@ -11595,7 +11673,12 @@ fn dial_relay_ready_configured_peers(
             ready_addresses.iter().cloned(),
             PeerCondition::NotDialing,
         ) {
-            if matches!(error, DialError::DialPeerConditionFalse(_)) {
+            if discovered_peer_addresses.recovery_dial_deferred(peer, &error) {
+                discovered_peer_addresses.release_unstarted_member_dials(
+                    peer,
+                    &ready_addresses,
+                    now,
+                );
                 metrics.record_redial_skipped_connected();
                 continue;
             }
@@ -11731,19 +11814,22 @@ fn redial_selected_addresses(
                         &local_networks,
                     )
             })
-            .filter(|address| {
-                discovered_address_state.should_attempt_recovery_dial_at(peer, address, now)
-            })
             .collect::<Vec<_>>();
-        if ready_addresses.is_empty() {
-            continue;
-        }
         sort_peer_recovery_dial_addresses(
             &mut ready_addresses,
             peer,
             configured_peer_addresses,
             &local_networks,
         );
+        let ready_addresses = discovered_address_state.admit_recovery_addresses(
+            peer,
+            ready_addresses,
+            &local_networks,
+            now,
+        );
+        if ready_addresses.is_empty() {
+            continue;
+        }
         metrics.record_redial_attempt();
         if let Err(error) = dial_known_peer_addresses(
             swarm,
@@ -11752,7 +11838,12 @@ fn redial_selected_addresses(
             ready_addresses.iter().cloned(),
             PeerCondition::NotDialing,
         ) {
-            if matches!(error, DialError::DialPeerConditionFalse(_)) {
+            if discovered_address_state.recovery_dial_deferred(peer, &error) {
+                discovered_address_state.release_unstarted_member_dials(
+                    peer,
+                    &ready_addresses,
+                    now,
+                );
                 metrics.record_redial_skipped_connected();
                 continue;
             }
@@ -11810,17 +11901,22 @@ fn redial_packet_plane_recovery_addresses(
                 &local_networks,
             )
     })
-    .filter(|address| discovered_peer_addresses.should_attempt_recovery_dial_at(peer, address, now))
     .collect::<Vec<_>>();
-    if ready_addresses.is_empty() {
-        return;
-    }
     sort_peer_recovery_dial_addresses(
         &mut ready_addresses,
         peer,
         configured_peer_addresses,
         &local_networks,
     );
+    let ready_addresses = discovered_peer_addresses.admit_recovery_addresses(
+        peer,
+        ready_addresses,
+        &local_networks,
+        now,
+    );
+    if ready_addresses.is_empty() {
+        return;
+    }
     metrics.record_packet_plane_path_recovery_dial_attempt();
     if let Err(error) = dial_known_peer_addresses(
         swarm,
@@ -11829,7 +11925,8 @@ fn redial_packet_plane_recovery_addresses(
         ready_addresses.iter().cloned(),
         PeerCondition::NotDialing,
     ) {
-        if matches!(error, DialError::DialPeerConditionFalse(_)) {
+        if discovered_peer_addresses.recovery_dial_deferred(peer, &error) {
+            discovered_peer_addresses.release_unstarted_member_dials(peer, &ready_addresses, now);
             return;
         }
         for address in &ready_addresses {
@@ -12218,6 +12315,9 @@ struct DiscoveredPeerAddresses {
     recovery_queries: RecoveryQueries,
     offline: quiet_discovery::OfflineGate,
     lan_first_recovery_until: HashMap<Libp2pPeerId, Instant>,
+    member_rounds: HashMap<Libp2pPeerId, peer_recovery::PeerRecovery<Multiaddr>>,
+    member_recovery_candidates_admitted: u64,
+    last_member_query: Option<Libp2pPeerId>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -12228,6 +12328,7 @@ struct DiscoveredPeerAddress {
     last_seen: Instant,
     failure_count: u8,
     quarantined_until: Option<Instant>,
+    observed_on_lan: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -12331,12 +12432,86 @@ fn record_public_discovery_address_rejected(
 }
 
 impl DiscoveredPeerAddresses {
+    fn add_authorized_member_rounds(
+        &mut self,
+        forwarder: &Forwarder,
+        now: Instant,
+        discovery_after: Option<Instant>,
+    ) {
+        for peer in forwarder.configured_transport_peers() {
+            self.member_rounds.entry(peer).or_insert_with(|| {
+                peer_recovery::PeerRecovery::start_with_discovery_after(
+                    now,
+                    discovery_after.unwrap_or(now),
+                )
+            });
+        }
+    }
+
+    fn reconcile_member_rounds(
+        &mut self,
+        forwarder: &Forwarder,
+        now: Instant,
+        static_routes: Option<&[(Libp2pPeerId, Multiaddr)]>,
+        mut usable_path: impl FnMut(PeerId) -> bool,
+        mut application_work: impl FnMut(PeerId) -> bool,
+    ) {
+        for peer in forwarder.configured_overlay_peers() {
+            let Some(transport) = forwarder.transport_peer_for_overlay(peer) else {
+                continue;
+            };
+            let Some(state) = self.member_rounds.get_mut(&transport) else {
+                continue;
+            };
+            if forwarder.data_path_maintenance_is_paused(peer) {
+                state.stand_down();
+            } else {
+                let usable = usable_path(peer);
+                let demand = application_work(peer);
+                state.observe(now, usable, demand);
+                if !usable && let Some(routes) = static_routes {
+                    state.finish_if_known_routes_exhausted(
+                        now,
+                        demand,
+                        REDIAL_INTERVAL,
+                        routes
+                            .iter()
+                            .filter(|(owner, _)| *owner == transport)
+                            .map(|(_, address)| address)
+                            .chain(
+                                self.addresses
+                                    .iter()
+                                    .filter(|entry| entry.peer == transport)
+                                    .map(|entry| &entry.address),
+                            )
+                            .map(|address| peer_dial_address(transport, address.clone())),
+                    );
+                }
+            }
+        }
+    }
+
+    fn order_member_queries(&self, peers: &mut [Libp2pPeerId]) {
+        peers.sort_unstable_by_key(|peer| {
+            let turns = self
+                .member_rounds
+                .get(peer)
+                .map_or(0, |round| round.lookups_in_round());
+            (
+                turns,
+                self.last_member_query.is_some_and(|last| *peer <= last),
+                *peer,
+            )
+        });
+    }
+
     fn retain_recovery_discovery_peers(
         &mut self,
         mut authorized: impl FnMut(Libp2pPeerId) -> bool,
     ) -> Vec<kad::QueryId> {
         self.lan_first_recovery_until
             .retain(|peer, _| authorized(*peer));
+        self.member_rounds.retain(|peer, _| authorized(*peer));
         self.recovery_queries.retain_peers(authorized)
     }
 
@@ -12370,7 +12545,27 @@ impl DiscoveredPeerAddresses {
             last_seen: now,
             failure_count: 0,
             quarantined_until: None,
+            observed_on_lan: false,
         });
+    }
+
+    fn observe_lan_candidate(
+        &mut self,
+        peer: Libp2pPeerId,
+        address: &Multiaddr,
+        present: bool,
+    ) -> bool {
+        let canonical = canonical_discovered_address(peer, address.clone());
+        let Some(entry) = self
+            .addresses
+            .iter_mut()
+            .find(|entry| entry.peer == peer && entry.canonical_address == canonical)
+        else {
+            return false;
+        };
+        let became_present = !entry.observed_on_lan && present;
+        entry.observed_on_lan = present;
+        became_present
     }
 
     fn reset_recovery_backoff(&mut self, kademlia: &mut kad::Behaviour<kad::store::MemoryStore>) {
@@ -12498,11 +12693,103 @@ impl DiscoveredPeerAddresses {
         address: &Multiaddr,
         now: Instant,
     ) -> bool {
+        self.should_attempt_recovery_dial_via_at(peer, address, &[], now)
+    }
+
+    fn should_attempt_recovery_dial_via_at(
+        &mut self,
+        peer: Libp2pPeerId,
+        address: &Multiaddr,
+        local_networks: &[LocalInterfaceNetwork],
+        now: Instant,
+    ) -> bool {
         let Some(key) = self.prepare_recovery_dial_at(peer, address, now) else {
             return false;
         };
+        if !self.record_member_candidate(peer, address, local_networks, now) {
+            return false;
+        }
         self.record_recovery_dial_attempt_at(key, now);
         true
+    }
+
+    fn admit_recovery_addresses(
+        &mut self,
+        peer: Libp2pPeerId,
+        addresses: Vec<Multiaddr>,
+        local_networks: &[LocalInterfaceNetwork],
+        now: Instant,
+    ) -> Vec<Multiaddr> {
+        // libp2p drops the remaining alternatives after a successful dial.
+        // Keep those alternatives available to the round if the winner flaps.
+        let limit = if self.member_rounds.contains_key(&peer) {
+            1
+        } else {
+            usize::MAX
+        };
+        addresses
+            .into_iter()
+            .filter(|address| {
+                self.should_attempt_recovery_dial_via_at(peer, address, local_networks, now)
+            })
+            .take(limit)
+            .collect()
+    }
+
+    fn record_member_candidate(
+        &mut self,
+        peer: Libp2pPeerId,
+        address: &Multiaddr,
+        local_networks: &[LocalInterfaceNetwork],
+        now: Instant,
+    ) -> bool {
+        if let Some(round) = self.member_rounds.get_mut(&peer) {
+            let class = if relayed_address_relay_peer(address).is_some() {
+                peer_recovery::RouteClass::Relay
+            } else if first_ip_in_multiaddr(address)
+                .is_some_and(|ip| local_networks.iter().any(|network| network.contains(ip)))
+            {
+                peer_recovery::RouteClass::Lan
+            } else {
+                peer_recovery::RouteClass::Direct
+            };
+            if !round.record_dial(now, class, peer_dial_address(peer, address.clone())) {
+                return false;
+            }
+            self.member_recovery_candidates_admitted =
+                self.member_recovery_candidates_admitted.saturating_add(1);
+        }
+        true
+    }
+
+    fn release_unstarted_member_dials(
+        &mut self,
+        peer: Libp2pPeerId,
+        addresses: &[Multiaddr],
+        now: Instant,
+    ) {
+        let Some(round) = self.member_rounds.get_mut(&peer) else {
+            return;
+        };
+        for address in addresses {
+            round.release_unstarted_dial(&peer_dial_address(peer, address.clone()), now);
+            let key = (peer, recovery_dial_target(peer, address));
+            if let Some(attempt) = self.recovery_dial_attempts.get_mut(&key)
+                && attempt.last_attempt == now
+            {
+                attempt.retry_after = now;
+            }
+        }
+    }
+
+    fn recovery_dial_deferred(&self, peer: Libp2pPeerId, error: &DialError) -> bool {
+        matches!(error, DialError::DialPeerConditionFalse(_))
+            || (self.member_rounds.contains_key(&peer)
+                && matches!(
+                    error,
+                    DialError::Denied { cause }
+                        if cause.downcast_ref::<libp2p::connection_limits::Exceeded>().is_some()
+                ))
     }
 
     fn prepare_recovery_dial_at(
@@ -12572,12 +12859,17 @@ impl DiscoveredPeerAddresses {
             attempt.failure_count = 0;
             attempt.retry_after = now + REDIAL_INTERVAL;
         }
-        self.finish_lan_first_recovery(peer);
+        if !self.member_rounds.contains_key(&peer) {
+            self.finish_lan_first_recovery(peer);
+        }
         self.recovery_queries.connected(peer, now);
     }
 
     fn should_query_recovery_discovery_at(&mut self, peer: Libp2pPeerId, now: Instant) -> bool {
-        !self.lan_first_recovery_active(peer, now)
+        self.member_rounds
+            .get(&peer)
+            .is_none_or(|round| round.can_lookup(now))
+            && !self.lan_first_recovery_active(peer, now)
             && if self.offline.budget_enabled() {
                 // Fresh DATA may bypass a control cooldown, but spent allowance
                 // cannot suppress recovery while application work or a live path
@@ -12651,6 +12943,13 @@ fn start_peer_lan_first_recovery(
     now: Instant,
     reason: &'static str,
 ) {
+    if recovery
+        .member_rounds
+        .get(&peer)
+        .is_some_and(|round| !round.searching_at(now))
+    {
+        return;
+    }
     if !recovery.start_lan_first_recovery(peer, now) {
         return;
     }
@@ -13296,7 +13595,13 @@ async fn send_dequeued_packet_plane_fallback(
         }
     }
 
-    if let Some(path) = context.admitted_stream(swarm, forwarder, attempt.packet.peer()) {
+    if let Some(path) = admitted_packet_stream(
+        swarm,
+        forwarder,
+        context.paths,
+        context.connection_epochs,
+        attempt.packet.peer(),
+    ) {
         log_runtime_event(
             LogLevel::Warn,
             "packet_plane_backend_fallback",
@@ -13430,33 +13735,27 @@ fn peer_handoff_waiting_for_payload(
     }
 }
 
-impl QueueDrainContext<'_> {
-    fn admitted_stream(
-        &self,
-        swarm: &Swarm<Behaviour>,
-        forwarder: &Forwarder,
-        peer: PeerId,
-    ) -> Option<crate::path::PathCandidate> {
-        let transport_peer = forwarder.transport_peer_for_overlay(peer)?;
-        let usable = |binding| !peer_handoff_waiting_for_payload(swarm, transport_peer, binding);
-        self.paths
-            .best_stream_for_connection(peer, |connection| {
-                usable(connection)
-                    && self
-                        .connection_epochs
-                        .stream_ready(transport_peer, connection)
+fn admitted_packet_stream(
+    swarm: &Swarm<Behaviour>,
+    forwarder: &Forwarder,
+    paths: &PathSet,
+    epochs: &ConnectionEpochs,
+    peer: PeerId,
+) -> Option<crate::path::PathCandidate> {
+    let transport_peer = forwarder.transport_peer_for_overlay(peer)?;
+    let usable = |binding| !peer_handoff_waiting_for_payload(swarm, transport_peer, binding);
+    paths
+        .best_stream_for_connection(peer, |connection| {
+            usable(connection) && epochs.stream_ready(transport_peer, connection)
+        })
+        .or_else(|| {
+            paths.best_stream_for_connection(peer, |connection| {
+                usable(connection) && epochs.stream_grant(transport_peer, connection).is_some()
             })
-            .or_else(|| {
-                self.paths.best_stream_for_connection(peer, |connection| {
-                    usable(connection)
-                        && self
-                            .connection_epochs
-                            .stream_grant(transport_peer, connection)
-                            .is_some()
-                })
-            })
-    }
+        })
+}
 
+impl QueueDrainContext<'_> {
     fn admitted_transport(
         &self,
         swarm: &Swarm<Behaviour>,
@@ -13469,7 +13768,7 @@ impl QueueDrainContext<'_> {
             self.packet_plane,
             self.packet_plane_quic,
             peer,
-            || self.admitted_stream(swarm, forwarder, peer),
+            || admitted_packet_stream(swarm, forwarder, self.paths, self.connection_epochs, peer),
         )
     }
 }
@@ -13781,17 +14080,30 @@ fn dial_blocked_queue_peers(
     queues: &PeerQueues,
     context: &mut QueueDrainContext<'_>,
 ) {
+    let now = Instant::now();
     let blocked_transport_peers = queues
         .queued_peers()
+        .filter(|peer| {
+            !context
+                .admitted_transport(swarm, forwarder, *peer)
+                .can_send()
+        })
         .filter_map(|peer| forwarder.transport_peer_for_overlay(peer))
         .collect::<HashSet<_>>();
     if blocked_transport_peers.is_empty() {
         return;
     }
 
-    let discovered_addresses = context
-        .discovered_peer_addresses
-        .redial_candidates_at(Instant::now());
+    for peer in &blocked_transport_peers {
+        if let Some(round) = context
+            .discovered_peer_addresses
+            .member_rounds
+            .get_mut(peer)
+        {
+            round.observe(now, false, true);
+        }
+    }
+    let discovered_addresses = context.discovered_peer_addresses.redial_candidates_at(now);
     redial_selected_addresses(
         swarm,
         context.connection_epochs,
@@ -15679,6 +15991,25 @@ async fn handle_swarm_event(
                 connection_id,
                 &endpoint,
             );
+            let now = Instant::now();
+            if !retired_current_connection
+                && peer_lacks_supported_packet_path(
+                    context.paths,
+                    context.peer_capabilities,
+                    Some(context.packet_plane),
+                    context.packet_plane_quic.as_deref(),
+                    peer_id,
+                )
+                && let Some(round) = context
+                    .discovered_peer_addresses
+                    .member_rounds
+                    .get_mut(&peer_id)
+                && round.path_lost(now)
+            {
+                context
+                    .discovered_peer_addresses
+                    .finish_lan_first_recovery(peer_id);
+            }
             redial_configured_peer_after_supported_path_loss(swarm, &mut context, peer_id);
             invalidate_peer_capabilities_when_disconnected(
                 context.forwarder,
@@ -15732,6 +16063,10 @@ async fn handle_swarm_event(
                     context.packet_plane_negotiator.remove_peer(overlay_peer);
                 }
                 if context.forwarder.is_configured_transport_peer(peer_id)
+                    && !context
+                        .discovered_peer_addresses
+                        .member_rounds
+                        .contains_key(&peer_id)
                     && !quiet_discovery::data_suppressed(
                         swarm,
                         context.connection_epochs,
@@ -15839,7 +16174,11 @@ async fn handle_swarm_event(
             if let Some(peer_id) = peer_id
                 && context.forwarder.is_configured_transport_peer(peer_id)
             {
-                if should_query_configured_peer_recovery_discovery(context.discovery)
+                if !context
+                    .discovered_peer_addresses
+                    .member_rounds
+                    .contains_key(&peer_id)
+                    && should_query_configured_peer_recovery_discovery(context.discovery)
                     && !quiet_discovery::data_suppressed(
                         swarm,
                         context.connection_epochs,
@@ -24657,11 +24996,24 @@ fn send_membership_record_sync_request(
     let peer = pending.peer;
     let cursor = pending.fetch.request().cursor.to_string();
     let restarts = pending.fetch.restarts().to_string();
-    let (request_id, cancellation) = swarm.behaviour_mut().control.send_request_cancellable(
-        &peer,
-        ControlRequest::MembershipRecords(pending.fetch.request().clone()),
-        pending.deadline,
-    );
+    let request = ControlRequest::MembershipRecords(pending.fetch.request().clone());
+    let control = &mut swarm.behaviour_mut().control;
+    let (request_id, cancellation) = if syncs.member_recovery_owned_by_runner {
+        let Some(connection) = control.enabled_outbound_connection(&peer) else {
+            return;
+        };
+        let Ok(request) = control.send_request_on_connection_cancellable(
+            &peer,
+            connection,
+            request,
+            pending.deadline,
+        ) else {
+            return;
+        };
+        request
+    } else {
+        control.send_request_cancellable(&peer, request, pending.deadline)
+    };
     pending.cancellation = Some(cancellation);
     syncs.insert(request_id, pending);
     metrics.record_control_request_sent();
@@ -24900,15 +25252,23 @@ fn send_service_status_request(
         return;
     }
 
-    swarm.behaviour_mut().service.send_request(
+    let service = &mut swarm.behaviour_mut().service;
+    let Some(connection) = service.enabled_outbound_connection(&peer) else {
+        return;
+    };
+    let sent = service.send_request_on_connection_with_deadline(
         &peer,
+        connection,
         ServiceRequest::Status(ServiceStatusRequest::local(
             &local_capabilities.network_name,
             local_capabilities.membership_tag.clone(),
             SERVICE_STATUS_NONCE,
         )),
+        Instant::now() + control_delivery::DELIVERY_WINDOW,
     );
-    metrics.record_service_request_sent();
+    if sent.is_ok() {
+        metrics.record_service_request_sent();
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -25736,6 +26096,9 @@ fn handle_behaviour_event(
                 if context.forwarder.is_configured_transport_peer(peer)
                     && relayed_address_relay_peer(&address).is_none()
                 {
+                    context
+                        .discovered_peer_addresses
+                        .observe_lan_candidate(peer, &address, false);
                     log_runtime_event(
                         LogLevel::Info,
                         "configured_peer_mdns_direct_address_retained",
@@ -26572,6 +26935,11 @@ fn handle_kademlia_event_at(
                         .copied()
                         .filter(|peer| {
                             !context.public_discovery_quiet
+                                && context
+                                    .discovered_peer_addresses
+                                    .member_rounds
+                                    .get(peer)
+                                    .is_none_or(|round| round.searching_at(now))
                                 && !quiet_discovery::offline_dials_suppressed(
                                     swarm,
                                     context.connection_epochs,
@@ -26585,14 +26953,33 @@ fn handle_kademlia_event_at(
                                     .lan_first_recovery_active(*peer, now)
                         })
                         .collect::<HashSet<_>>();
-                    dial_kademlia_providers(
-                        swarm,
-                        context.connection_epochs,
-                        context.forwarder,
-                        context.metrics,
-                        providers,
-                        |peer| allowed.contains(&peer),
-                    );
+                    context
+                        .metrics
+                        .record_kademlia_providers_found(providers.len());
+                    for &peer in providers {
+                        if peer == *swarm.local_peer_id()
+                            || !context.forwarder.is_configured_transport_peer(peer)
+                            || !allowed.contains(&peer)
+                            || swarm.is_connected(&peer)
+                        {
+                            context.metrics.record_kademlia_provider_ignored();
+                            continue;
+                        }
+                        for address in swarm.behaviour_mut().kad.addresses_of_peer(peer) {
+                            learn_peer_address(
+                                swarm,
+                                context.connection_epochs,
+                                context.forwarder,
+                                context.discovered_peer_addresses,
+                                context.paths,
+                                context.metrics,
+                                peer,
+                                address,
+                                context.discovery,
+                                DiscoveredPeerAddressSource::PublicDiscovery,
+                            );
+                        }
+                    }
                 }
             }
             match &result {
@@ -26789,9 +27176,7 @@ fn handle_recovery_provider_result(
         return;
     }
 
-    // One Swarm dial owns these alternatives. IPv4 and IPv6 aliases of
-    // the same relay share admission and cooldown, not separate attempts.
-    let mut admitted = HashMap::new();
+    let local_networks = local_interface_networks("");
     retained.retain(|address| {
         should_dial_discovered_address(
             context.paths,
@@ -26800,14 +27185,31 @@ fn handle_recovery_provider_result(
             address,
             false,
         ) && discovered.is_ready_at(peer, address, now)
-            && *admitted
-                .entry(recovery_dial_target(peer, address))
-                .or_insert_with(|| discovered.should_attempt_recovery_dial_at(peer, address, now))
     });
+    sort_peer_recovery_dial_addresses(&mut retained, peer, &[], &local_networks);
+    let retained = if discovered.member_rounds.contains_key(&peer) {
+        discovered.admit_recovery_addresses(peer, retained, &local_networks, now)
+    } else {
+        let mut admitted = HashMap::new();
+        retained
+            .into_iter()
+            .filter(|address| {
+                *admitted
+                    .entry(recovery_dial_target(peer, address))
+                    .or_insert_with(|| {
+                        discovered.should_attempt_recovery_dial_via_at(
+                            peer,
+                            address,
+                            &local_networks,
+                            now,
+                        )
+                    })
+            })
+            .collect()
+    };
     if retained.is_empty() {
         return;
     }
-    sort_peer_recovery_dial_addresses(&mut retained, peer, &[], &local_interface_networks(""));
     context.metrics.record_discovered_address_dial_attempt();
     if let Err(error) = dial_known_peer_addresses(
         swarm,
@@ -26815,8 +27217,11 @@ fn handle_recovery_provider_result(
         peer,
         retained.iter().cloned(),
         PeerCondition::NotDialing,
-    ) && !matches!(error, DialError::DialPeerConditionFalse(_))
-    {
+    ) {
+        if discovered.recovery_dial_deferred(peer, &error) {
+            discovered.release_unstarted_member_dials(peer, &retained, now);
+            return;
+        }
         let mut failed = HashSet::new();
         for address in retained {
             if failed.insert(recovery_dial_target(peer, &address)) {
@@ -27201,6 +27606,7 @@ fn handle_kademlia_closest_peer_result_at(
     }
 }
 
+#[cfg(test)]
 fn dial_kademlia_providers(
     swarm: &mut Swarm<Behaviour>,
     connection_epochs: &mut ConnectionEpochs,
@@ -27594,6 +28000,16 @@ fn learn_peer_address_with_dial_policy(
     {
         return;
     }
+    let became_present_on_lan = source == DiscoveredPeerAddressSource::LocalDiscovery
+        && relayed_address_relay_peer(&address).is_none()
+        && discovered_peer_addresses.observe_lan_candidate(peer, &address, true);
+    if became_present_on_lan
+        && lan_promotion
+        && !forwarder.data_path_maintenance_is_paused(PeerId::from_libp2p(peer))
+        && let Some(round) = discovered_peer_addresses.member_rounds.get_mut(&peer)
+    {
+        round.lan_available(now);
+    }
 
     if discovery.autonat
         && let Some(autonat) = swarm.behaviour_mut().autonat.as_mut()
@@ -27645,7 +28061,12 @@ fn learn_peer_address_with_dial_policy(
         [address.clone()],
         PeerCondition::NotDialing,
     ) {
-        if matches!(error, DialError::DialPeerConditionFalse(_)) {
+        if discovered_peer_addresses.recovery_dial_deferred(peer, &error) {
+            discovered_peer_addresses.release_unstarted_member_dials(
+                peer,
+                std::slice::from_ref(&address),
+                now,
+            );
             return;
         }
         discovered_peer_addresses.record_recovery_dial_failure_at(peer, &address, now);
@@ -27670,8 +28091,32 @@ fn try_lan_promotion(
     let Some(key) = discovered.prepare_recovery_dial_at(peer, address, now) else {
         return false;
     };
+    let round = discovered
+        .member_rounds
+        .get_mut(&peer)
+        .filter(|round| !round.has_usable_path());
+    let candidate = peer_dial_address(peer, address.clone());
+    if round
+        .as_ref()
+        .is_some_and(|round| !round.can_dial(now, peer_recovery::RouteClass::Lan, &candidate))
+    {
+        return false;
+    }
     metrics.record_discovered_address_dial_attempt();
-    match epochs.dial_lan_promotion(swarm, peer, address) {
+    let result = epochs.dial_lan_promotion(swarm, peer, address);
+    if !matches!(
+        &result,
+        Err(DialError::Denied { cause })
+            if cause.downcast_ref::<libp2p::connection_limits::Exceeded>().is_some()
+    ) && let Some(round) = round
+    {
+        if round.record_dial(now, peer_recovery::RouteClass::Lan, candidate) {
+            discovered.member_recovery_candidates_admitted = discovered
+                .member_recovery_candidates_admitted
+                .saturating_add(1);
+        }
+    }
+    match result {
         Ok(()) => discovered.record_recovery_dial_attempt_at(key, now),
         Err(DialError::Denied { cause })
             if cause
@@ -27923,6 +28368,7 @@ fn learn_peer_direct_address_candidates_from_capabilities(
     }
 }
 
+#[cfg(test)]
 fn dial_configured_peer(
     swarm: &mut Swarm<Behaviour>,
     connection_epochs: &mut ConnectionEpochs,
@@ -39004,6 +39450,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn slow_targeted_lookups_yield_the_shared_slot_to_unserved_members() {
+        let identity = crate::identity::NodeIdentity::generate_ed25519().unwrap();
+        let mut node = membership_sync_test_node(identity);
+        let start = Instant::now();
+        let public_allowed_at = start + PUBLIC_DISCOVERY_LAN_FIRST_GRACE;
+        let peers = (0..6).map(|_| peer_id()).collect::<Vec<_>>();
+        let mut recovery = DiscoveredPeerAddresses::default();
+        for &peer in &peers {
+            recovery.member_rounds.insert(
+                peer,
+                peer_recovery::PeerRecovery::start_with_discovery_after(start, public_allowed_at),
+            );
+        }
+
+        let mut served = HashSet::new();
+        let mut now = public_allowed_at;
+        for _ in 0..peers.len() {
+            let mut candidates = peers.clone();
+            recovery.order_member_queries(&mut candidates);
+            let peer = candidates[0];
+            assert!(served.insert(peer), "every member gets one lookup first");
+            assert!(recovery.should_query_recovery_discovery_at(peer, now));
+            let id = node.swarm.behaviour_mut().kad.get_closest_peers(peer);
+            recovery.recovery_queries.record(peer, [id], now);
+            let round = recovery.member_rounds.get_mut(&peer).unwrap();
+            assert!(round.record_lookup(now));
+            let deadline = round.lookup_deadline(now).unwrap();
+            recovery.recovery_queries.limit_data_deadline(id, deadline);
+            recovery.last_member_query = Some(peer);
+            assert!(!recovery.should_query_recovery_discovery_at(candidates[1], now));
+            assert_eq!(
+                recovery.expire_recovery_discovery_queries(
+                    &mut node.swarm.behaviour_mut().kad,
+                    deadline - Duration::from_millis(1),
+                ),
+                0
+            );
+            assert_eq!(
+                recovery.expire_recovery_discovery_queries(
+                    &mut node.swarm.behaviour_mut().kad,
+                    deadline,
+                ),
+                1
+            );
+            now += REDIAL_INTERVAL;
+        }
+        assert_eq!(served.len(), peers.len());
+        let mut candidates = peers;
+        recovery.order_member_queries(&mut candidates);
+        assert!(recovery.should_query_recovery_discovery_at(candidates[0], now));
+    }
+
+    #[tokio::test]
     async fn recovery_discovery_serializes_peers_and_cancels_timeouts() {
         let local_identity = crate::identity::NodeIdentity::generate_ed25519().expect("identity");
         let first = peer_id();
@@ -40144,6 +40643,126 @@ mod tests {
         readiness.record_relay_listen_address(relay, listener, relay_address.clone());
 
         assert!(readiness.relay_ready(relay));
+    }
+
+    #[test]
+    fn authorization_admits_new_rounds_without_rearming_idle_members() {
+        let identity = crate::identity::NodeIdentity::generate_ed25519().unwrap();
+        let first = peer_id();
+        let second = peer_id();
+        let mut config = config_with_peer(&identity, first);
+        let mut forwarder = Forwarder::from_config(&config).unwrap();
+        let mut recovery = DiscoveredPeerAddresses::default();
+        let now = Instant::now();
+        recovery.add_authorized_member_rounds(&forwarder, now, None);
+        let idle_at = now + Duration::from_secs(250);
+        recovery
+            .member_rounds
+            .get_mut(&first)
+            .unwrap()
+            .observe(idle_at, false, false);
+
+        config
+            .peers
+            .extend(config_with_peer(&identity, second).peers);
+        forwarder.commit_reconfigure(
+            forwarder
+                .prepare_reconfigure(config.clone(), 1_000)
+                .unwrap(),
+        );
+        recovery.add_authorized_member_rounds(&forwarder, idle_at, None);
+        assert!(recovery.member_rounds[&first].awaiting_demand());
+        assert!(recovery.member_rounds[&second].searching_at(idle_at));
+
+        config.peers.remove(0);
+        forwarder.commit_reconfigure(forwarder.prepare_reconfigure(config, 1_000).unwrap());
+        recovery
+            .retain_recovery_discovery_peers(|peer| forwarder.is_configured_transport_peer(peer));
+        recovery.add_authorized_member_rounds(&forwarder, idle_at, None);
+        assert!(!recovery.member_rounds.contains_key(&first));
+        assert!(recovery.member_rounds[&second].searching_at(idle_at));
+    }
+
+    #[test]
+    fn a_successful_dial_does_not_charge_other_routes_in_its_batch() {
+        let now = Instant::now();
+        let peer = peer_id();
+        let first: Multiaddr = "/ip4/192.0.2.1/tcp/4001".parse().unwrap();
+        let second: Multiaddr = "/ip4/192.0.2.2/tcp/4001".parse().unwrap();
+        let mut recovery = DiscoveredPeerAddresses::default();
+        recovery
+            .member_rounds
+            .insert(peer, peer_recovery::PeerRecovery::start(now));
+        let candidates = vec![first.clone(), second.clone()];
+        assert_eq!(
+            recovery.admit_recovery_addresses(peer, candidates.clone(), &[], now),
+            vec![first]
+        );
+        assert_eq!(recovery.member_recovery_candidates_admitted, 1);
+
+        let mut observe = |time, usable| {
+            recovery
+                .member_rounds
+                .get_mut(&peer)
+                .unwrap()
+                .observe(time, usable, false);
+        };
+        observe(now + Duration::from_secs(1), true);
+        observe(now + Duration::from_secs(21), false);
+        assert_eq!(
+            recovery.admit_recovery_addresses(peer, candidates, &[], now + Duration::from_secs(21)),
+            vec![second]
+        );
+        assert_eq!(recovery.member_recovery_candidates_admitted, 2);
+    }
+
+    #[test]
+    fn a_cached_lan_address_can_return_without_rearming_on_repeat_advertisements() {
+        let now = Instant::now();
+        let peer = peer_id();
+        let address: Multiaddr = "/ip4/192.168.0.2/tcp/4001".parse().unwrap();
+        let mut recovery = DiscoveredPeerAddresses::default();
+        recovery.insert_at(peer, address.clone(), now);
+        assert!(recovery.observe_lan_candidate(peer, &address, true));
+        assert!(!recovery.observe_lan_candidate(peer, &address, true));
+        assert!(!recovery.observe_lan_candidate(peer, &address, false));
+        assert_eq!(recovery.addresses.len(), 1);
+        assert!(recovery.observe_lan_candidate(peer, &address, true));
+    }
+
+    #[test]
+    fn exhausted_member_round_blocks_targeted_lookups_and_known_address_retries() {
+        let peer = peer_id();
+        let infrastructure = peer_id();
+        let first: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().unwrap();
+        let second: Multiaddr = "/ip4/127.0.0.1/tcp/4002".parse().unwrap();
+        let mut recovery = DiscoveredPeerAddresses::default();
+        let now = Instant::now();
+        recovery
+            .member_rounds
+            .insert(peer, peer_recovery::PeerRecovery::start(now));
+
+        assert!(recovery.should_query_recovery_discovery_at(peer, now));
+        assert!(recovery.should_attempt_recovery_dial_at(peer, &first, now));
+        assert!(recovery.should_attempt_recovery_dial_at(peer, &second, now));
+        assert!(!recovery.should_attempt_recovery_dial_at(peer, &first, now + REDIAL_INTERVAL));
+
+        let expired = now + Duration::from_secs(180);
+        let observe = |recovery: &mut DiscoveredPeerAddresses, demand| {
+            recovery
+                .member_rounds
+                .get_mut(&peer)
+                .unwrap()
+                .observe(expired, false, demand);
+        };
+        observe(&mut recovery, false);
+        assert!(!recovery.should_query_recovery_discovery_at(peer, expired));
+        assert!(!recovery.should_attempt_recovery_dial_at(peer, &first, expired));
+        assert!(recovery.should_attempt_recovery_dial_at(infrastructure, &first, expired));
+
+        observe(&mut recovery, true);
+        assert!(recovery.should_query_recovery_discovery_at(peer, expired));
+        assert!(recovery.should_attempt_recovery_dial_at(peer, &first, expired));
     }
 
     #[test]

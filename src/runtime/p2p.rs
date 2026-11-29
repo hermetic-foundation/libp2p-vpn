@@ -301,6 +301,19 @@ pub fn build_node(config: &HostConfig) -> Result<P2pNode, P2pBuildError> {
 
 pub(crate) fn build_node_with_dial_observer(
     config: &HostConfig,
+    dial_started: impl FnMut(ConnectionId),
+) -> Result<P2pNode, P2pBuildError> {
+    build_node_with_startup_members(config, StartupMemberDials::Immediate, dial_started)
+}
+
+pub(crate) enum StartupMemberDials {
+    Immediate,
+    RunnerOwned,
+}
+
+pub(crate) fn build_node_with_startup_members(
+    config: &HostConfig,
+    member_dials: StartupMemberDials,
     mut dial_started: impl FnMut(ConnectionId),
 ) -> Result<P2pNode, P2pBuildError> {
     let keypair = decode_keypair(&config.identity.private_key)?;
@@ -516,7 +529,7 @@ pub(crate) fn build_node_with_dial_observer(
 
     let relay_reservations_started = config.relay_reservations.len();
     let configured_relay_reservation_listeners =
-        install_listeners_and_dials(&mut swarm, config, &mut dial_started)?;
+        install_listeners_and_dials(&mut swarm, config, member_dials, &mut dial_started)?;
     seed_public_pairing_kademlia(&mut swarm)?;
     let autonat_servers_registered = register_autonat_servers(&mut swarm, config);
     let (kademlia_rendezvous_key, kademlia_membership_records_key, kademlia) =
@@ -626,6 +639,7 @@ fn autonat_server_addresses(config: &HostConfig) -> Vec<(PeerId, Multiaddr)> {
 fn install_listeners_and_dials(
     swarm: &mut Swarm<Behaviour>,
     config: &HostConfig,
+    member_dials: StartupMemberDials,
     dial_started: &mut impl FnMut(ConnectionId),
 ) -> Result<HashSet<ListenerId>, P2pBuildError> {
     for address in &config.listen_addresses {
@@ -668,6 +682,9 @@ fn install_listeners_and_dials(
         }
 
         let dial_address = peer_dial_address(*peer, address.clone())?;
+        if matches!(member_dials, StartupMemberDials::RunnerOwned) {
+            continue;
+        }
         let options: DialOpts = dial_address.into();
         let connection_id = options.connection_id();
         swarm.dial(options)?;
