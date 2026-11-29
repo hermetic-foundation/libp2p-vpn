@@ -1,8 +1,9 @@
 # Bounded Peer Recovery
 
-**Proposed behavior. Not implemented or advertised.** This profile governs when
-a member searches for a path to another member. It changes no packet format,
-membership rule, or relay protocol. See the [implementation plan](../bounded-peer-recovery-plan.md).
+This profile governs when a member searches for a path to another member.
+It changes no packet format, membership rule, relay protocol, or advertised
+capability. See the [implementation plan](../bounded-peer-recovery-plan.md)
+for SDK defaults and qualification status.
 
 ## Contract
 

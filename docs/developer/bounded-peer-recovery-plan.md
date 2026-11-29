@@ -1,8 +1,20 @@
 # Bounded Peer Recovery Implementation Plan
 
-**Planning only.** The [protocol draft](protocol/bounded-peer-recovery.md)
-defines the proposed behavior. No implementation, default change, device
-deployment or battery improvement is claimed.
+The [protocol](protocol/bounded-peer-recovery.md) defines the shared SDK
+behavior. The native runner implements it. Linux verification does not qualify
+the Android app for rollout or establish an energy improvement.
+
+## SDK defaults
+
+| Limit | Default |
+| --- | --- |
+| Search window | 75 seconds; initial LAN-first grace can defer the start of the public search window. |
+| Member addresses | Four per route class per round, with separate limits for LAN, direct and relayed paths. |
+| Targeted discovery | Two lookups per round, capped at eight seconds per lookup with a shared slot. |
+| Stability | 90 seconds from validation, without requiring new idle traffic. The path is usable immediately. |
+| Backoff under demand | At least five seconds after exhausting a round. |
+
+The SDK defaults are local policy values, not negotiated protocol timers.
 
 ## Milestones
 
@@ -60,13 +72,83 @@ deployment or battery improvement is claimed.
 5. Measure idle modem energy and app-attributed consumption in matched runs
    separately. A reduction in dials is a correctness result, not an energy measurement.
 
-## Decisions for the implementation goal
+### Read-only observations
 
-- Set finite search time, dial and lookup limits, and a stability interval.
-  Use deterministic boundary tests and multi-peer traces to select defaults.
-  These are local policy values, not peer-negotiated timers.
+Use the existing runtime state or status command. Reading these fields does
+not trigger discovery.
+
+| Field | Interpretation |
+| --- | --- |
+| `app_member_recovery_rounds_searching` | Searches that can still admit a dial or lookup. Excludes replacements that are proving stability. |
+| `app_member_recovery_rounds_idle` | Exhausted members waiting for demand, with no usable path. |
+| `app_member_recovery_candidates_admitted` | Cumulative recovery address admissions, including attempts deferred by local capacity. It is not a socket or packet count. |
+| `relay_server_circuits_accepted` | Circuits actually accepted by the relay. Read at the relay, not at a VPN endpoint. |
+
+Do not use total redials as a member-idle assertion. Bootstrap, relay
+reservations and other infrastructure can still need a connection.
+
+### Native relay regression
+
+Run the real encrypted TCP/relay fixture without changing host routes:
+
+```sh
+cargo test --locked --offline --test connection_recovery relay_circuit_expiry
+```
+
+The idle scenario stops packet input after first delivery. It waits for both
+short-lived circuits to expire, then compares the member admission counters
+and the relay acceptance counters across a 23-second idle window.
+
+It disconnects both relay reservations and waits for both to return. Neither
+member may leave idle fallback, and neither relay may accept a new member
+circuit before the test sends one packet. That packet must arrive unaided.
+
+All four native relay expiry checks passed, including active traffic across
+expiry and preservation of a newer circuit when the old one closes.
+
+### Linux mixed-version regression
+
+Provide an installed pre-change Linux CLI. The fixture starts it on a real
+TUN device inside an isolated network namespace, not on the host's VPN.
+
+```sh
+P2P_VPN_LEGACY_PEER=/run/current-system/sw/bin/p2p-vpn \
+  cargo test --locked --offline --test connection_recovery \
+  mixed_version::legacy_daemon_replies_to_first_packet_after_idle_fallback \
+  -- --ignored --exact
+```
+
+Two member paths start unavailable, then become reachable without a VPN
+packet. Both must stay idle. The first packet wakes only the legacy member
+and gets an echo reply from its kernel. A later packet wakes the other member.
+
+The isolated Linux run passed using the previously installed p2p-vpn daemon.
+Restoring both paths produced no new member dials during the 12-second idle
+window. The first packet woke only its target. These results do not establish
+an Internet or cellular latency guarantee.
+
+### Physical Android acceptance
+
+Use a signed, optimized build on the physical handset. Record its APK digest
+and the Linux peer build. Confirm that the VPN socket uses cellular. USB is
+for managing the handset, not for forwarding VPN traffic.
+
+| Phase | Record or assert |
+| --- | --- |
+| Warm baseline | Time a payload over an existing path. Confirm delivery through the overlay. |
+| Cold setup | Lose the last path, let the member exhaust recovery while idle, and confirm that the incoming relay reservation stays ready. |
+| Screen-off hold | Leave the handset idle for 30 minutes. Do not send VPN probes or use the remote peer during the hold. Compare read-only snapshots at its boundaries. |
+| Linux initiates | Send one overlay packet from Linux. Record whether it arrives and the time to the first response. Check which transport carried it. |
+| Android initiates | Repeat the setup and hold before sending one packet from Android. The Linux-initiated run must not warm this trial. |
+
+If a path stays warm throughout the hold, record that as warm-path evidence
+only. Do not count it as an idle-fallback wake. Verify reservation recovery
+independently; killing the only incoming relay is not the cold-wake setup.
+
+## Release checks
+
 - Choose acceptable warm-path regression and cold first-payload latency before
   the integration run. Do not use setup time alone or invent a latency guarantee.
-- Stage runtime changes as independently verifiable commits. Qualify the
-  shared policy on Linux and Android before proposing a default rollout.
+- Qualify the shared policy on Linux and Android before moving the app's
+  production SDK pin.
   Do not claim browser or other platform coverage without adapter evidence.
