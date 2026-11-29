@@ -687,6 +687,15 @@ where
         })
     }
 
+    /// Pick an eligible established connection without opening a new one.
+    pub fn enabled_outbound_connection(&self, peer: &PeerId) -> Option<ConnectionId> {
+        self.connected
+            .get(peer)?
+            .iter()
+            .find(|connection| connection.outbound_enabled)
+            .map(|connection| connection.id)
+    }
+
     /// Checks whether a peer is currently connected.
     pub fn is_connected(&self, peer: &PeerId) -> bool {
         if let Some(connections) = self.connected.get(peer) {
