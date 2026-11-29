@@ -34,6 +34,9 @@ use tokio::{
 mod cross_family_relay;
 #[path = "support/connection_recovery_lifecycle.rs"]
 mod lifecycle;
+#[cfg(target_os = "linux")]
+#[path = "support/mixed_version_recovery.rs"]
+mod mixed_version;
 #[path = "support/physical_network_hint.rs"]
 mod physical_hint;
 #[path = "support/connection_recovery_quic.rs"]
