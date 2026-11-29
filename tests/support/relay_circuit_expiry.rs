@@ -131,7 +131,41 @@ async fn stop(nodes: Vec<Node>) {
     }
 }
 
-async fn scenario() -> Result<(), String> {
+struct ShortLivedRelay {
+    node: Node,
+    link: Proxy,
+    reservation: String,
+    member_address: String,
+}
+
+async fn short_lived_relay(alice: &NodeIdentity, bob: &NodeIdentity) -> ShortLivedRelay {
+    let bridge = NodeIdentity::generate_ed25519().unwrap();
+    let bridge_address = free_address();
+    let link = Proxy::new(Ipv4Addr::LOCALHOST, bridge_address, Link::Up).await;
+    let relay_base = format!(
+        "/ip4/127.0.0.1/tcp/{}/p2p/{}/p2p-circuit",
+        link.address.port(),
+        bridge.peer_id,
+    );
+    let bob_relay = format!("{relay_base}/p2p/{}", bob.peer_id);
+    let mut relay_config = config(&bridge, alice, bridge_address, vec![]);
+    relay_config.peers.clear();
+    relay_config.network.relay.server = true;
+    relay_config
+        .network
+        .relay
+        .resources
+        .max_circuit_duration_secs = CIRCUIT_LIFETIME.as_secs();
+    relay_config.network.relay.resources.max_circuit_bytes = CIRCUIT_BYTES;
+    ShortLivedRelay {
+        node: Node::start(relay_config),
+        link,
+        reservation: relay_base,
+        member_address: bob_relay,
+    }
+}
+
+async fn scenario(prove_idle: bool) -> Result<(), String> {
     let alice = NodeIdentity::generate_ed25519().unwrap();
     let bob = loop {
         let identity = NodeIdentity::generate_ed25519().unwrap();
@@ -141,31 +175,25 @@ async fn scenario() -> Result<(), String> {
             break identity;
         }
     };
-    let bridge = NodeIdentity::generate_ed25519().unwrap();
-    let bridge_address = free_address();
-    let relay_base = format!(
-        "/ip4/127.0.0.1/tcp/{}/p2p/{}/p2p-circuit",
-        bridge_address.port(),
-        bridge.peer_id,
-    );
-    let bob_relay = format!("{relay_base}/p2p/{}", bob.peer_id);
-    let mut relay_config = config(&bridge, &alice, bridge_address, vec![]);
-    relay_config.peers.clear();
-    relay_config.network.relay.server = true;
-    relay_config
-        .network
-        .relay
-        .resources
-        .max_circuit_duration_secs = CIRCUIT_LIFETIME.as_secs();
-    relay_config.network.relay.resources.max_circuit_bytes = CIRCUIT_BYTES;
-    let relay = Node::start(relay_config);
-    let mut a_config = config(&alice, &bob, free_address(), vec![bob_relay.clone()]);
+    let relay = short_lived_relay(&alice, &bob).await;
+    let alternate = if prove_idle {
+        Some(short_lived_relay(&alice, &bob).await)
+    } else {
+        None
+    };
+    let mut reservations = vec![relay.reservation.clone()];
+    let mut addresses = vec![relay.member_address.clone()];
+    if let Some(alternate) = &alternate {
+        reservations.push(alternate.reservation.clone());
+        addresses.push(alternate.member_address.clone());
+    }
+    let mut a_config = config(&alice, &bob, free_address(), addresses.clone());
     let mut b_config = config(&bob, &alice, free_address(), vec![]);
     // No listener may be learned through Identify and bypass the relay after expiry.
     a_config.network.listen_addresses.clear();
     b_config.network.listen_addresses.clear();
-    b_config.network.relay.reservations = vec![relay_base];
-    b_config.network.external_addresses = vec![bob_relay];
+    b_config.network.relay.reservations = reservations;
+    b_config.network.external_addresses = addresses;
     let mut a = Node::start(a_config);
     let mut b = Node::start(b_config);
     let a_peer = PeerId::from_libp2p(alice.peer_id.parse().unwrap());
@@ -194,7 +222,11 @@ async fn scenario() -> Result<(), String> {
         {
             return Err("actual negotiated relay limits missing from live State history".into());
         }
-        let closed_before = Observation::read(&relay).await.metric("relay_server_circuits_closed");
+        let closed_before = Observation::read(&relay.node).await.metric("relay_server_circuits_closed");
+        if let Some(alternate) = &alternate {
+            return idle_then_send_one_packet(&mut a, &mut b, [&relay, alternate], a_peer, b_peer)
+                .await;
+        }
         let mut owners_a = BTreeSet::from([old_a]);
         let mut owners_b = BTreeSet::from([old_b]);
         let started = Instant::now();
@@ -206,7 +238,7 @@ async fn scenario() -> Result<(), String> {
             let delivered = probe(&mut a, &mut b, sequence, Duration::from_millis(500)).await;
             let left = Observation::read(&a).await;
             let right = Observation::read(&b).await;
-            let bridge = Observation::read(&relay).await;
+            let bridge = Observation::read(&relay.node).await;
             owners_a.extend(left.owner(b_peer));
             owners_b.extend(right.owner(a_peer));
             if delivered {
@@ -250,8 +282,136 @@ async fn scenario() -> Result<(), String> {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }.await;
-    stop(vec![a, b, relay]).await;
+    let mut nodes = vec![a, b];
+    let mut links = Vec::new();
+    for relay in std::iter::once(relay).chain(alternate) {
+        nodes.push(relay.node);
+        links.push(relay.link);
+    }
+    stop(nodes).await;
+    for link in links {
+        link.set(Link::Stop);
+        link.task.await.unwrap();
+    }
     result
+}
+
+async fn idle_then_send_one_packet(
+    a: &mut Node,
+    b: &mut Node,
+    relays: [&ShortLivedRelay; 2],
+    a_peer: PeerId,
+    b_peer: PeerId,
+) -> Result<(), String> {
+    let (off_a, off_b) = tokio::time::timeout(Duration::from_secs(95), async {
+        loop {
+            let left = Observation::read(a).await;
+            let right = Observation::read(b).await;
+            if [&left, &right]
+                .iter()
+                .all(|observation| observation.metric("app_member_recovery_rounds_idle") == 1)
+            {
+                break (left, right);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await
+    .map_err(|_| "the members never reached idle fallback after the relay expired")?;
+    if off_a.owner(b_peer).is_some() || off_b.owner(a_peer).is_some() {
+        return Err("expected both short-lived circuits to close before idle fallback".into());
+    }
+    for (index, relay) in relays.iter().enumerate() {
+        let observed = Observation::read(&relay.node).await;
+        let accepted = observed.metric("relay_server_circuits_accepted");
+        let closed = observed.metric("relay_server_circuits_closed");
+        if accepted != 1 || closed != 1 {
+            return Err(format!(
+                "expected relay {index} to open and close exactly one circuit in the round; accepted={accepted}, closed={closed}"
+            ));
+        }
+    }
+    tokio::time::sleep(Duration::from_secs(23)).await;
+    let reservations = Observation::read(b).await;
+    for relay in relays {
+        relay.link.set(Link::Down);
+    }
+    wait_for_reservation_change(
+        b,
+        "relay_reservations_lost",
+        reservations.metric("relay_reservations_lost") + 2,
+    )
+    .await?;
+    for relay in relays {
+        relay.link.set(Link::Up);
+    }
+    wait_for_reservation_change(
+        b,
+        "relay_reservations_accepted",
+        reservations.metric("relay_reservations_accepted") + 2,
+    )
+    .await?;
+
+    let quiet_a = Observation::read(a).await;
+    let quiet_b = Observation::read(b).await;
+    for relay in relays {
+        let current = Observation::read(&relay.node).await;
+        if current.metric("relay_server_circuits_accepted") != 1 {
+            return Err("relay accepted a new member circuit without packet demand".into());
+        }
+    }
+    for (member, before, after) in [("sender", &off_a, &quiet_a), ("receiver", &off_b, &quiet_b)] {
+        if after.metric("app_member_recovery_rounds_idle") != 1 {
+            return Err(format!(
+                "{member} left idle fallback during reservation repair"
+            ));
+        }
+        for count in [
+            "app_member_recovery_candidates_admitted",
+            "discovered_address_dial_attempts",
+            "kademlia_provider_lookups",
+        ] {
+            if before.metric(count) != after.metric(count) {
+                return Err(format!(
+                    "{member}'s {count} increased after both members entered idle fallback"
+                ));
+            }
+        }
+    }
+
+    let first = packet(a.ip, b.ip, 8_000_000);
+    a.input.send(Some(first.clone())).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while let Some(received) = b.output.recv().await {
+            if received == first {
+                return Ok(());
+            }
+        }
+        Err("destination packet handle closed".into())
+    })
+    .await
+    .map_err(|_| {
+        "the only packet sent after idle fallback never reached the destination".to_owned()
+    })?
+}
+
+async fn wait_for_reservation_change(
+    member: &Node,
+    metric: &str,
+    target: u64,
+) -> Result<(), String> {
+    let mut observed = 0;
+    tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            observed = Observation::read(member).await.metric(metric);
+            if observed >= target {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .map_err(|_| format!("expected {metric} to reach {target}, observed {observed}"))
 }
 
 async fn late_close_scenario() -> Result<(), String> {
@@ -465,7 +625,26 @@ fn expired_relay_circuit_recovers_bidirectional_streams_without_physical_event()
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(scenario())
+                .block_on(scenario(false))
+                .unwrap();
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn idle_circuit_expiry_stops_member_dials_and_one_packet_wakes_the_path() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(8 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(scenario(true))
                 .unwrap();
         })
         .unwrap()
