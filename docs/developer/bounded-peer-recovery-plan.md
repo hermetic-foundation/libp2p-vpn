@@ -145,6 +145,30 @@ If a path stays warm throughout the hold, record that as warm-path evidence
 only. Do not count it as an idle-fallback wake. Verify reservation recovery
 independently; killing the only incoming relay is not the cold-wake setup.
 
+#### Pixel 8 Pro result
+
+Both trials used SDK `5f2e07e6e151a55d962f49f83137e2e2e5c5ec5b`, a
+signed Android test APK, and the staged Linux app pin.
+
+APK SHA-256: `96c7ff2332b0028244e98a86909f92754166e580cd35838c7cdbac9ab8bbfdcf`.
+
+| Initiator | Screen-off cellular hold | First overlay echo reply | Path |
+| --- | --- | --- | --- |
+| Android | 1,801.78 seconds | 0.897 seconds | Circuit relay |
+| Linux | 1,801.38 seconds | 13.492 seconds | Circuit relay |
+
+Each trial used a fresh enrollment. A Linux namespace fault closed the
+existing member path without changing the Android underlay. The fault ended
+before the hold. Both endpoints entered idle fallback with usable incoming
+relay reservations before either clock started.
+
+Member dial admissions, circuit counts, and outbound overlay packet counters
+were unchanged across both holds. Each trial sent exactly one IPv4 echo
+request after the hold, with a 35-second reply timeout.
+
+These are first-packet observations, not a latency guarantee, a warm-path
+benchmark, or a battery measurement.
+
 ## Release checks
 
 - Choose acceptable warm-path regression and cold first-payload latency before
