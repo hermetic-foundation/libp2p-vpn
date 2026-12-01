@@ -5,11 +5,219 @@ use std::{
 };
 
 use futures::StreamExt;
+use libp2p_core::Multiaddr;
 use libp2p_identify as identify;
-use libp2p_identity::Keypair;
-use libp2p_swarm::{Swarm, SwarmEvent};
+use libp2p_identity::{Keypair, PeerId};
+use libp2p_swarm::{
+    dial_opts::{DialOpts, PeerCondition},
+    dummy, ConnectionId, NetworkBehaviour, StreamUpgradeError, Swarm, SwarmEvent,
+};
 use libp2p_swarm_test::SwarmExt;
 use tracing_subscriber::EnvFilter;
+
+const FAST_INTERVAL: Duration = Duration::from_millis(50);
+
+fn on_demand_swarm() -> Swarm<identify::Behaviour> {
+    Swarm::new_ephemeral_tokio(|identity| {
+        identify::Behaviour::new(
+            identify::Config::new("on-demand-test".to_string(), identity.public())
+                .with_interval(FAST_INTERVAL)
+                .with_periodic_requests(false),
+        )
+    })
+}
+
+async fn connect_and_identify(
+    dialer: &mut Swarm<identify::Behaviour>,
+    listener: &mut Swarm<identify::Behaviour>,
+    address: Multiaddr,
+) -> (ConnectionId, ConnectionId) {
+    dialer
+        .dial(
+            DialOpts::peer_id(*listener.local_peer_id())
+                .addresses(vec![address])
+                .condition(PeerCondition::Always)
+                .build(),
+        )
+        .unwrap();
+
+    let (dialer_events, listener_events): ([identify::Event; 2], [identify::Event; 2]) =
+        libp2p_swarm_test::drive(dialer, listener).await;
+
+    fn exchanged(events: [identify::Event; 2]) -> ConnectionId {
+        use identify::Event::{Received, Sent};
+        match events {
+            [Received { connection_id, .. }, Sent {
+                connection_id: reply,
+                ..
+            }]
+            | [Sent {
+                connection_id: reply,
+                ..
+            }, Received { connection_id, .. }] => {
+                assert_eq!(connection_id, reply);
+                connection_id
+            }
+            other => panic!("expected the initial Identify exchange, got {other:?}"),
+        }
+    }
+
+    (exchanged(dialer_events), exchanged(listener_events))
+}
+
+async fn assert_identify_quiet<B>(local: &mut Swarm<identify::Behaviour>, remote: &mut Swarm<B>)
+where
+    B: NetworkBehaviour,
+    B::ToSwarm: std::fmt::Debug,
+{
+    fn assert_quiet<E: std::fmt::Debug>(event: SwarmEvent<E>) {
+        assert!(
+            !matches!(
+                event,
+                SwarmEvent::Behaviour(_) | SwarmEvent::ConnectionClosed { .. }
+            ),
+            "expected the connection to stay open without Identify activity, got {event:?}"
+        );
+    }
+
+    let wait = tokio::time::sleep(FAST_INTERVAL * 5);
+    tokio::pin!(wait);
+    loop {
+        tokio::select! {
+            biased;
+            event = local.select_next_some() => assert_quiet(event),
+            event = remote.select_next_some() => assert_quiet(event),
+            _ = &mut wait => break,
+        }
+    }
+}
+
+#[tokio::test]
+async fn initial_exchange_without_periodic_requests_still_accepts_push() {
+    let mut dialer = on_demand_swarm();
+    let mut listener = on_demand_swarm();
+    let (address, _) = listener.listen().await;
+    let (dialer_connection, listener_connection) =
+        connect_and_identify(&mut dialer, &mut listener, address).await;
+
+    assert_identify_quiet(&mut dialer, &mut listener).await;
+
+    let pushed_address: Multiaddr = "/ip4/192.0.2.1/tcp/4001".parse().unwrap();
+    listener.add_external_address(pushed_address.clone());
+    listener.behaviour_mut().push([*dialer.local_peer_id()]);
+
+    match libp2p_swarm_test::drive(&mut dialer, &mut listener).await {
+        (
+            [identify::Event::Received {
+                connection_id,
+                info,
+                ..
+            }],
+            [identify::Event::Pushed {
+                connection_id: pushed,
+                ..
+            }],
+        ) => {
+            assert_eq!(connection_id, dialer_connection);
+            assert_eq!(pushed, listener_connection);
+            assert!(info.listen_addrs.contains(&pushed_address));
+        }
+        other => panic!("expected a pushed Identify update, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn demand_refresh_reads_current_info_on_the_requested_connection() {
+    let mut dialer = on_demand_swarm();
+    let mut listener = on_demand_swarm();
+    let (address, _) = listener.listen().await;
+    let (other_connection, other_response) =
+        connect_and_identify(&mut dialer, &mut listener, address.clone()).await;
+    let (requested, response) = connect_and_identify(&mut dialer, &mut listener, address).await;
+    assert_ne!(requested, other_connection);
+
+    let refreshed_address: Multiaddr = "/ip4/192.0.2.2/tcp/4001".parse().unwrap();
+    listener.add_external_address(refreshed_address.clone());
+    assert_identify_quiet(&mut dialer, &mut listener).await;
+
+    let peer = *listener.local_peer_id();
+    assert!(!dialer.behaviour_mut().request(PeerId::random(), requested));
+    assert!(!dialer
+        .behaviour_mut()
+        .request(peer, ConnectionId::new_unchecked(usize::MAX)));
+    for (requested, response) in [(requested, response), (other_connection, other_response)] {
+        for _ in 0..32 {
+            assert!(dialer.behaviour_mut().request(peer, requested));
+        }
+
+        match libp2p_swarm_test::drive(&mut dialer, &mut listener).await {
+            (
+                [identify::Event::Received {
+                    connection_id,
+                    info,
+                    ..
+                }],
+                [identify::Event::Sent {
+                    connection_id: sent,
+                    ..
+                }],
+            ) => {
+                assert_eq!(connection_id, requested);
+                assert_eq!(sent, response);
+                assert!(info.listen_addrs.contains(&refreshed_address));
+            }
+            other => panic!("expected a response to an explicit Identify request, got {other:?}"),
+        }
+        assert_identify_quiet(&mut dialer, &mut listener).await;
+    }
+
+    assert!(dialer.close_connection(requested));
+    dialer
+        .wait(|event| match event {
+            SwarmEvent::ConnectionClosed { connection_id, .. } if connection_id == requested => {
+                Some(())
+            }
+            _ => None,
+        })
+        .await;
+    assert!(!dialer.behaviour_mut().request(peer, requested));
+    assert!(dialer.behaviour_mut().request(peer, other_connection));
+}
+
+#[tokio::test]
+async fn failed_initial_request_and_push_do_not_restart_periodic_requests() {
+    let mut dialer = on_demand_swarm();
+    let mut listener = Swarm::new_ephemeral_tokio(|_| dummy::Behaviour);
+    let (address, _) = listener.listen().await;
+    let peer = *listener.local_peer_id();
+    let opts = DialOpts::peer_id(peer).addresses(vec![address]).build();
+    let connection = opts.connection_id();
+    dialer.dial(opts).unwrap();
+
+    async fn assert_negotiation_failure(
+        dialer: &mut Swarm<identify::Behaviour>,
+        listener: &mut Swarm<dummy::Behaviour>,
+        connection: ConnectionId,
+    ) {
+        let ([event], []): ([identify::Event; 1], [std::convert::Infallible; 0]) =
+            libp2p_swarm_test::drive(dialer, listener).await;
+        assert!(
+            matches!(event, identify::Event::Error {
+                connection_id,
+                error: StreamUpgradeError::NegotiationFailed,
+                ..
+            } if connection_id == connection),
+            "expected refusal of an unsupported Identify upgrade, got {event:?}"
+        );
+        assert_identify_quiet(dialer, listener).await;
+    }
+
+    assert_negotiation_failure(&mut dialer, &mut listener, connection).await;
+    dialer.behaviour_mut().push([peer]);
+    assert_negotiation_failure(&mut dialer, &mut listener, connection).await;
+    assert!(dialer.behaviour_mut().request(peer, connection));
+    assert_negotiation_failure(&mut dialer, &mut listener, connection).await;
+}
 
 #[tokio::test]
 async fn periodic_identify() {

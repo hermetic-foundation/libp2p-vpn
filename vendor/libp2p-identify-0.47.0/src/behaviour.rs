@@ -33,14 +33,15 @@ use libp2p_core::{
 };
 use libp2p_identity::{Keypair, PeerId, PublicKey};
 use libp2p_swarm::{
-    behaviour::{ConnectionClosed, ConnectionEstablished, DialFailure, FromSwarm},
+    _address_translation,
+    behaviour::{ConnectionClosed, ConnectionEstablished, DialFailure, FromSwarm, ListenFailure},
     ConnectionDenied, ConnectionId, DialError, ExternalAddresses, ListenAddresses,
     NetworkBehaviour, NotifyHandler, PeerAddresses, StreamUpgradeError, THandler, THandlerInEvent,
-    THandlerOutEvent, ToSwarm, _address_translation,
+    THandlerOutEvent, ToSwarm,
 };
 
 use crate::{
-    handler::{self, Handler, InEvent},
+    handler::{self, Handler, InEvent, RequestSlot},
     protocol::{Info, UpgradeError},
 };
 
@@ -87,15 +88,16 @@ fn is_tcp_addr(addr: &Multiaddr) -> bool {
     matches!(first, Ip4(_) | Ip6(_) | Dns(_) | Dns4(_) | Dns6(_)) && matches!(second, Tcp(_))
 }
 
-/// Network behaviour that automatically identifies nodes periodically, returns information
-/// about them, and answers identify queries from other nodes.
+/// Network behaviour that identifies peers on connection and answers incoming identify queries.
+/// After the initial request, it can identify peers periodically or on demand.
 ///
 /// All external addresses of the local node supposedly observed by remotes
 /// are reported via [`ToSwarm::NewExternalAddrCandidate`].
 pub struct Behaviour {
     config: Config,
-    /// For each peer we're connected to, the observed address to send back to it.
-    connected: HashMap<PeerId, HashMap<ConnectionId, Multiaddr>>,
+    connected: HashMap<PeerId, HashMap<ConnectionId, RequestSlot>>,
+    // The swarm reports admission or failure before constructing the next handler.
+    pending_connection: Option<(ConnectionId, RequestSlot)>,
 
     /// The address a remote observed for us.
     our_observed_addresses: HashMap<ConnectionId, Multiaddr>,
@@ -134,6 +136,8 @@ pub struct Config {
     ///
     /// Defaults to 5 minutes.
     interval: Duration,
+
+    periodic_requests: bool,
 
     /// Whether new or expired listen addresses of the local node should
     /// trigger an active push of an identify message to all connected peers.
@@ -181,6 +185,7 @@ impl Config {
             agent_version: format!("rust-libp2p/{}", env!("CARGO_PKG_VERSION")),
             local_key: Arc::new(key.into()),
             interval: Duration::from_secs(5 * 60),
+            periodic_requests: true,
             push_listen_addr_updates: false,
             cache_size: 100,
             hide_listen_addrs: false,
@@ -194,9 +199,18 @@ impl Config {
     }
 
     /// Configures the interval at which identification requests are
-    /// sent to peers after the initial request.
+    /// sent to peers after the initial request when periodic requests are enabled.
     pub fn with_interval(mut self, d: Duration) -> Self {
         self.interval = d;
+        self
+    }
+
+    /// Enables or disables periodic identification requests after the initial request.
+    ///
+    /// Enabled by default. Disabling this does not affect incoming requests, Identify Push,
+    /// or requests made with [`Behaviour::request`].
+    pub fn with_periodic_requests(mut self, enabled: bool) -> Self {
+        self.periodic_requests = enabled;
         self
     }
 
@@ -267,6 +281,7 @@ impl Behaviour {
         Self {
             config,
             connected: HashMap::new(),
+            pending_connection: None,
             our_observed_addresses: Default::default(),
             outbound_connections_with_ephemeral_port: Default::default(),
             events: VecDeque::new(),
@@ -295,25 +310,87 @@ impl Behaviour {
         }
     }
 
+    /// Requests fresh Identify information from a peer on the specified connection.
+    ///
+    /// Returns `false` if the connection is not known for this peer. Returns `true` if
+    /// a request was queued or an existing queued or in-flight request will be used.
+    /// The request never falls back to another connection. Results use the usual [`Event`]s.
+    pub fn request(&mut self, peer: PeerId, connection: ConnectionId) -> bool {
+        let Some(slot) = self
+            .connected
+            .get(&peer)
+            .and_then(|conns| conns.get(&connection))
+        else {
+            return false;
+        };
+
+        if let Some(request) = slot.acquire() {
+            self.events.push_back(ToSwarm::NotifyHandler {
+                peer_id: peer,
+                handler: NotifyHandler::One(connection),
+                event: InEvent::Request(request),
+            });
+        }
+
+        true
+    }
+
+    fn new_handler(
+        &mut self,
+        peer: PeerId,
+        connection: ConnectionId,
+        observed_addr: Multiaddr,
+    ) -> Handler {
+        let (handler, slot) = Handler::new(
+            self.config
+                .periodic_requests
+                .then_some(self.config.interval),
+            peer,
+            self.config.local_key.clone(),
+            self.config.protocol_version.clone(),
+            self.config.agent_version.clone(),
+            observed_addr,
+            self.all_addresses(),
+        );
+        self.pending_connection = Some((connection, slot));
+        handler
+    }
+
+    fn take_pending_connection(&mut self, connection: ConnectionId) -> Option<RequestSlot> {
+        if self.pending_connection.as_ref().map(|(id, _)| *id) == Some(connection) {
+            return self.pending_connection.take().map(|(_, slot)| slot);
+        }
+
+        None
+    }
+
     fn on_connection_established(
         &mut self,
         ConnectionEstablished {
             peer_id,
-            connection_id: conn,
+            connection_id,
             endpoint,
             failed_addresses,
             ..
         }: ConnectionEstablished,
     ) {
-        let addr = match endpoint {
-            ConnectedPoint::Dialer { address, .. } => address.clone(),
-            ConnectedPoint::Listener { send_back_addr, .. } => send_back_addr.clone(),
-        };
+        if let Some(slot) = self.take_pending_connection(connection_id) {
+            self.connected
+                .entry(peer_id)
+                .or_default()
+                .insert(connection_id, slot);
+        }
 
-        self.connected
-            .entry(peer_id)
-            .or_default()
-            .insert(conn, addr);
+        if matches!(
+            endpoint,
+            ConnectedPoint::Dialer {
+                port_use: PortUse::New,
+                ..
+            }
+        ) {
+            self.outbound_connections_with_ephemeral_port
+                .insert(connection_id);
+        }
 
         if let Some(cache) = self.discovered_peers.0.as_mut() {
             for addr in failed_addresses {
@@ -390,20 +467,12 @@ impl NetworkBehaviour for Behaviour {
 
     fn handle_established_inbound_connection(
         &mut self,
-        _: ConnectionId,
+        connection: ConnectionId,
         peer: PeerId,
         _: &Multiaddr,
         remote_addr: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
-        Ok(Handler::new(
-            self.config.interval,
-            peer,
-            self.config.local_key.clone(),
-            self.config.protocol_version.clone(),
-            self.config.agent_version.clone(),
-            remote_addr.clone(),
-            self.all_addresses(),
-        ))
+        Ok(self.new_handler(peer, connection, remote_addr.clone()))
     }
 
     fn handle_established_outbound_connection(
@@ -412,7 +481,7 @@ impl NetworkBehaviour for Behaviour {
         peer: PeerId,
         addr: &Multiaddr,
         _: Endpoint,
-        port_use: PortUse,
+        _: PortUse,
     ) -> Result<THandler<Self>, ConnectionDenied> {
         // Contrary to inbound events, outbound events are full-p2p qualified
         // so we remove /p2p/ in order to be homogeneous
@@ -423,22 +492,9 @@ impl NetworkBehaviour for Behaviour {
             addr.pop();
         }
 
-        if port_use == PortUse::New {
-            self.outbound_connections_with_ephemeral_port
-                .insert(connection_id);
-        }
-
-        Ok(Handler::new(
-            self.config.interval,
-            peer,
-            self.config.local_key.clone(),
-            self.config.protocol_version.clone(),
-            self.config.agent_version.clone(),
-            // TODO: This is weird? That is the public address we dialed,
-            // shouldn't need to tell the other party?
-            addr.clone(),
-            self.all_addresses(),
-        ))
+        // TODO: This is weird? That is the public address we dialed,
+        // shouldn't need to tell the other party?
+        Ok(self.new_handler(peer, connection_id, addr))
     }
 
     fn on_connection_handler_event(
@@ -576,13 +632,13 @@ impl NetworkBehaviour for Behaviour {
             FromSwarm::ConnectionClosed(ConnectionClosed {
                 peer_id,
                 connection_id,
-                remaining_established,
                 ..
             }) => {
-                if remaining_established == 0 {
-                    self.connected.remove(&peer_id);
-                } else if let Some(addrs) = self.connected.get_mut(&peer_id) {
-                    addrs.remove(&connection_id);
+                if let Entry::Occupied(mut connections) = self.connected.entry(peer_id) {
+                    connections.get_mut().remove(&connection_id);
+                    if connections.get().is_empty() {
+                        connections.remove();
+                    }
                 }
 
                 self.our_observed_addresses.remove(&connection_id);
@@ -590,11 +646,13 @@ impl NetworkBehaviour for Behaviour {
                     .remove(&connection_id);
             }
             FromSwarm::DialFailure(DialFailure {
-                peer_id: Some(peer_id),
+                peer_id,
+                connection_id,
                 error,
-                ..
             }) => {
-                if let Some(cache) = self.discovered_peers.0.as_mut() {
+                self.take_pending_connection(connection_id);
+
+                if let (Some(peer_id), Some(cache)) = (peer_id, self.discovered_peers.0.as_mut()) {
                     match error {
                         DialError::Transport(errors) => {
                             for (addr, _error) in errors {
@@ -608,6 +666,9 @@ impl NetworkBehaviour for Behaviour {
                         _ => (),
                     };
                 }
+            }
+            FromSwarm::ListenFailure(ListenFailure { connection_id, .. }) => {
+                self.take_pending_connection(connection_id);
             }
             _ => {}
         }
@@ -732,6 +793,52 @@ impl KeyType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_handler_is_not_an_established_connection() {
+        let identity = Keypair::generate_ed25519();
+        let mut behaviour = Behaviour::new(Config::new("test".into(), identity.public()));
+        let peer_id = PeerId::random();
+        let local_addr = "/memory/1".parse().unwrap();
+        let remote_addr = "/memory/2".parse().unwrap();
+        let rejected = ConnectionId::new_unchecked(1);
+        let accepted = ConnectionId::new_unchecked(2);
+
+        drop(
+            behaviour
+                .handle_established_inbound_connection(rejected, peer_id, &local_addr, &remote_addr)
+                .unwrap(),
+        );
+        assert!(!behaviour.request(peer_id, rejected));
+        behaviour.on_swarm_event(FromSwarm::ListenFailure(ListenFailure {
+            local_addr: &local_addr,
+            send_back_addr: &remote_addr,
+            error: &libp2p_swarm::ListenError::Denied {
+                cause: ConnectionDenied::new(std::io::Error::other(
+                    "rejected by another behaviour",
+                )),
+            },
+            connection_id: rejected,
+            peer_id: Some(peer_id),
+        }));
+
+        let _handler = behaviour
+            .handle_established_inbound_connection(accepted, peer_id, &local_addr, &remote_addr)
+            .unwrap();
+        assert!(!behaviour.request(peer_id, accepted));
+        behaviour.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
+            peer_id,
+            connection_id: accepted,
+            endpoint: &ConnectedPoint::Listener {
+                local_addr,
+                send_back_addr: remote_addr,
+            },
+            failed_addresses: &[],
+            other_established: 0,
+        }));
+        assert!(behaviour.request(peer_id, accepted));
+        assert!(!behaviour.request(peer_id, rejected));
+    }
 
     #[test]
     fn check_multiaddr_matches_peer_id() {

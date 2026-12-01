@@ -20,7 +20,10 @@
 
 use std::{
     collections::HashSet,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -54,32 +57,25 @@ use crate::{
 const STREAM_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_CONCURRENT_STREAMS_PER_CONNECTION: usize = 10;
 
+type OutboundProtocol = Either<ReadyUpgrade<StreamProtocol>, ReadyUpgrade<StreamProtocol>>;
+type OutboundOpenInfo = Option<IdentifyRequest>;
+type HandlerEvent = ConnectionHandlerEvent<OutboundProtocol, OutboundOpenInfo, Event>;
+
 /// Protocol handler for sending and receiving identification requests.
 ///
-/// Outbound requests are sent periodically. The handler performs expects
-/// at least one identification request to be answered by the remote before
-/// permitting the underlying connection to be closed.
+/// The handler sends one initial request, followed by periodic or explicit requests.
 pub struct Handler {
     remote_peer_id: PeerId,
     /// Pending events to yield.
-    events: SmallVec<
-        [ConnectionHandlerEvent<
-            Either<ReadyUpgrade<StreamProtocol>, ReadyUpgrade<StreamProtocol>>,
-            (),
-            Event,
-        >; 4],
-    >,
+    events: SmallVec<[HandlerEvent; 4]>,
 
     active_streams: futures_bounded::FuturesSet<Result<Success, UpgradeError>>,
 
-    /// Future that fires when we need to identify the node again.
-    trigger_next_identify: Delay,
+    request_slot: RequestSlot,
+    queued_request: Option<IdentifyRequest>,
+    periodic_requests: Option<PeriodicRequests>,
 
-    /// Whether we have exchanged at least one periodic identify.
-    exchanged_one_periodic_identify: bool,
-
-    /// The interval of `trigger_next_identify`, i.e. the recurrent delay.
-    interval: Duration,
+    received_identify_request: bool,
 
     /// The key of the local peer.
     local_key: Arc<KeyType>,
@@ -108,6 +104,35 @@ pub struct Handler {
 pub enum InEvent {
     AddressesChanged(HashSet<Multiaddr>),
     Push,
+    Request(IdentifyRequest),
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct RequestSlot(Arc<AtomicBool>);
+
+impl RequestSlot {
+    pub(crate) fn acquire(&self) -> Option<IdentifyRequest> {
+        // This flag guards the slot only; it does not publish any other data.
+        self.0
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .ok()
+            .map(|_| IdentifyRequest(self.0.clone()))
+    }
+}
+
+/// Owns the request slot from queueing through negotiation and response.
+#[derive(Debug)]
+pub struct IdentifyRequest(Arc<AtomicBool>);
+
+impl Drop for IdentifyRequest {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+}
+
+struct PeriodicRequests {
+    interval: Duration,
+    delay: Delay,
 }
 
 /// Event produced by the `Handler`.
@@ -127,24 +152,29 @@ pub enum Event {
 impl Handler {
     /// Creates a new `Handler`.
     pub(crate) fn new(
-        interval: Duration,
+        interval: Option<Duration>,
         remote_peer_id: PeerId,
         local_key: Arc<KeyType>,
         protocol_version: String,
         agent_version: String,
         observed_addr: Multiaddr,
         external_addresses: HashSet<Multiaddr>,
-    ) -> Self {
-        Self {
+    ) -> (Self, RequestSlot) {
+        let request_slot = RequestSlot::default();
+        let handler = Self {
             remote_peer_id,
             events: SmallVec::new(),
             active_streams: futures_bounded::FuturesSet::new(
                 STREAM_TIMEOUT,
                 MAX_CONCURRENT_STREAMS_PER_CONNECTION,
             ),
-            trigger_next_identify: Delay::new(Duration::ZERO),
-            exchanged_one_periodic_identify: false,
-            interval,
+            request_slot: request_slot.clone(),
+            queued_request: request_slot.acquire(),
+            periodic_requests: interval.map(|interval| PeriodicRequests {
+                interval,
+                delay: Delay::new(interval),
+            }),
+            received_identify_request: false,
             local_key,
             protocol_version,
             agent_version,
@@ -153,7 +183,8 @@ impl Handler {
             remote_supported_protocols: HashSet::default(),
             remote_info: Default::default(),
             external_addresses,
-        }
+        };
+        (handler, request_slot)
     }
 
     fn on_fully_negotiated_inbound(
@@ -175,7 +206,7 @@ impl Handler {
                 {
                     tracing::warn!("Dropping inbound stream because we are at capacity");
                 } else {
-                    self.exchanged_one_periodic_identify = true;
+                    self.received_identify_request = true;
                 }
             }
             future::Either::Right(stream) => {
@@ -195,14 +226,19 @@ impl Handler {
     fn on_fully_negotiated_outbound(
         &mut self,
         FullyNegotiatedOutbound {
-            protocol: output, ..
-        }: FullyNegotiatedOutbound<<Self as ConnectionHandler>::OutboundProtocol>,
+            protocol: output,
+            info: request,
+        }: FullyNegotiatedOutbound<OutboundProtocol, OutboundOpenInfo>,
     ) {
         match output {
             future::Either::Left(stream) => {
                 if self
                     .active_streams
-                    .try_push(protocol::recv_identify(stream).map_ok(Success::ReceivedIdentify))
+                    .try_push(async move {
+                        let result = protocol::recv_identify(stream).await;
+                        drop(request);
+                        result.map(Success::ReceivedIdentify)
+                    })
                     .is_err()
                 {
                     tracing::warn!("Dropping outbound identify stream because we are at capacity");
@@ -297,6 +333,22 @@ impl Handler {
             .collect::<Vec<_>>()
             .join(", ")
     }
+
+    fn open_identify(&mut self, request: IdentifyRequest) -> HandlerEvent {
+        self.reset_periodic_timer();
+        ConnectionHandlerEvent::OutboundSubstreamRequest {
+            protocol: SubstreamProtocol::new(
+                Either::Left(ReadyUpgrade::new(PROTOCOL_NAME)),
+                Some(request),
+            ),
+        }
+    }
+
+    fn reset_periodic_timer(&mut self) {
+        if let Some(periodic) = &mut self.periodic_requests {
+            periodic.delay.reset(periodic.interval);
+        }
+    }
 }
 
 impl ConnectionHandler for Handler {
@@ -304,8 +356,8 @@ impl ConnectionHandler for Handler {
     type ToBehaviour = Event;
     type InboundProtocol =
         SelectUpgrade<ReadyUpgrade<StreamProtocol>, ReadyUpgrade<StreamProtocol>>;
-    type OutboundProtocol = Either<ReadyUpgrade<StreamProtocol>, ReadyUpgrade<StreamProtocol>>;
-    type OutboundOpenInfo = ();
+    type OutboundProtocol = OutboundProtocol;
+    type OutboundOpenInfo = OutboundOpenInfo;
     type InboundOpenInfo = ();
 
     fn listen_protocol(&self) -> SubstreamProtocol<Self::InboundProtocol> {
@@ -328,32 +380,22 @@ impl ConnectionHandler for Handler {
                     .push(ConnectionHandlerEvent::OutboundSubstreamRequest {
                         protocol: SubstreamProtocol::new(
                             Either::Right(ReadyUpgrade::new(PUSH_PROTOCOL_NAME)),
-                            (),
+                            None,
                         ),
                     });
             }
+            InEvent::Request(request) => self.queued_request = Some(request),
         }
     }
 
     #[tracing::instrument(level = "trace", name = "ConnectionHandler::poll", skip(self, cx))]
-    fn poll(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<ConnectionHandlerEvent<Self::OutboundProtocol, (), Event>> {
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<HandlerEvent> {
         if let Some(event) = self.events.pop() {
             return Poll::Ready(event);
         }
 
-        // Poll the future that fires when we need to identify the node again.
-        if let Poll::Ready(()) = self.trigger_next_identify.poll_unpin(cx) {
-            self.trigger_next_identify.reset(self.interval);
-            let event = ConnectionHandlerEvent::OutboundSubstreamRequest {
-                protocol: SubstreamProtocol::new(
-                    Either::Left(ReadyUpgrade::new(PROTOCOL_NAME)),
-                    (),
-                ),
-            };
-            return Poll::Ready(event);
+        if let Some(request) = self.queued_request.take() {
+            return Poll::Ready(self.open_identify(request));
         }
 
         while let Poll::Ready(ready) = self.active_streams.poll_unpin(cx) {
@@ -413,12 +455,20 @@ impl ConnectionHandler for Handler {
             }
         }
 
+        if let Some(periodic) = &mut self.periodic_requests {
+            if periodic.delay.poll_unpin(cx).is_ready() {
+                if let Some(request) = self.request_slot.acquire() {
+                    return Poll::Ready(self.open_identify(request));
+                }
+            }
+        }
+
         Poll::Pending
     }
 
     fn on_connection_event(
         &mut self,
-        event: ConnectionEvent<Self::InboundProtocol, Self::OutboundProtocol>,
+        event: ConnectionEvent<Self::InboundProtocol, Self::OutboundProtocol, (), OutboundOpenInfo>,
     ) {
         match event {
             ConnectionEvent::FullyNegotiatedInbound(fully_negotiated_inbound) => {
@@ -433,7 +483,7 @@ impl ConnectionHandler for Handler {
                         error.map_upgrade_err(|e| libp2p_core::util::unreachable(e.into_inner())),
                     ),
                 ));
-                self.trigger_next_identify.reset(self.interval);
+                self.reset_periodic_timer();
             }
             ConnectionEvent::LocalProtocolsChange(change) => {
                 let before = tracing::enabled!(Level::DEBUG)
@@ -444,7 +494,7 @@ impl ConnectionHandler for Handler {
                     .then(|| self.local_protocols_to_string())
                     .unwrap_or_default();
 
-                if protocols_changed && self.exchanged_one_periodic_identify {
+                if protocols_changed && self.received_identify_request {
                     tracing::debug!(
                         peer=%self.remote_peer_id,
                         %before,
@@ -456,7 +506,7 @@ impl ConnectionHandler for Handler {
                         .push(ConnectionHandlerEvent::OutboundSubstreamRequest {
                             protocol: SubstreamProtocol::new(
                                 Either::Right(ReadyUpgrade::new(PUSH_PROTOCOL_NAME)),
-                                (),
+                                None,
                             ),
                         });
                 }
@@ -471,4 +521,45 @@ enum Success {
     ReceivedIdentify(Info),
     SentIdentifyPush(Info),
     ReceivedIdentifyPush(PushInfo),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_slot_stays_occupied_during_negotiation() {
+        let (mut handler, slot) = Handler::new(
+            None,
+            PeerId::random(),
+            Arc::new(libp2p_identity::Keypair::generate_ed25519().public().into()),
+            "test".into(),
+            "test".into(),
+            Multiaddr::empty(),
+            HashSet::new(),
+        );
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(slot.acquire().is_none());
+
+        let Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest { protocol }) =
+            handler.poll(&mut cx)
+        else {
+            panic!("expected an initial Identify request");
+        };
+        assert!(slot.acquire().is_none());
+
+        handler.on_connection_event(ConnectionEvent::DialUpgradeError(DialUpgradeError {
+            info: None,
+            error: StreamUpgradeError::NegotiationFailed,
+        }));
+        assert!(slot.acquire().is_none());
+
+        let (_, info) = protocol.into_upgrade();
+        handler.on_connection_event(ConnectionEvent::DialUpgradeError(DialUpgradeError {
+            info,
+            error: StreamUpgradeError::NegotiationFailed,
+        }));
+        assert!(slot.acquire().is_some());
+        assert!(handler.periodic_requests.is_none());
+    }
 }

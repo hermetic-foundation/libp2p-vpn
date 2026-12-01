@@ -20,8 +20,9 @@
 
 //! Implementation of the [Identify](https://github.com/libp2p/specs/blob/master/identify/README.md) protocol.
 //!
-//! This implementation of the protocol periodically exchanges
-//! [`Info`] messages between the peers on an established connection.
+//! This implementation periodically exchanges [`Info`] messages by default.
+//! Periodic requests can be [disabled](Config::with_periodic_requests) in favor of
+//! [explicit requests](Behaviour::request).
 //!
 //! At least one identification request is sent on a newly established
 //! connection, beyond which the behaviour does not keep connections alive.

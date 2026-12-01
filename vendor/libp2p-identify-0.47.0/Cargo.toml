@@ -92,17 +92,26 @@ path = "../libp2p-swarm-0.47.1"
 version = "0.47.0"
 features = ["macros"]
 
+[dev-dependencies.libp2p-swarm-test]
+version = "0.6.0"
+
 [dev-dependencies.tokio]
 version = "1.38"
 features = [
     "macros",
     "rt-multi-thread",
+    "time",
 ]
 default-features = false
 
 [dev-dependencies.tracing-subscriber]
 version = "0.3.19"
 features = ["env-filter"]
+
+# The swarm test helper must use the same core and swarm types as Identify.
+[patch.crates-io]
+libp2p-core = { path = "../libp2p-core-0.43.2" }
+libp2p-swarm = { path = "../libp2p-swarm-0.47.1" }
 
 [lints.clippy]
 dbg_macro = "warn"
