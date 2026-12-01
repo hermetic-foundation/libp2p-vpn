@@ -15,7 +15,7 @@ const PACKET_PHASE_DEADLINE: Duration = Duration::from_secs(3);
 const BACKGROUND_DEADLINE: Duration = Duration::from_secs(5);
 const CLEANUP_DEADLINE: Duration = Duration::from_secs(2);
 const SATURATED_DWELL: Duration = Duration::from_millis(750);
-const AUTONAT_DWELL: Duration = Duration::from_millis(250);
+const INCOMING_RECOVERY_DWELL: Duration = Duration::from_millis(250);
 const BACKGROUND_DWELL: Duration = Duration::from_millis(500);
 const REPLICATION_INTERVAL: Duration = Duration::from_millis(100);
 const PACKETS_PER_DIRECTION: usize = 16;
@@ -145,7 +145,7 @@ struct Contention {
 #[derive(Clone, Copy, Debug)]
 enum Phase {
     Saturated,
-    AutoNat,
+    IncomingRecovery,
     Background,
     Clean,
 }
@@ -164,7 +164,7 @@ impl Contention {
                 );
             }
             match phase {
-                Phase::Saturated | Phase::AutoNat => assert_eq!(usage.retained, 32),
+                Phase::Saturated | Phase::IncomingRecovery => assert_eq!(usage.retained, 32),
                 Phase::Background => assert!((1..=2).contains(&usage.retained)),
                 Phase::Clean => assert_eq!(usage.retained, 0),
             }
@@ -183,14 +183,14 @@ impl Contention {
             }
             assert!(dht(&self.nodes[1], role).query_pool_usage().retained <= 32);
         }
-        if matches!(phase, Phase::AutoNat) {
-            assert_eq!(self.maintenance.pending_queries(), 1);
-            let query = self.maintenance.queries.iter().next().unwrap();
-            assert!(self.nodes[0].swarm.behaviour().kad.query_is_retained(query));
-        } else {
-            assert_eq!(self.maintenance.pending_queries(), 0);
-            assert!(self.maintenance.started_at.is_none());
-        }
+        let owned = self.nodes[0]
+            .swarm
+            .behaviour()
+            .kad
+            .iter_queries()
+            .filter(|query| self.maintenance.incoming.owns(query.id()))
+            .count();
+        assert_eq!(owned, usize::from(matches!(phase, Phase::IncomingRecovery)));
         for side in 0..2 {
             assert!(
                 self.nodes[side]
@@ -273,17 +273,18 @@ impl Contention {
         }
     }
 
-    fn trigger_autonat(&mut self) {
-        handle_autonat_event_monotonic_at(
-            &mut self.nodes[0].swarm,
-            &mut self.auto_relay,
-            &mut self.maintenance,
-            &DiscoveredPeerAddresses::default(),
-            &self.metrics,
-            false,
-            autonat::Event::StatusChanged {
-                old: autonat::NatStatus::Unknown,
-                new: autonat::NatStatus::Private,
+    fn drive_incoming_recovery(&mut self) {
+        incoming_recovery::drive(
+            &mut self.nodes[0],
+            incoming_recovery::RecoveryContext {
+                state: &mut self.auto_relay,
+                maintenance: &mut self.maintenance,
+                readiness: &RelayReadiness::default(),
+                epochs: &ConnectionEpochs::default(),
+                connections: &HashMap::new(),
+                backoff: &PublicDiscoveryBackoff::default(),
+                holdoff_until: None,
+                metrics: &self.metrics,
             },
             Instant::now(),
         );
@@ -516,10 +517,8 @@ async fn exercise_contention(protocol: &'static str, listen: &str) {
         test.record_keys.push(key);
         test.held_queries.push(queries);
     }
-    let maintenance_due = test.maintenance.next_due;
-    test.trigger_autonat();
-    assert_eq!(test.maintenance.next_due, maintenance_due);
-    assert_eq!(test.maintenance.pending_queries(), 0);
+    test.drive_incoming_recovery();
+    assert!(!test.maintenance.incoming.pending());
     assert_eq!(
         test.metrics
             .snapshot(crate::queue::QueueStats::default())
@@ -558,26 +557,28 @@ async fn exercise_contention(protocol: &'static str, listen: &str) {
             .retained,
         31
     );
-    test.trigger_autonat();
-    assert_eq!(test.maintenance.pending_queries(), 1);
+    test.drive_incoming_recovery();
+    assert!(test.maintenance.incoming.pending());
     assert_eq!(
         test.metrics
             .snapshot(crate::queue::QueueStats::default())
             .auto_relay_discovery_queries,
         1
     );
-    assert_eq!(
-        test.maintenance.next_due,
-        test.maintenance.started_at.unwrap() + Duration::from_secs(120)
-    );
-    test.packets(Phase::AutoNat, AUTONAT_DWELL, PACKET_PHASE_DEADLINE, 1)
-        .await;
+    test.packets(
+        Phase::IncomingRecovery,
+        INCOMING_RECOVERY_DWELL,
+        PACKET_PHASE_DEADLINE,
+        1,
+    )
+    .await;
     assert_eq!(test.held_queries[0].len(), 31);
     assert!(test.background_seen.is_empty());
 
     assert_eq!(
         test.maintenance
-            .cancel_queries(&mut test.nodes[0].swarm.behaviour_mut().kad),
+            .incoming
+            .reset(&mut test.nodes[0].swarm.behaviour_mut().kad, Instant::now()),
         1
     );
     for role in 0..roles {

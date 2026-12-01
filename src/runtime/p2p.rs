@@ -523,10 +523,13 @@ pub(crate) fn build_node_with_startup_members(
         .build();
 
     let relay_reservations_started = config.relay_reservations.len();
+    let include_autonat_bootstrap = !(matches!(member_dials, StartupMemberDials::RunnerOwned)
+        && public_pairing_uses_primary_kad);
     let configured_relay_reservation_listeners =
         install_listeners_and_dials(&mut swarm, config, member_dials, &mut dial_started)?;
     seed_public_pairing_kademlia(&mut swarm)?;
-    let autonat_servers_registered = register_autonat_servers(&mut swarm, config);
+    let autonat_servers_registered =
+        register_autonat_servers(&mut swarm, config, include_autonat_bootstrap);
     let (kademlia_rendezvous_key, kademlia_membership_records_key, kademlia) =
         start_configured_kademlia(&mut swarm, config)?;
 
@@ -600,12 +603,16 @@ fn start_configured_kademlia(
     Ok((rendezvous_key, membership_records_key, startup))
 }
 
-fn register_autonat_servers(swarm: &mut Swarm<Behaviour>, config: &HostConfig) -> usize {
+fn register_autonat_servers(
+    swarm: &mut Swarm<Behaviour>,
+    config: &HostConfig,
+    include_bootstrap: bool,
+) -> usize {
     let Some(autonat) = swarm.behaviour_mut().autonat.as_mut() else {
         return 0;
     };
     let mut registered = 0;
-    for (peer, address) in autonat_server_addresses(config) {
+    for (peer, address) in autonat_server_addresses(config, include_bootstrap) {
         autonat.add_server(peer, Some(address));
         registered += 1;
     }
@@ -613,11 +620,18 @@ fn register_autonat_servers(swarm: &mut Swarm<Behaviour>, config: &HostConfig) -
     registered
 }
 
-fn autonat_server_addresses(config: &HostConfig) -> Vec<(PeerId, Multiaddr)> {
+fn autonat_server_addresses(
+    config: &HostConfig,
+    include_bootstrap: bool,
+) -> Vec<(PeerId, Multiaddr)> {
     let mut addresses = Vec::new();
     let relay_peers = relay_peer_addresses_from_reservations(&config.relay_reservations);
-    for (peer, address) in config
-        .bootstrap_peers
+    let bootstrap = if include_bootstrap {
+        config.bootstrap_peers.as_slice()
+    } else {
+        &[]
+    };
+    for (peer, address) in bootstrap
         .iter()
         .chain(config.known_peers.iter())
         .chain(relay_peers.iter())
@@ -657,6 +671,11 @@ fn install_listeners_and_dials(
                 .behaviour_mut()
                 .kad
                 .add_protected_address(peer, address.clone());
+        }
+        if matches!(member_dials, StartupMemberDials::RunnerOwned)
+            && config.discovery.kademlia_protocol == PUBLIC_IPFS_KADEMLIA_PROTOCOL
+        {
+            continue;
         }
         let dial_address = peer_dial_address(*peer, address.clone())?;
         let options: DialOpts = dial_address.into();
@@ -1473,6 +1492,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runner_public_discovery_seeds_without_dialing_on_enable() {
+        use libp2p::swarm::{FromSwarm, NetworkBehaviour, ToSwarm, behaviour::DialFailure};
+
+        for with_explicit_seed in [false, true] {
+            let mut host = retention_diagnostic_config(false);
+            let mut config: crate::config::Config = serde_json::from_value(serde_json::json!({
+                "network": {"name": "test"}
+            }))
+            .unwrap();
+            config.network.discovery = host.discovery.clone();
+            config.network.discovery.kademlia = true;
+            if with_explicit_seed {
+                let explicit = PeerId::random();
+                config
+                    .network
+                    .bootstrap_peers
+                    .push(crate::config::BootstrapPeerConfig {
+                        id: explicit.to_string(),
+                        address: format!("/ip4/203.0.113.9/tcp/4001/p2p/{explicit}"),
+                    });
+            }
+            host.bootstrap_peers = config.effective_bootstrap_multiaddrs().unwrap();
+            host.discovery = config.network.discovery;
+            let mut admitted = Vec::new();
+            let mut node =
+                build_node_with_startup_members(&host, StartupMemberDials::RunnerOwned, |id| {
+                    admitted.push(id)
+                })
+                .unwrap();
+            assert!(admitted.is_empty());
+            assert_eq!(node.bootstrap_peer_addresses, host.bootstrap_peers);
+            assert!(!node.swarm.behaviour().pairing_kad.is_enabled());
+            for (peer, address) in &host.bootstrap_peers {
+                let kad = &mut node.swarm.behaviour_mut().kad;
+                let query = kad.get_closest_peers(*peer);
+                let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+                let dial = loop {
+                    match kad.poll(&mut cx) {
+                        std::task::Poll::Ready(ToSwarm::Dial { opts }) => break opts,
+                        std::task::Poll::Ready(_) => {}
+                        std::task::Poll::Pending => panic!("lookup did not use the protected seed"),
+                    }
+                };
+                assert_eq!(dial.get_peer_id(), Some(*peer));
+                kad.on_swarm_event(FromSwarm::DialFailure(DialFailure {
+                    peer_id: Some(*peer),
+                    connection_id: dial.connection_id(),
+                    error: &libp2p::swarm::DialError::Transport(vec![(
+                        address.clone(),
+                        libp2p::core::transport::TransportError::Other(std::io::Error::other(
+                            "unreachable",
+                        )),
+                    )]),
+                }));
+                assert!(!kad.addresses_of_peer(*peer).is_empty(), "lost seed {peer}");
+                assert!(kad.cancel_query(&query));
+            }
+            assert_eq!(node.swarm.behaviour().kad.query_pool_usage().retained, 0);
+        }
+        let mut node = build_node(&retention_diagnostic_config(true)).unwrap();
+        let pairing = node.swarm.behaviour_mut().pairing_kad.as_mut().unwrap();
+        for seed in public_ipfs_bootstrap_peer_configs() {
+            let (peer, _) = seed.peer_address().unwrap();
+            assert!(!pairing.addresses_of_peer(peer).is_empty());
+        }
+        assert_eq!(pairing.query_pool_usage().retained, 0);
+    }
+
+    #[tokio::test]
     async fn build_node_defers_relayed_configured_peer_dials() {
         let relay = Keypair::generate_ed25519().public().to_peer_id();
         let peer = Keypair::generate_ed25519().public().to_peer_id();
@@ -1650,7 +1738,7 @@ mod tests {
         };
 
         assert_eq!(
-            autonat_server_addresses(&config),
+            autonat_server_addresses(&config, true),
             vec![(relay, relay_address)]
         );
     }

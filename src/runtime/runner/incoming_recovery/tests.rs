@@ -198,11 +198,42 @@ async fn incoming_recovery_waits_for_lan_backoff_native_capacity_and_existing_ca
 }
 
 #[tokio::test]
+async fn public_direct_ingress_suppresses_incoming_relay_lookup_until_lost() {
+    let now = Instant::now();
+    let mut fixture = Fixture::new(now, PUBLIC_IPFS_KADEMLIA_PROTOCOL, 1);
+    fixture
+        .state
+        .record_reachability(AutoNatReachability::Public);
+    fixture.drive(now);
+    fixture.drive(now + Duration::from_secs(86_400));
+    assert!(!fixture.maintenance.incoming.pending());
+    assert_eq!(
+        fixture
+            .node
+            .swarm
+            .behaviour()
+            .kad
+            .query_pool_usage()
+            .retained,
+        0
+    );
+    fixture
+        .state
+        .record_reachability(AutoNatReachability::Private);
+    fixture.drive(now + Duration::from_secs(86_401));
+    assert!(fixture.maintenance.incoming.pending());
+}
+
+#[tokio::test]
 async fn provisional_candidate_does_not_cancel_the_owned_lookup_or_start_another() {
     let now = Instant::now();
     let mut fixture = Fixture::new(now, PUBLIC_IPFS_KADEMLIA_PROTOCOL, 1);
     fixture.drive(now);
     let (query, _) = fixture.maintenance.incoming.query.unwrap();
+    fixture.backoff.suppressed_until = Some(now + Duration::from_secs(30));
+    fixture.drive(now + Duration::from_secs(1));
+    assert!(fixture.maintenance.incoming.owns(query));
+    assert!(fixture.node.swarm.behaviour().kad.query_is_retained(&query));
     let peer = Libp2pPeerId::random();
     fixture.state.record_candidate(
         peer,

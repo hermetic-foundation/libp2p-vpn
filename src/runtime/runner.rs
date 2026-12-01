@@ -231,6 +231,7 @@ const MEMBERSHIP_PROBE_QUARANTINE_MAX: Duration = Duration::from_mins(10);
 const MEMBERSHIP_PROBE_QUARANTINE_RESET: Duration = Duration::from_mins(30);
 const MEMBERSHIP_PROBE_QUARANTINE_CAPACITY: usize = 1024;
 const KADEMLIA_MAINTENANCE_POLL_INTERVAL: Duration = Duration::from_secs(5);
+const PUBLIC_DATA_CONTACT_TIMEOUT: Duration = Duration::from_secs(2);
 const KADEMLIA_MAINTENANCE_INTERVAL: Duration = Duration::from_mins(2);
 const KADEMLIA_MAINTENANCE_QUERY_TIMEOUT: Duration = Duration::from_secs(90);
 const PUBLIC_DISCOVERY_LAN_FIRST_GRACE: Duration = Duration::from_secs(60);
@@ -1459,12 +1460,6 @@ where
     } = platform;
     let identity = config.identity()?;
     let public_bootstrap_defaults = config.uses_public_ipfs_bootstrap_defaults();
-    let effective_bootstrap_peers = config.effective_bootstrap_multiaddrs()?;
-    let startup_bootstrap_peers = if public_bootstrap_defaults {
-        Vec::new()
-    } else {
-        effective_bootstrap_peers.clone()
-    };
     let mut connection_epochs = ConnectionEpochs::default();
     let mut node = crate::runtime::p2p::build_node_with_startup_members(
         &HostConfig {
@@ -1476,7 +1471,7 @@ where
             max_concurrent_packet_streams: config.resources.packet_stream_limit(),
             listen_addresses: config.listen_multiaddrs()?,
             external_addresses: config.external_multiaddrs()?,
-            bootstrap_peers: startup_bootstrap_peers,
+            bootstrap_peers: config.effective_bootstrap_multiaddrs()?,
             known_peers: config.peer_multiaddrs()?,
             relay_reservations: config.relay_reservation_multiaddrs()?,
             relay_server: config.network.relay.server,
@@ -1487,7 +1482,6 @@ where
         crate::runtime::p2p::StartupMemberDials::RunnerOwned,
         |connection_id| connection_epochs.record_started(connection_id),
     )?;
-    node.bootstrap_peer_addresses = effective_bootstrap_peers;
     node.packet_endpoint_candidates = config.packet_plane_endpoint_candidates()?;
     let packet_plane = PacketPlaneRuntime::bind_with_replay_window_limit(
         config.packet_plane_listen_addrs()?,
@@ -2137,7 +2131,10 @@ where
         kademlia_membership_records_key.as_ref(),
         &previous_membership_tags,
     );
-    let mut timers = RuntimeTimers::new(metrics_interval, !kademlia_lookup_keys.is_empty());
+    let mut timers = RuntimeTimers::new(
+        metrics_interval,
+        !kademlia_lookup_keys.is_empty() && !uses_public_directory(&node.swarm),
+    );
     let mut kademlia_maintenance = KademliaMaintenance::new(Instant::now());
     let mut packet_endpoint_candidates = node.packet_endpoint_candidates.clone();
     for listener in packet_plane.snapshot().listeners {
@@ -3257,6 +3254,8 @@ where
                     .tick()
                     .await;
             }, if timers.kademlia_maintenance.is_some() => {
+                let now = Instant::now();
+                if !uses_public_directory(&node.swarm) {
                 let public_discovery_quiet = public_discovery_suppressed(
                     public_discovery_holdoff_until,
                     &forwarder,
@@ -3269,7 +3268,6 @@ where
                             &queue_runtime.discovered_peer_addresses, peer, Instant::now())
                     }),
                 );
-                let now = Instant::now();
                 let recovery_active = queue_runtime
                     .discovered_peer_addresses
                     .has_pending_recovery_discovery_query();
@@ -3355,6 +3353,7 @@ where
                     } else {
                         kademlia_maintenance.record_idle(now);
                     }
+                }
                 }
             }
             _ = timers.state_expiry.tick() => {
@@ -9634,6 +9633,7 @@ fn handle_redial_tick(
         forwarder,
         Instant::now(),
     );
+    let public_dht = uses_public_directory(&node.swarm);
     // AutoNAT owns queries even when periodic overlay DHT maintenance is disabled.
     expire_kademlia_maintenance_queries(
         &mut node.swarm.behaviour_mut().kad,
@@ -9697,7 +9697,7 @@ fn handle_redial_tick(
             |peer| redial_connection_state(paths, *peer, node.swarm.is_connected(peer)),
         ));
     }
-    let bootstrap_addresses = if public_discovery_quiet {
+    let bootstrap_addresses = if public_dht || public_discovery_quiet {
         Vec::new()
     } else {
         public_discovery_backoff.bootstrap_candidates(&node.bootstrap_peer_addresses, now, |peer| {
@@ -9791,6 +9791,7 @@ fn query_configured_peer_recovery_discovery_for_peer(
     reason: &'static str,
 ) -> bool {
     let now = Instant::now();
+    let public_dht = uses_public_directory(swarm);
     let expired =
         recovery_state.expire_recovery_discovery_queries(&mut swarm.behaviour_mut().kad, now);
     if expired > 0 {
@@ -9801,6 +9802,7 @@ fn query_configured_peer_recovery_discovery_for_peer(
         );
     }
     if (recovery_state.member_rounds.contains_key(&peer) && swarm.is_dialing(&peer))
+        || (public_dht && !recovery_state.member_rounds.contains_key(&peer))
         || !recovery_state.should_query_recovery_discovery_at(peer, now)
     {
         return false;
@@ -9816,12 +9818,6 @@ fn query_configured_peer_recovery_discovery_for_peer(
             ],
         );
     }
-    let public_dht = swarm
-        .behaviour()
-        .kad
-        .protocol_names()
-        .iter()
-        .any(|protocol| protocol.as_ref() == PUBLIC_IPFS_KADEMLIA_PROTOCOL);
     let public_lookup =
         public_dht.then(|| recovery_state.recovery_queries.next_public_lookup(peer));
     // Public clients publish their relay addresses as overlay providers. Keep
@@ -9866,6 +9862,9 @@ fn query_configured_peer_recovery_discovery_for_peer(
             recovery_state
                 .recovery_queries
                 .limit_data_deadline(query, deadline);
+            if public_dht && let Some(mut lookup) = swarm.behaviour_mut().kad.query_mut(&query) {
+                lookup.bound_iterative_lookup(deadline, PUBLIC_DATA_CONTACT_TIMEOUT);
+            }
         }
     }
     metrics.record_kademlia_provider_lookup();
@@ -9883,6 +9882,15 @@ fn query_configured_peer_recovery_discovery_for_peer(
 
 fn should_query_configured_peer_recovery_discovery(discovery: &DiscoveryConfig) -> bool {
     discovery.kademlia
+}
+
+fn uses_public_directory(swarm: &Swarm<Behaviour>) -> bool {
+    swarm
+        .behaviour()
+        .kad
+        .protocol_names()
+        .iter()
+        .any(|protocol| protocol.as_ref() == PUBLIC_IPFS_KADEMLIA_PROTOCOL)
 }
 
 fn configured_peer_recovery_discovery_targets(
@@ -10176,7 +10184,7 @@ fn refresh_kademlia_rendezvous(
     context: &KademliaRefreshContext<'_>,
     task_cursor: &mut usize,
 ) -> Option<(kad::QueryId, &'static str)> {
-    if context.public_discovery_quiet {
+    if uses_public_directory(swarm) || context.public_discovery_quiet {
         return None;
     }
 
@@ -27983,7 +27991,8 @@ fn handle_autonat_event_monotonic_at(
             auto_relay.record_reachability(reachability);
             metrics.record_autonat_status(reachability);
             let query_usage = swarm.behaviour().kad.query_pool_usage();
-            if auto_relay.private_reachability()
+            if !uses_public_directory(swarm)
+                && auto_relay.private_reachability()
                 && auto_relay.should_discover_candidates()
                 && kademlia_maintenance.should_start(now, public_discovery_quiet)
                 && !discovered_peer_addresses.has_pending_recovery_discovery_query()
@@ -28080,6 +28089,7 @@ fn handle_kademlia_event_at(
     now: Instant,
 ) {
     let handles_public_pairing = public_pairing_uses_primary_kad(swarm.behaviour());
+    let public_dht = uses_public_directory(swarm);
     match event {
         kad::Event::OutboundQueryProgressed {
             id,
@@ -28154,7 +28164,7 @@ fn handle_kademlia_event_at(
                             );
                         }
                     }
-                } else {
+                } else if !public_dht {
                     let allowed = providers
                         .iter()
                         .copied()
@@ -28212,6 +28222,15 @@ fn handle_kademlia_event_at(
                     let reached_peer = provider_publication_reached_peer(result, &stats);
                     let reason = provider_publication_failure_reason(result);
                     if context
+                        .kademlia_maintenance
+                        .address_publication
+                        .is_some_and(|(query, _)| query == id)
+                    {
+                        context
+                            .metrics
+                            .record_kademlia_provider_advertisement_failure();
+                    }
+                    if context
                         .code_pairing_sessions
                         .finish_open_provider(id, reached_peer, now)
                         && !reached_peer
@@ -28263,10 +28282,19 @@ fn handle_kademlia_event_at(
             // Retain validated hints before terminal cleanup. Dial eligibility
             // has a fixed ticket deadline independent of native query draining.
             handle_kademlia_peer_address_record_result(swarm, &mut context, &result, now);
-            let target_member = context
+            let closest_peer_work = if let Some(peer) = context
                 .discovered_peer_addresses
                 .recovery_queries
-                .data_peer(id);
+                .data_peer(id)
+            {
+                ClosestPeerWork::Member(peer)
+            } else if !public_dht {
+                ClosestPeerWork::PrivateDirectory
+            } else if context.kademlia_maintenance.owns_query(id) {
+                ClosestPeerWork::IncomingRelay
+            } else {
+                ClosestPeerWork::None
+            };
             handle_kademlia_closest_peer_result_at(
                 swarm,
                 context.connection_epochs,
@@ -28278,7 +28306,7 @@ fn handle_kademlia_event_at(
                 context.metrics,
                 context.discovery,
                 context.public_discovery_quiet,
-                target_member,
+                closest_peer_work,
                 &result,
                 now,
             );
@@ -28309,7 +28337,7 @@ fn handle_kademlia_event_at(
         kad::Event::RoutingUpdated {
             peer, addresses, ..
         } => {
-            if !context.public_discovery_quiet {
+            if !public_dht && !context.public_discovery_quiet {
                 let addresses = accepted_discovery_addresses(
                     context.metrics,
                     peer,
@@ -28779,10 +28807,18 @@ fn handle_kademlia_closest_peer_result(
         metrics,
         discovery,
         public_discovery_quiet,
-        None,
+        ClosestPeerWork::PrivateDirectory,
         result,
         Instant::now(),
     );
+}
+
+#[derive(Clone, Copy)]
+enum ClosestPeerWork {
+    None,
+    PrivateDirectory,
+    Member(Libp2pPeerId),
+    IncomingRelay,
 }
 
 fn handle_kademlia_closest_peer_result_at(
@@ -28796,17 +28832,18 @@ fn handle_kademlia_closest_peer_result_at(
     metrics: &RuntimeMetrics,
     discovery: &DiscoveryConfig,
     public_discovery_quiet: bool,
-    target_member: Option<Libp2pPeerId>,
+    work: ClosestPeerWork,
     result: &kad::QueryResult,
     now: Instant,
 ) {
-    if let kad::QueryResult::GetClosestPeers(
-        Ok(kad::GetClosestPeersOk { peers, .. })
-        | Err(kad::GetClosestPeersError::Timeout { peers, .. }),
-    ) = result
+    if !matches!(work, ClosestPeerWork::None)
+        && let kad::QueryResult::GetClosestPeers(
+            Ok(kad::GetClosestPeersOk { peers, .. })
+            | Err(kad::GetClosestPeersError::Timeout { peers, .. }),
+        ) = result
     {
         for peer in peers {
-            if target_member.is_some_and(|target| target != peer.peer_id) {
+            if matches!(work, ClosestPeerWork::Member(target) if target != peer.peer_id) {
                 continue;
             }
             let lan_first = public_discovery_quiet
@@ -28818,10 +28855,13 @@ fn handle_kademlia_closest_peer_result_at(
                 DiscoveredPeerAddressSource::PublicDiscovery,
                 "kademlia_closest_peer",
             );
-            for address in accepted_addresses
-                .iter()
-                .filter(|_| !lan_first || forwarder.is_configured_transport_peer(peer.peer_id))
-            {
+            for address in accepted_addresses.iter().filter(|_| match work {
+                ClosestPeerWork::Member(owner) => owner == peer.peer_id,
+                ClosestPeerWork::PrivateDirectory => {
+                    !lan_first || forwarder.is_configured_transport_peer(peer.peer_id)
+                }
+                _ => false,
+            }) {
                 learn_peer_address_with_dial_policy(
                     swarm,
                     connection_epochs,
@@ -28842,8 +28882,10 @@ fn handle_kademlia_closest_peer_result_at(
                     now,
                 );
             }
-            if target_member.is_none()
-                && (!public_discovery_quiet || auto_relay.should_discover_candidates())
+            if matches!(
+                work,
+                ClosestPeerWork::PrivateDirectory | ClosestPeerWork::IncomingRelay
+            ) && (!public_discovery_quiet || auto_relay.should_discover_candidates())
             {
                 admit_discovered_relay_infrastructure_peer(
                     swarm,
@@ -38464,6 +38506,27 @@ mod tests {
             metrics: &metrics,
         };
         assert!(refresh_kademlia_rendezvous(&mut node.swarm, &context, &mut cursor).is_none());
+    }
+
+    #[tokio::test]
+    async fn public_maintenance_never_rotates_even_with_known_members_and_relay_capacity() {
+        let identity = NodeIdentity::generate_ed25519().unwrap();
+        let mut node = pairing_test_node(&identity);
+        let key = crate::runtime::p2p::kademlia_rendezvous_key("lab", None);
+        let auto_relay = AutoRelayState::default();
+        let backoff = PublicDiscoveryBackoff::default();
+        let metrics = RuntimeMetrics::default();
+        let mut cursor = 0;
+        let context = KademliaRefreshContext {
+            lookup_keys: std::slice::from_ref(&key),
+            membership_record_lookup_keys: &[],
+            auto_relay: &auto_relay,
+            public_discovery_backoff: &backoff,
+            routing_peer_count: 0,
+            public_discovery_quiet: false,
+            metrics: &metrics,
+        };
+        assert!(refresh_kademlia_rendezvous(&mut node.swarm, &context, &mut cursor).is_none());
         assert_eq!(
             metrics
                 .snapshot(crate::queue::QueueStats::default())
@@ -38784,7 +38847,7 @@ mod tests {
         if saturate {
             let local = *node.swarm.local_peer_id();
             let mut config = crate::runtime::p2p::controlled_kademlia_config(
-                libp2p::StreamProtocol::new(crate::config::PUBLIC_IPFS_KADEMLIA_PROTOCOL),
+                libp2p::StreamProtocol::new("/p2p-vpn/kad/1"),
             );
             config.set_query_pool_capacity(std::num::NonZeroUsize::MIN);
             node.swarm.behaviour_mut().kad =
@@ -39413,7 +39476,7 @@ mod tests {
             &metrics,
             &DiscoveryConfig::default(),
             false,
-            Some(target),
+            ClosestPeerWork::Member(target),
             &result,
             Instant::now(),
         );
@@ -40773,6 +40836,22 @@ mod tests {
         let mut recovery_state = DiscoveredPeerAddresses::default();
         let mut maintenance = KademliaMaintenance::new(Instant::now());
 
+        if public_dht {
+            assert!(!query_configured_peer_recovery_discovery_for_peer(
+                &mut node.swarm,
+                "lab",
+                None,
+                remote,
+                &mut maintenance,
+                &mut recovery_state,
+                &metrics,
+                "unowned",
+            ));
+            assert_eq!(node.swarm.behaviour().kad.iter_queries().count(), 0);
+            recovery_state
+                .member_rounds
+                .insert(remote, peer_recovery::PeerRecovery::start(Instant::now()));
+        }
         if saturate {
             let local = *node.swarm.local_peer_id();
             let mut config = crate::runtime::p2p::controlled_kademlia_config(
@@ -41061,7 +41140,10 @@ mod tests {
             relay_server: false,
             relay_resources: crate::config::RelayResourceConfig::default(),
             resources: crate::config::ResourceConfig::default(),
-            discovery: DiscoveryConfig::default(),
+            discovery: DiscoveryConfig {
+                kademlia_protocol: "/p2p-vpn/kad/1".to_owned(),
+                ..DiscoveryConfig::default()
+            },
         })
         .expect("node");
         let metrics = RuntimeMetrics::default();
@@ -46240,7 +46322,8 @@ mod tests {
                             autonat::NatStatus::Public(public_address.clone()),
                             autonat::NatStatus::Private,
                         ] {
-                            let should_start = !quiet
+                            let should_start = protocol != PUBLIC_IPFS_KADEMLIA_PROTOCOL
+                                && !quiet
                                 && offset == 0
                                 && matches!(&new, autonat::NatStatus::Private);
                             let old = std::mem::replace(&mut status, new.clone());
@@ -46296,7 +46379,8 @@ mod tests {
                         }
                     }
                 }
-                assert_eq!(starts, if quiet { 0 } else { 720 });
+                let private_dht = protocol != PUBLIC_IPFS_KADEMLIA_PROTOCOL;
+                assert_eq!(starts, if quiet || !private_dht { 0 } else { 720 });
                 let now = start + Duration::from_secs(86_400);
                 handle_autonat_event_monotonic_at(
                     &mut node.swarm,
@@ -46311,11 +46395,11 @@ mod tests {
                     },
                     now,
                 );
-                assert_eq!(maintenance.pending_queries(), 1);
-                assert_eq!(maintenance.started_at, Some(now));
+                assert_eq!(maintenance.pending_queries(), usize::from(private_dht));
+                assert_eq!(maintenance.started_at, private_dht.then_some(now));
                 assert_eq!(
                     maintenance.cancel_queries(&mut node.swarm.behaviour_mut().kad),
-                    1
+                    usize::from(private_dht)
                 );
                 assert_eq!(node.swarm.behaviour().kad.query_pool_usage().retained, 0);
             }
@@ -46472,7 +46556,8 @@ mod tests {
                     },
                     now,
                 );
-                if offset == 119 {
+                let private_dht = protocol != PUBLIC_IPFS_KADEMLIA_PROTOCOL;
+                if offset == 119 || !private_dht {
                     assert!(!maintenance.has_pending_query());
                 } else {
                     assert_eq!(maintenance.pending_queries(), 1);
@@ -46492,7 +46577,7 @@ mod tests {
                     metrics
                         .snapshot(crate::queue::QueueStats::default())
                         .auto_relay_discovery_queries,
-                    expected_starts
+                    if private_dht { expected_starts } else { 0 }
                 );
                 if let Some(query) = pairing_query {
                     let kad = node.swarm.behaviour().pairing_kad.as_ref().unwrap();
@@ -46580,11 +46665,12 @@ mod tests {
                     },
                     now,
                 );
-                assert_eq!(maintenance.pending_queries(), 1);
-                assert_eq!(maintenance.started_at, Some(now));
+                let private_dht = protocol != PUBLIC_IPFS_KADEMLIA_PROTOCOL;
+                assert_eq!(maintenance.pending_queries(), usize::from(private_dht));
+                assert_eq!(maintenance.started_at, private_dht.then_some(now));
                 assert_eq!(
                     maintenance.cancel_queries(&mut node.swarm.behaviour_mut().kad),
-                    1
+                    usize::from(private_dht)
                 );
                 assert_eq!(node.swarm.behaviour().kad.query_pool_usage().retained, 0);
             }
@@ -46634,6 +46720,9 @@ mod tests {
                 0
             );
             assert!(node.swarm.behaviour_mut().kad.cancel_query(&held));
+            if protocol == PUBLIC_IPFS_KADEMLIA_PROTOCOL {
+                continue;
+            }
             if times_out {
                 node.swarm
                     .behaviour_mut()
@@ -46717,6 +46806,11 @@ mod tests {
                     &metrics,
                     private_autonat_test_event(),
                 );
+                if protocol == PUBLIC_IPFS_KADEMLIA_PROTOCOL {
+                    assert!(!maintenance.has_pending_query());
+                    assert_eq!(node.swarm.behaviour().kad.query_pool_usage().retained, 1);
+                    continue;
+                }
                 assert_eq!(maintenance.pending_queries(), 1);
                 let query = *maintenance.queries.iter().next().unwrap();
                 assert_eq!(node.swarm.behaviour().kad.query_pool_usage().retained, 2);

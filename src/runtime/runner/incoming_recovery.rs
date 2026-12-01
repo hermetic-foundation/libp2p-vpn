@@ -156,7 +156,9 @@ pub(super) fn drive(node: &mut P2pNode, context: RecoveryContext<'_>, now: Insta
     let enabled = (node.discovery.kademlia || node.discovery.autonat)
         && state.policy.max_candidates > 0
         && state.policy.max_reservations > 0;
-    if !enabled || has_usable_path(node, state, readiness, epochs, connections) {
+    let direct_ingress =
+        uses_public_directory(&node.swarm) && state.reachability == AutoNatReachability::Public;
+    if !enabled || direct_ingress || has_usable_path(node, state, readiness, epochs, connections) {
         maintenance
             .incoming
             .reset(&mut node.swarm.behaviour_mut().kad, now);
@@ -166,9 +168,6 @@ pub(super) fn drive(node: &mut P2pNode, context: RecoveryContext<'_>, now: Insta
         .incoming
         .expire(&mut node.swarm.behaviour_mut().kad, now);
     if holdoff_until.is_some_and(|until| now < until) || backoff.suppresses(now) {
-        maintenance
-            .incoming
-            .cancel(&mut node.swarm.behaviour_mut().kad);
         return;
     }
     // Candidates prevent new lookups, not completion of the current one:
