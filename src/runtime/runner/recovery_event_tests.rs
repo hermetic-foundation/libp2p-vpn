@@ -2946,7 +2946,7 @@ async fn pairing_relay_completes_code_pairing_with_a_full_routing_pool() {
             tokio::select! {
                 _ = ticks.tick() => {
                     drive_code_pairing_discovery(&mut joiner.node.swarm, &mut joiner.pairing,
-                        &joiner.node.identity, "lab", &joiner.node.discovery, &joiner.metrics);
+                        &joiner.node.identity, "lab", &joiner.node.discovery, &joiner.metrics, Instant::now());
                 }
                 _ = relay.swarm.select_next_some() => {}
                 event = inviter.node.swarm.select_next_some() => {

@@ -30,15 +30,12 @@ pub(super) fn retire_artifacts(
     )
 }
 
-pub(super) fn pending_join(sessions: &CodePairingSessions) -> Option<PairingEnrollment> {
-    sessions
-        .enrollments()
-        .find(|entry| {
-            entry.role == PairingEnrollmentRole::Joiner
-                && entry.response.payload.checkpoint.is_some()
-                && entry.state != PairingEnrollmentState::Applied
-        })
-        .cloned()
+pub(super) fn pending_join(sessions: &CodePairingSessions) -> Option<&PairingEnrollment> {
+    sessions.enrollments().find(|entry| {
+        entry.role == PairingEnrollmentRole::Joiner
+            && entry.response.payload.checkpoint.is_some()
+            && entry.state != PairingEnrollmentState::Applied
+    })
 }
 
 pub(super) fn release_idle_barrier(
@@ -285,7 +282,7 @@ pub(super) fn stage_prepared(
         .response
         .verify_for_offer_at(offer, identity, accepted_at)?;
     if entry.state == PairingEnrollmentState::Prepared {
-        sessions.validate_prepared_recovery(&forwarder.config().network.name, &entry)?;
+        sessions.validate_prepared_recovery(&forwarder.config().network.name, entry)?;
     }
     let grant = entry
         .response
@@ -438,6 +435,7 @@ pub(super) fn finalize_joiner(
         return Ok(false);
     }
     let selected = owner.state().snapshot().payload.member(&identity.peer_id);
+    let operation_id = entry.operation_id.clone();
     if owner.anchor() != &grant.anchor
         || selected.is_none_or(|member| {
             member.incarnation != grant.joiner.incarnation
@@ -445,9 +443,9 @@ pub(super) fn finalize_joiner(
                 || !member.active_at(wall_now)
         })
     {
-        sessions.begin_enrollment_abort(&entry.operation_id)?;
+        sessions.begin_enrollment_abort(&operation_id)?;
         sessions.fail_join(
-            &entry.operation_id,
+            &operation_id,
             "checkpoint enrollment was removed or superseded",
         );
         persist_code_pairing_sessions(store, sessions, &network)?;
@@ -470,7 +468,7 @@ pub(super) fn finalize_joiner(
     )?;
     // Persist cleanup before the first command, never amend it after Aborting.
     sessions.record_tun_cleanup(
-        &entry.operation_id,
+        &operation_id,
         super::super::tun::PairingTunCleanup::capture(tun, &next_tun)?,
     )?;
     persist_code_pairing_sessions(store, sessions, &network)?;
@@ -478,7 +476,7 @@ pub(super) fn finalize_joiner(
     routes.reconcile(tun, &next_tun, &update)?;
     // Completion is prepared separately, so failed final writes preserve the cancelable transaction.
     sessions.finish_checkpoint_join_with::<RunnerError>(
-        &entry.operation_id,
+        &operation_id,
         &network,
         wall_now,
         |bytes| protected.save(bytes).map_err(Into::into),

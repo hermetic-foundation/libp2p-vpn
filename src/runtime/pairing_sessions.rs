@@ -22,9 +22,9 @@ pub const DEFAULT_CODE_PAIRING_EXPIRES_IN_SECONDS: u64 = 10 * 60;
 pub const MAX_CODE_PAIRING_EXPIRES_IN_SECONDS: u64 = 60 * 60;
 pub const CODE_PAIRING_LAN_GRACE: Duration = Duration::from_secs(3);
 pub const CODE_PAIRING_LAN_HARD_DEADLINE: Duration = Duration::from_secs(8);
-pub const CODE_PAIRING_TICK: Duration = Duration::from_secs(1);
 pub const CODE_PAIRING_LAN_CANDIDATE_TTL: Duration = Duration::from_mins(2);
 pub const CODE_PAIRING_PUBLIC_LOOKUP_INTERVAL: Duration = Duration::from_secs(10);
+pub(super) const CODE_PAIRING_QUERY_CAPACITY_RETRY: Duration = Duration::from_secs(1);
 pub const MAX_CODE_PAIRING_LAN_CANDIDATES: usize = 128;
 pub const MAX_CODE_PAIRING_LAN_ADDRESSES_PER_PEER: usize = 8;
 pub const MAX_CODE_PAIRING_TRACKED_PEERS: usize = 128;
@@ -1983,7 +1983,7 @@ impl CodePairingSessions {
         if self.open.as_ref().is_some_and(|operation| {
             operation.terminal.is_none()
                 && operation.completed.is_none()
-                && now_unix_seconds > operation.expires_at_unix_seconds
+                && now_unix_seconds >= self.open_expiry_at(operation)
         }) {
             if let Some(ticket) = self.inbound_ticket.as_mut() {
                 ticket.outcome =
@@ -1999,6 +1999,121 @@ impl CodePairingSessions {
             self.deactivate_join(TerminalStatus::Expired);
         }
         actions
+    }
+
+    pub(super) fn next_deadline(
+        &self,
+        now: Instant,
+        wall: Duration,
+        local_peer: Libp2pPeerId,
+        kademlia: bool,
+    ) -> Option<Instant> {
+        let wall_at =
+            |seconds: u64| now.checked_add(Duration::from_secs(seconds).saturating_sub(wall));
+        let mut deadline = None;
+        let mut consider = |at: Option<Instant>| {
+            if let Some(at) = at {
+                deadline = Some(deadline.map_or(at, |current: Instant| current.min(at)));
+            }
+        };
+        if let Some(open) = self.active_open() {
+            consider(wall_at(self.open_expiry_at(open)));
+            let grace = open.opened_at + CODE_PAIRING_LAN_GRACE;
+            if kademlia
+                && open.provider_query.is_none()
+                && open.provider_attempts < MAX_CODE_PAIRING_PROVIDER_ATTEMPTS
+            {
+                consider(Some(
+                    open.next_provider_attempt_at.unwrap_or(grace).max(grace),
+                ));
+            }
+            if open.v2_provider_query.is_none()
+                && open.v2_provider_attempts < MAX_CODE_PAIRING_PROVIDER_ATTEMPTS
+            {
+                consider(Some(
+                    open.v2_next_provider_attempt_at.unwrap_or(grace).max(grace),
+                ));
+            }
+        }
+        let join = self.active_join();
+        if self
+            .join_lookup
+            .as_ref()
+            .is_some_and(|(id, _)| join.is_none_or(|join| &join.id != id))
+        {
+            consider(Some(now));
+        }
+        if let Some(join) = join {
+            consider(wall_at(join.expires_at_unix_seconds.saturating_add(1)));
+            if kademlia
+                && self.join_lookup.is_none()
+                && (join.selected_inviter.is_none() || join.route_recovery_needed())
+            {
+                let grace = if join.lan_attempt_in_flight() {
+                    CODE_PAIRING_LAN_HARD_DEADLINE
+                } else {
+                    CODE_PAIRING_LAN_GRACE
+                };
+                let at = join.route_recovery_started_at().unwrap_or(join.started_at) + grace;
+                consider(Some(join.next_public_lookup_at.unwrap_or(at).max(at)));
+            }
+            if let Some(pending) = &join.pending_submission
+                && !pending.submit_in_flight
+            {
+                consider(Some(pending.next_submit_at));
+            }
+            if let Some(remote) = &join.remote_approval
+                && !remote.poll_in_flight
+            {
+                consider(Some(remote.next_poll_at));
+            }
+            if self.can_start_outbound_hello() && join.selected_inviter.is_none() {
+                for &peer in self
+                    .lan_candidates
+                    .keys()
+                    .filter(|peer| **peer != local_peer)
+                {
+                    let at = join
+                        .peer_attempts
+                        .get(&peer)
+                        .map_or(now, |attempt| attempt.next_attempt_at);
+                    if join.can_attempt_peer(peer, at) {
+                        consider(Some(at));
+                    }
+                }
+            }
+        }
+        for seconds in self
+            .inbound_sessions
+            .values()
+            .map(|inbound| inbound.session.expires_at_unix_seconds())
+            .chain(
+                self.retained_inbound_tickets
+                    .iter()
+                    .map(|ticket| ticket.expires_at_unix_seconds),
+            )
+            .chain(
+                self.replay_tokens
+                    .iter()
+                    .map(|token| token.expires_at_unix_seconds),
+            )
+        {
+            consider(wall_at(seconds.saturating_add(1)));
+        }
+        deadline
+    }
+
+    fn open_expiry_at(&self, open: &OpenOperation) -> u64 {
+        // A new hello is invalid at the deadline. Preserve the existing inclusive
+        // approval window for an already authenticated submission.
+        open.expires_at_unix_seconds
+            .saturating_add(u64::from(self.pending_approval.is_some()))
+    }
+
+    pub(super) fn defer_join_lookup(&mut self, now: Instant) {
+        if let Some(join) = self.active_join_mut() {
+            join.next_public_lookup_at = Some(now + CODE_PAIRING_QUERY_CAPACITY_RETRY);
+        }
     }
 
     pub fn record_lan_candidate(&mut self, peer: Libp2pPeerId, address: Multiaddr, now: Instant) {
@@ -2643,6 +2758,22 @@ impl CodePairingSessions {
     ) -> Option<InboundSession> {
         self.inbound_sessions
             .remove(&(peer, rendezvous_token.to_owned()))
+    }
+
+    pub(super) fn take_inbound_session_at(
+        &mut self,
+        peer: Libp2pPeerId,
+        rendezvous_token: &str,
+        now_unix_seconds: u64,
+    ) -> Option<InboundSession> {
+        let session = self.take_inbound_session(peer, rendezvous_token)?;
+        self.active_open()
+            .is_some_and(|open| {
+                open.id == session.operation_id
+                    && now_unix_seconds < open.expires_at_unix_seconds
+                    && now_unix_seconds < session.session.expires_at_unix_seconds()
+            })
+            .then_some(session)
     }
 
     pub fn set_pending_approval(
@@ -4357,6 +4488,7 @@ mod tests {
             PairingRequestOptions, PairingRequestPayload, PairingResponsePayload,
             build_pairing_request_at, export_code_pairing_offer_at,
         },
+        pairing_code::{answer_pairing_code_hello_at, start_pairing_code_hello_at},
     };
 
     use super::*;
@@ -5633,7 +5765,18 @@ mod tests {
         sessions.mark_open_provider_started(&v1_locator, v1_query, attempt_at);
         sessions.mark_open_provider_v2_started(&v2_locator, v2_query, attempt_at);
 
-        let actions = sessions.expire(1_011, now + Duration::from_secs(11));
+        let expiry = now + Duration::from_secs(10);
+        assert_eq!(
+            sessions.next_deadline(
+                attempt_at + Duration::from_millis(500),
+                Duration::from_millis(1_003_500),
+                local_peer,
+                true,
+            ),
+            Some(expiry),
+        );
+
+        let actions = sessions.expire(1_010, expiry);
 
         assert_eq!(
             actions.stop_providing_locator.as_deref(),
@@ -5642,6 +5785,113 @@ mod tests {
         assert_eq!(
             actions.stop_providing_v2_locator.as_deref(),
             Some(v2_locator.as_str())
+        );
+        assert_eq!(
+            sessions.next_deadline(expiry, Duration::from_secs(1_010), local_peer, true),
+            None,
+        );
+    }
+
+    #[test]
+    fn idle_pairing_has_no_deadline_even_with_cached_lan_peers() {
+        let mut sessions = CodePairingSessions::new();
+        let now = Instant::now();
+        sessions.record_lan_candidate(peer(2), "/ip4/192.168.1.3/tcp/4001".parse().unwrap(), now);
+        for advance in [0, 1, 60, 3_600] {
+            assert_eq!(
+                sessions.next_deadline(
+                    now + Duration::from_secs(advance),
+                    Duration::from_secs(1_000 + advance),
+                    peer(1),
+                    true,
+                ),
+                None,
+            );
+        }
+    }
+
+    #[test]
+    fn expired_invitation_rejects_submission_without_waiting_for_cleanup() {
+        let now = Instant::now();
+        let inviter = NodeIdentity::generate_ed25519().unwrap();
+        let joiner = NodeIdentity::generate_ed25519().unwrap();
+        let joiner_peer = joiner.peer_id.parse().unwrap();
+        let config: Config = serde_json::from_value(json!({
+            "network": {
+                "name": "runners",
+                "local_peer": inviter.peer_id,
+                "private_key": inviter.private_key,
+            }
+        }))
+        .unwrap();
+        let inviter_peer = inviter.peer_id.parse().unwrap();
+        let mut sessions = CodePairingSessions::new();
+        let opened = sessions.open("runners", 10, 1_000, now).unwrap();
+        let code = opened.code.parse().unwrap();
+        for wall in [1_009, 1_010, 1_011] {
+            let (hello, _) =
+                start_pairing_code_hello_at(&code, "runners", &joiner, inviter_peer, 1_000)
+                    .unwrap();
+            let (_, session) = answer_pairing_code_hello_at(
+                &config,
+                &code,
+                &hello,
+                joiner_peer,
+                PairingOfferOptions {
+                    expires_in_seconds: 10,
+                    rendezvous_token: None,
+                },
+                1_000,
+            )
+            .unwrap();
+            let token = session.rendezvous_token().to_owned();
+            sessions
+                .insert_inbound_session(
+                    joiner_peer,
+                    InboundSession {
+                        operation_id: opened.operation_id.clone(),
+                        session,
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                sessions
+                    .take_inbound_session_at(joiner_peer, &token, wall)
+                    .is_some(),
+                wall < 1_010
+            );
+        }
+    }
+
+    #[test]
+    fn join_lookup_deferral_arms_only_while_joining() {
+        let mut sessions = CodePairingSessions::new();
+        let now = Instant::now();
+        let started = sessions
+            .join(
+                "runners",
+                PairingCode::generate(),
+                None,
+                Vec::new(),
+                600,
+                1_000,
+                now,
+            )
+            .unwrap();
+        let local = peer(1);
+        assert_eq!(
+            sessions.next_deadline(now, Duration::from_secs(1_000), local, true),
+            Some(now + CODE_PAIRING_LAN_GRACE),
+        );
+        sessions.defer_join_lookup(now + CODE_PAIRING_LAN_GRACE);
+        assert_eq!(
+            sessions.next_deadline(now, Duration::from_secs(1_000), local, true),
+            Some(now + CODE_PAIRING_LAN_GRACE + CODE_PAIRING_QUERY_CAPACITY_RETRY),
+        );
+        sessions.cancel(&started.operation_id).unwrap();
+        assert_eq!(
+            sessions.next_deadline(now, Duration::from_secs(1_000), local, true),
+            None
         );
     }
 

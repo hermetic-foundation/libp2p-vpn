@@ -4,6 +4,67 @@ use super::*;
 use crate::membership::checkpoint::CheckpointMember;
 
 impl CodePairingSessions {
+    pub(in crate::runtime) fn next_checkpoint_artifact_expiry(&self) -> Option<u64> {
+        let protected = |id: &str| {
+            self.enrollment(id)
+                .is_some_and(|entry| entry.state != PairingEnrollmentState::Applied)
+        };
+        let operation_expiry =
+            |id: &str, terminal: bool, expires_at: u64, completed: Option<u64>| {
+                if protected(id) {
+                    None
+                } else {
+                    completed.or_else(|| terminal.then_some(expires_at))
+                }
+            };
+        self.open
+            .iter()
+            .filter_map(|open| {
+                operation_expiry(
+                    &open.id,
+                    open.terminal.is_some(),
+                    open.expires_at_unix_seconds,
+                    open.completed.as_ref().map(response_deadline),
+                )
+            })
+            .chain(self.join.iter().filter_map(|join| {
+                operation_expiry(
+                    &join.id,
+                    join.terminal.is_some(),
+                    join.expires_at_unix_seconds,
+                    join.completed
+                        .as_ref()
+                        .map(|(_, response)| response_deadline(response)),
+                )
+            }))
+            .chain(
+                self.enrollments
+                    .iter()
+                    .filter(|entry| entry.state == PairingEnrollmentState::Applied)
+                    .map(|entry| response_deadline(&entry.response)),
+            )
+            .chain(
+                self.inbound_ticket
+                    .iter()
+                    .chain(&self.retained_inbound_tickets)
+                    .filter(|ticket| !protected(&ticket.operation_id))
+                    .filter_map(|ticket| match &ticket.outcome {
+                        InboundTicketOutcome::Pending => None,
+                        InboundTicketOutcome::Accepted(response) => {
+                            Some(response_deadline(response))
+                        }
+                        InboundTicketOutcome::Rejected(_) => Some(ticket.expires_at_unix_seconds),
+                    }),
+            )
+            .chain(
+                self.receipts
+                    .iter()
+                    .map(|receipt| receipt.expires_at_unix_seconds),
+            )
+            .min()
+            .map(|seconds| seconds.saturating_add(1))
+    }
+
     pub(crate) fn retire_checkpoint_artifacts_with<E: From<CodePairingSessionError>>(
         &mut self,
         network: &str,

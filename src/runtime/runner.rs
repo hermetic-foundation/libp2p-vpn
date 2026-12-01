@@ -136,11 +136,11 @@ use crate::{
             PairingCodeV2Request, PairingCodeV2Response,
         },
         pairing_sessions::{
-            CODE_PAIRING_TICK, CodePairingSessionError, CodePairingSessions, InboundSession,
-            OutboundCodeRequest, OutboundHello, OutboundPairing, PairingDiscoveryStage,
-            PairingEnrollmentPreparation, PairingEnrollmentReceipt, PairingEnrollmentRole,
-            PairingEnrollmentState, PairingExpiryActions, PairingJoinStatus, PairingOpenStatus,
-            PairingTransport, PendingApproval,
+            CodePairingSessionError, CodePairingSessions, InboundSession, OutboundCodeRequest,
+            OutboundHello, OutboundPairing, PairingDiscoveryStage, PairingEnrollmentPreparation,
+            PairingEnrollmentReceipt, PairingEnrollmentRole, PairingEnrollmentState,
+            PairingExpiryActions, PairingJoinStatus, PairingOpenStatus, PairingTransport,
+            PendingApproval,
         },
         pairing_store::{PairingStateStore, PairingStateStoreError},
         pinned_packet_stream,
@@ -2075,7 +2075,10 @@ where
             ],
         );
     }
-    let mut next_pairing_abort_retry = Instant::now() + Duration::from_secs(10);
+    let mut next_pairing_abort_retry = Instant::now();
+    let mut pairing_retry = None;
+    let mut pairing_authorization_revision = None;
+    let mut pairing_mdns_retry = None;
     persist_membership_records(
         membership_state_store.as_ref(),
         &forwarder,
@@ -2501,6 +2504,66 @@ where
         }
         let path_probe_deadline = path_probe_tracker.next_deadline();
         let negotiation_deadline = packet_plane_negotiator.next_retry_deadline();
+        let pairing_now = Instant::now();
+        let pairing_wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let pending_checkpoint_join = checkpoint_pairing::pending_join(&code_pairing_sessions);
+        let stage_checkpoint_join = membership_state_store.is_some()
+            && pending_checkpoint_join.is_some_and(|enrollment| {
+                enrollment.state == PairingEnrollmentState::Prepared
+                    && checkpoint_runtime.as_ref().is_none_or(|owner| {
+                        !owner.pairing_activation_blocked()
+                            || (!owner.enrollment_pending()
+                                && owner.state().snapshot().payload.rank().is_ok_and(|rank| {
+                                    rank < enrollment
+                                        .response
+                                        .payload
+                                        .checkpoint
+                                        .as_ref()
+                                        .expect("checkpoint join")
+                                        .minimum
+                                }))
+                    })
+            });
+        let pairing_abort = code_pairing_sessions
+            .enrollments()
+            .any(|entry| entry.state == PairingEnrollmentState::Aborting)
+            || checkpoint_runtime.as_ref().is_some_and(|owner| {
+                owner.pairing_activation_blocked() && pending_checkpoint_join.is_none()
+            });
+        let pairing_mdns_changed = !discovery.mdns
+            && node.swarm.behaviour().pairing_mdns.is_enabled()
+                != code_pairing_sessions.has_active_open();
+        let pairing_checkpoint_changed = checkpoint_runtime.is_some()
+            && pairing_authorization_revision != Some(forwarder.authorization_revision());
+        let pairing_deadline = code_pairing_sessions
+            .next_deadline(
+                pairing_now,
+                pairing_wall,
+                *node.swarm.local_peer_id(),
+                discovery.kademlia,
+            )
+            .into_iter()
+            .chain(membership_probe_connections.next_deadline())
+            .chain(pairing_abort.then_some(next_pairing_abort_retry))
+            .chain(pairing_retry)
+            .chain(pairing_mdns_changed.then_some(pairing_mdns_retry.unwrap_or(pairing_now)))
+            .chain(
+                (stage_checkpoint_join || pairing_checkpoint_changed)
+                    .then_some(pairing_retry.unwrap_or(pairing_now)),
+            )
+            .chain(checkpoint_runtime.as_ref().and_then(|_| {
+                code_pairing_sessions
+                    .next_checkpoint_artifact_expiry()
+                    .and_then(|seconds| {
+                        let at = pairing_now.checked_add(
+                            Duration::from_secs(seconds).saturating_sub(pairing_wall),
+                        )?;
+                        Some(pairing_retry.map_or(at, |retry| at.max(retry)))
+                    })
+            }))
+            .min();
         tokio::select! {
             biased;
 
@@ -3209,16 +3272,18 @@ where
                 expire_pending_packet_plane_hellos(&mut expiry_context, Instant::now());
                 expire_packet_plane_sessions(&mut expiry_context);
             }
-            _ = timers.code_pairing.tick() => {
+            () = async {
+                tokio::time::sleep_until(pairing_deadline.expect("pending pairing work").into()).await;
+            }, if pairing_deadline.is_some() => {
                 let now_unix_seconds = current_unix_seconds_lossy();
                 let now = Instant::now();
+                let retry_ready = pairing_retry.is_none_or(|deadline| now >= deadline);
+                if retry_ready {
+                    pairing_retry = None;
+                }
                 if let Some(store) = membership_state_store.as_ref()
-                    && let Some(enrollment) = checkpoint_pairing::pending_join(&code_pairing_sessions)
-                    && checkpoint_runtime.as_ref().is_none_or(|owner| {
-                        !owner.pairing_activation_blocked() || (!owner.enrollment_pending()
-                            && owner.state().snapshot().payload.rank().is_ok_and(|rank|
-                                rank < enrollment.response.payload.checkpoint.as_ref().expect("checkpoint join").minimum))
-                    })
+                    && stage_checkpoint_join
+                    && retry_ready
                 {
                     let staged = persist_code_pairing_sessions(pairing_state_store.as_ref(), &code_pairing_sessions, &node.network_name)
                         .and_then(|()| checkpoint_pairing::stage_prepared(
@@ -3226,13 +3291,14 @@ where
                             &mut membership, &node.identity, now_unix_seconds,
                         ));
                     if let Err(error) = staged {
+                        pairing_retry = Some(now + Duration::from_secs(1));
                         log_runtime_event(LogLevel::Warn, "checkpoint_pairing_stage_pending",
                             &[("reason", &format!("{error:?}")), ("action", "retry_automatically")]);
                     }
                 }
                 refresh_pairing_lan_candidates(&node.swarm, &mut code_pairing_sessions, now);
                 let actions = code_pairing_sessions.expire(now_unix_seconds, now);
-                if now >= next_pairing_abort_retry {
+                if pairing_abort && now >= next_pairing_abort_retry {
                     next_pairing_abort_retry = now + Duration::from_secs(10);
                     let checkpoint_cleanup = cleanup_checkpoint_pairing_aborts(
                         &mut node.swarm, &mut code_pairing_sessions, pairing_state_store.as_ref(),
@@ -3277,20 +3343,29 @@ where
                     &node.network_name,
                     &discovery,
                     &metrics,
+                    now,
                 );
-                if let Some(owner) = &checkpoint_runtime
-                    && checkpoint_pairing::retire_artifacts(owner, &mut code_pairing_sessions,
+                pairing_mdns_retry = (!discovery.mdns
+                    && code_pairing_sessions.has_active_open()
+                    && !node.swarm.behaviour().pairing_mdns.is_enabled())
+                    .then(|| now + Duration::from_secs(1));
+                if let Some(owner) = &checkpoint_runtime && retry_ready {
+                    pairing_authorization_revision = Some(forwarder.authorization_revision());
+                    if checkpoint_pairing::retire_artifacts(owner, &mut code_pairing_sessions,
                         pairing_state_store.as_ref(), &node.network_name, now_unix_seconds).is_err()
-                {
-                    log_runtime_event(LogLevel::Warn, "checkpoint_pairing_retirement_pending",
-                        &[("action", "retry_automatically")]);
+                    {
+                        pairing_retry = Some(now + Duration::from_secs(1));
+                        log_runtime_event(LogLevel::Warn, "checkpoint_pairing_retirement_pending",
+                            &[("action", "retry_automatically")]);
+                    }
                 }
-                if let Err(error) = persist_code_pairing_sessions(
+                if retry_ready && let Err(error) = persist_code_pairing_sessions(
                     pairing_state_store.as_ref(),
                     &code_pairing_sessions,
                     &node.network_name,
                 ) {
-                    log_pairing_persistence_failure("periodic_checkpoint", &error);
+                    pairing_retry = Some(now + Duration::from_secs(1));
+                    log_pairing_persistence_failure("pairing_deadline", &error);
                 }
             }
             () = async {
@@ -4307,7 +4382,6 @@ struct RuntimeTimers {
     redial: tokio::time::Interval,
     kademlia_maintenance: Option<tokio::time::Interval>,
     queue_expiry: tokio::time::Interval,
-    code_pairing: tokio::time::Interval,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -5087,12 +5161,12 @@ fn drive_code_pairing_discovery(
     network_name: &str,
     discovery: &DiscoveryConfig,
     metrics: &RuntimeMetrics,
+    now: Instant,
 ) {
     if let Some(query) = sessions.take_inactive_join_lookup() {
         swarm.behaviour_mut().kad.cancel_query(&query);
     }
     reconcile_pairing_mdns(swarm, sessions, discovery);
-    let now = Instant::now();
     let local_peer = *swarm.local_peer_id();
     for peer in sessions.pending_lan_peers(local_peer, now) {
         send_pairing_code_hello(
@@ -5170,6 +5244,7 @@ fn drive_code_pairing_discovery(
             .kad
             .try_get_providers(kademlia_pairing_code_key(&locator));
         let Ok(query_id) = query_id else {
+            sessions.defer_join_lookup(now);
             return;
         };
         sessions.mark_join_lookup_started(&locator, query_id, now);
@@ -5401,7 +5476,6 @@ impl RuntimeTimers {
             kademlia_maintenance: kademlia_enabled
                 .then(|| recovery_interval(KADEMLIA_MAINTENANCE_POLL_INTERVAL)),
             queue_expiry: recovery_interval(queue_expiry_interval(queue_config.max_packet_age())),
-            code_pairing: tokio::time::interval(CODE_PAIRING_TICK),
         }
     }
 
@@ -5411,7 +5485,6 @@ impl RuntimeTimers {
             tick.tick().await;
         }
         self.queue_expiry.tick().await;
-        self.code_pairing.tick().await;
     }
 }
 
@@ -14973,6 +15046,20 @@ struct MembershipProbeConnections {
 }
 
 impl MembershipProbeConnections {
+    fn next_deadline(&self) -> Option<Instant> {
+        self.by_peer
+            .values()
+            .map(|probe| probe.expires_at)
+            .chain(self.quarantines.values().map(|quarantine| {
+                if quarantine.blocked {
+                    quarantine.retry_at
+                } else {
+                    quarantine.last_failure + MEMBERSHIP_PROBE_QUARANTINE_RESET
+                }
+            }))
+            .min()
+    }
+
     fn allows_file_pairing_probe(
         &self,
         peer: Libp2pPeerId,
@@ -19666,10 +19753,11 @@ fn handle_pairing_code_v2_submit(
         );
         return Ok(());
     }
-    let Some(inbound) = context
-        .code_pairing_sessions
-        .take_inbound_session(peer, &request.payload.rendezvous_token)
-    else {
+    let Some(inbound) = context.code_pairing_sessions.take_inbound_session_at(
+        peer,
+        &request.payload.rendezvous_token,
+        now,
+    ) else {
         send_pairing_code_v2_unavailable(swarm, channel);
         return Ok(());
     };
@@ -19977,10 +20065,11 @@ fn handle_pairing_code_request(
                     },
                 );
             }
-            let Some(inbound) = context
-                .code_pairing_sessions
-                .take_inbound_session(peer, &request.payload.rendezvous_token)
-            else {
+            let Some(inbound) = context.code_pairing_sessions.take_inbound_session_at(
+                peer,
+                &request.payload.rendezvous_token,
+                now,
+            ) else {
                 return send_pairing_code_unavailable(swarm, channel);
             };
             let hostname_records = context.forwarder.effective_hostname_records()?;
@@ -31549,12 +31638,20 @@ mod tests {
                 ..DiscoveryConfig::default()
             };
             let metrics = RuntimeMetrics::default();
-            let mut tick = tokio::time::interval(Duration::from_millis(20));
             let mut received = 0;
             loop {
+                let now = Instant::now();
+                let deadline = sessions.next_deadline(
+                    now,
+                    SystemTime::now().duration_since(UNIX_EPOCH).unwrap(),
+                    *node.swarm.local_peer_id(),
+                    false,
+                );
                 tokio::select! {
-                    _ = tick.tick() => drive_code_pairing_discovery(
-                        &mut node.swarm, sessions, &node.identity, "lab", &discovery, &metrics,
+                    () = async {
+                        tokio::time::sleep_until(deadline.expect("pending pairing work").into()).await;
+                    }, if deadline.is_some() => drive_code_pairing_discovery(
+                        &mut node.swarm, sessions, &node.identity, "lab", &discovery, &metrics, Instant::now(),
                     ),
                     event = remote.swarm.select_next_some() => {
                         if let SwarmEvent::Behaviour(BehaviourEvent::PairingCode(
@@ -31999,10 +32096,9 @@ mod tests {
                 };
                 let held = select(node.swarm.behaviour_mut()).get_closest_peers(peer_id());
                 let now = Instant::now();
+                let wall = current_unix_seconds_lossy();
                 let mut sessions = CodePairingSessions::new();
-                sessions
-                    .open("lab", 600, current_unix_seconds_lossy(), now)
-                    .unwrap();
+                sessions.open("lab", 600, wall, now).unwrap();
                 let tick = now + Duration::from_secs(10);
                 let locator = if v2 {
                     sessions.should_start_open_provider_v2(tick)
@@ -32052,6 +32148,16 @@ mod tests {
                         .kademlia_provider_advertisements,
                     1
                 );
+                let expiry = now + Duration::from_secs(600);
+                let actions = sessions.expire(wall + 600, expiry);
+                stop_code_pairing_providers(&mut node.swarm, &actions);
+                let kad = select(node.swarm.behaviour_mut());
+                assert!(kad.store_mut().providers(&key).is_empty());
+                assert_eq!(kad.query_pool_usage().retained, 0);
+                assert_eq!(
+                    sessions.next_deadline(expiry, Duration::from_secs(wall + 600), local, true),
+                    None,
+                );
             }
         }
     }
@@ -32086,6 +32192,7 @@ mod tests {
             ..DiscoveryConfig::default()
         };
         let metrics = RuntimeMetrics::default();
+        let now = Instant::now();
         drive_code_pairing_discovery(
             &mut node.swarm,
             &mut sessions,
@@ -32093,8 +32200,9 @@ mod tests {
             "lab",
             &discovery,
             &metrics,
+            now,
         );
-        assert!(sessions.should_start_join_lookup(Instant::now()).is_some());
+        assert!(sessions.should_start_join_lookup(now).is_none());
         assert!(node.swarm.behaviour().kad.query_is_retained(&held));
         assert_eq!(node.swarm.behaviour().kad.query_pool_usage().rejected, 1);
         assert_eq!(
@@ -32104,6 +32212,8 @@ mod tests {
             0
         );
         assert!(node.swarm.behaviour_mut().kad.cancel_query(&held));
+        let retry = now + super::super::pairing_sessions::CODE_PAIRING_QUERY_CAPACITY_RETRY;
+        assert!(sessions.should_start_join_lookup(retry).is_some());
         drive_code_pairing_discovery(
             &mut node.swarm,
             &mut sessions,
@@ -32111,8 +32221,9 @@ mod tests {
             "lab",
             &discovery,
             &metrics,
+            retry,
         );
-        assert!(sessions.should_start_join_lookup(Instant::now()).is_none());
+        assert!(sessions.should_start_join_lookup(retry).is_none());
         assert_eq!(node.swarm.behaviour().kad.query_pool_usage().retained, 1);
         assert_eq!(
             metrics
@@ -32164,6 +32275,7 @@ mod tests {
             "lab",
             &discovery,
             &metrics,
+            now,
         );
         assert!(node.swarm.behaviour().kad.query(&query).is_some());
         sessions.cancel(&started.operation_id).unwrap();
@@ -32174,6 +32286,7 @@ mod tests {
             "lab",
             &discovery,
             &metrics,
+            now,
         );
         assert!(node.swarm.behaviour().kad.query(&query).is_none());
         assert!(node.swarm.behaviour().kad.query(&unrelated).is_some());
@@ -43774,6 +43887,7 @@ mod tests {
         let later_relay_connection = ConnectionId::new_unchecked(4);
         let now = Instant::now();
         let mut probes = MembershipProbeConnections::default();
+        assert_eq!(probes.next_deadline(), None);
 
         assert_eq!(
             probes.admit(peer, relay_connection, true, now),
@@ -43796,6 +43910,10 @@ mod tests {
         assert!(!probes.remove(peer, relay_connection));
         assert_eq!(probes.by_peer.len(), 1);
         assert_eq!(
+            probes.next_deadline(),
+            Some(now + MEMBERSHIP_PROBE_CONNECTION_TTL)
+        );
+        assert_eq!(
             probes.expired(now + MEMBERSHIP_PROBE_CONNECTION_TTL),
             vec![(peer, direct_connection)]
         );
@@ -43817,6 +43935,7 @@ mod tests {
 
         probes.authorize(peer);
         assert!(probes.by_peer.is_empty());
+        assert_eq!(probes.next_deadline(), None);
     }
 
     #[test]
