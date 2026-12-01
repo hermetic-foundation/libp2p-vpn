@@ -1,9 +1,18 @@
 //! Native AutoNAT ownership must outlive request delivery and pending Swarm dials.
-use std::time::Duration;
+use std::{
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use futures::{StreamExt as _, future::poll_fn};
 use libp2p::{
-    Multiaddr, PeerId, Swarm, SwarmBuilder, autonat, noise,
+    Multiaddr, PeerId, Swarm, SwarmBuilder, Transport, autonat,
+    core::upgrade,
+    noise,
     swarm::{
         ConnectionId, DialError, FromSwarm, NetworkBehaviour, SwarmEvent, ToSwarm,
         behaviour::DialFailure,
@@ -28,13 +37,29 @@ fn config(boot_delay: Duration, retry_interval: Duration) -> autonat::Config {
 }
 
 fn host(config: autonat::Config) -> Swarm<autonat::Behaviour> {
+    host_with_dial_back(config, Arc::new(AtomicBool::new(true)))
+}
+
+fn host_with_dial_back(
+    config: autonat::Config,
+    dial_back: Arc<AtomicBool>,
+) -> Swarm<autonat::Behaviour> {
     SwarmBuilder::with_new_identity()
         .with_tokio()
-        .with_tcp(
-            tcp::Config::default().nodelay(true),
-            noise::Config::new,
-            yamux::Config::default,
-        )
+        .with_other_transport(move |key: &libp2p::identity::Keypair| {
+            tcp::tokio::Transport::new(tcp::Config::default().nodelay(true))
+                .and_then(move |io, endpoint| {
+                    let result = if endpoint.is_dialer() && !dial_back.load(Ordering::Acquire) {
+                        Err(io::Error::other("test dial-back disabled"))
+                    } else {
+                        Ok(io)
+                    };
+                    std::future::ready(result)
+                })
+                .upgrade(upgrade::Version::V1Lazy)
+                .authenticate(noise::Config::new(key).unwrap())
+                .multiplex(yamux::Config::default())
+        })
         .unwrap()
         .with_behaviour(|key| autonat::Behaviour::new(key.public().to_peer_id(), config))
         .unwrap()
@@ -458,6 +483,92 @@ async fn paused_autonat_due_timer_is_silent_and_resume_preserves_native_ownershi
         assert_eq!(native.nat_status(), autonat::NatStatus::Unknown);
         assert_eq!(native.confidence(), 0);
     }).await.expect("paused native AutoNAT deadline");
+}
+
+#[tokio::test]
+async fn pausing_cancels_a_registered_autonat_timer() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct WakeCount(AtomicUsize);
+    impl futures::task::ArcWake for WakeCount {
+        fn wake_by_ref(this: &Arc<Self>) {
+            this.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let interval = Duration::from_millis(100);
+    let mut nat = autonat::Behaviour::new(PeerId::random(), config(interval, interval));
+    let wake = Arc::new(WakeCount(AtomicUsize::new(0)));
+    let waker = futures::task::waker(Arc::clone(&wake));
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(nat.poll(&mut cx).is_pending());
+    assert!(nat.set_client_probes_paused(true));
+    tokio::time::sleep(interval * 2).await;
+    assert_eq!(wake.0.load(Ordering::Relaxed), 0);
+    assert!(nat.set_client_probes_paused(false));
+    assert_eq!(
+        wake.0.load(Ordering::Relaxed),
+        1,
+        "resume must wake even without an intervening poll"
+    );
+    assert!(matches!(
+        tokio::time::timeout(DEADLINE, poll_fn(|cx| nat.poll(cx)))
+            .await
+            .unwrap(),
+        ToSwarm::GenerateEvent(autonat::Event::OutboundProbe(_))
+    ));
+}
+
+#[tokio::test]
+async fn direct_only_recheck_detects_silent_loss_without_payload() {
+    tokio::time::timeout(DEADLINE, async {
+        let retry = Duration::from_millis(50);
+        let mut client = host(autonat::Config {
+            boot_delay: retry,
+            refresh_interval: retry,
+            throttle_server_period: Duration::ZERO,
+            confidence_max: 1,
+            ..config(retry, retry)
+        });
+        let dial_back = Arc::new(AtomicBool::new(true));
+        let mut server = host_with_dial_back(
+            autonat::Config { throttle_clients_period: Duration::ZERO, ..config(QUIET, QUIET) },
+            Arc::clone(&dial_back),
+        );
+        let address = listen(&mut client).await;
+        let proven_address = address.clone().with(libp2p::multiaddr::Protocol::P2p(*client.local_peer_id()));
+        let server_address = listen(&mut server).await;
+        let server_peer = *server.local_peer_id();
+        let (connection, _) = connect(&mut client, &mut server, server_address.clone()).await;
+        client.behaviour_mut().add_server(server_peer, Some(server_address));
+        let mut had_public_path = false;
+        loop {
+            tokio::select! {
+                _ = server.select_next_some() => {},
+                event = client.select_next_some() => match event {
+                    SwarmEvent::Behaviour(autonat::Event::StatusChanged {
+                        new: autonat::NatStatus::Public(ref proven), ..
+                    }) => {
+                        assert_eq!(proven, &proven_address);
+                        had_public_path = true;
+                        dial_back.store(false, Ordering::Release);
+                    }
+                    SwarmEvent::Behaviour(autonat::Event::StatusChanged {
+                        old: autonat::NatStatus::Public(_), new: autonat::NatStatus::Private,
+                    }) => {
+                        assert!(had_public_path);
+                        assert!(client.is_connected(&server_peer));
+                        assert!(client.listeners().any(|listener| listener == &address));
+                        break;
+                    }
+                    SwarmEvent::ConnectionClosed { connection_id, .. } if connection_id == connection => {
+                        panic!("the existing server connection must stay open during silent loss");
+                    }
+                    _ => {},
+                }
+            }
+        }
+    }).await.expect("direct-only probe and reachability loss deadline");
 }
 
 async fn finish_probe(

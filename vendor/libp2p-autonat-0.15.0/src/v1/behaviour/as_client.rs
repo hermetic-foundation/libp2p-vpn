@@ -24,8 +24,7 @@ use std::{
     time::Duration,
 };
 
-use futures::FutureExt;
-use futures_timer::Delay;
+use super::probe_timer::ProbeTimer;
 use libp2p_core::Multiaddr;
 use libp2p_identity::PeerId;
 use libp2p_request_response::{self as request_response, OutboundFailure, OutboundRequestId};
@@ -94,7 +93,7 @@ pub(crate) struct AsClient<'a> {
     pub(crate) confidence: &'a mut usize,
     pub(crate) ongoing_outbound: &'a mut HashMap<OutboundRequestId, ProbeId>,
     pub(crate) last_probe: &'a mut Option<Instant>,
-    pub(crate) schedule_probe: &'a mut Delay,
+    pub(super) schedule_probe: &'a mut ProbeTimer,
     pub(crate) listen_addresses: &'a ListenAddresses,
     pub(crate) other_candidates: &'a HashSet<Multiaddr>,
 }
@@ -184,7 +183,7 @@ impl HandleInnerEvent for AsClient<'_> {
 
 impl AsClient<'_> {
     pub(crate) fn poll_auto_probe(&mut self, cx: &mut Context<'_>) -> Poll<OutboundProbeEvent> {
-        match self.schedule_probe.poll_unpin(cx) {
+        match self.schedule_probe.poll(cx) {
             Poll::Ready(()) => {
                 self.schedule_probe.reset(self.config.retry_interval);
 

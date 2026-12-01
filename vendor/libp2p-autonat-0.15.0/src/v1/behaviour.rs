@@ -20,6 +20,7 @@
 
 mod as_client;
 mod as_server;
+mod probe_timer;
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -28,11 +29,11 @@ use std::{
     time::Duration,
 };
 
+use self::probe_timer::ProbeTimer;
 use as_client::AsClient;
 pub use as_client::{OutboundProbeError, OutboundProbeEvent};
 use as_server::AsServer;
 pub use as_server::{InboundProbeError, InboundProbeEvent};
-use futures_timer::Delay;
 use libp2p_core::{multiaddr::Protocol, transport::PortUse, ConnectedPoint, Endpoint, Multiaddr};
 use libp2p_identity::PeerId;
 use libp2p_request_response::{
@@ -182,8 +183,7 @@ pub struct Behaviour {
     confidence: usize,
 
     // Timer for the next probe.
-    schedule_probe: Delay,
-    client_probes_paused: bool,
+    schedule_probe: ProbeTimer,
     client_probe_waker: Option<Waker>,
 
     // Ongoing inbound requests, where no response has been sent back to the remote yet.
@@ -233,8 +233,7 @@ impl Behaviour {
         Self {
             local_peer_id,
             inner,
-            schedule_probe: Delay::new(config.boot_delay),
-            client_probes_paused: false,
+            schedule_probe: ProbeTimer::new(config.boot_delay),
             client_probe_waker: None,
             config,
             servers: HashSet::new(),
@@ -273,13 +272,12 @@ impl Behaviour {
     }
 
     /// Pause new client probes without stopping inbound serving or owned work.
-    /// Timers, confidence, throttle history and observed addresses are retained.
+    /// Disarms the timer but retains its due time, confidence and address state.
     /// Returns whether the policy changed. Existing users default to unpaused.
     pub fn set_client_probes_paused(&mut self, paused: bool) -> bool {
-        if self.client_probes_paused == paused {
+        if !self.schedule_probe.set_paused(paused) {
             return false;
         }
-        self.client_probes_paused = paused;
         if !paused {
             if let Some(waker) = self.client_probe_waker.take() {
                 waker.wake();
@@ -289,7 +287,7 @@ impl Behaviour {
     }
 
     pub fn client_probes_paused(&self) -> bool {
-        self.client_probes_paused
+        self.schedule_probe.paused()
     }
 
     /// Whether native request or probe work is queued or in flight.
@@ -530,9 +528,14 @@ impl NetworkBehaviour for Behaviour {
                 Poll::Pending => {}
             }
 
-            if self.client_probes_paused {
+            if self
+                .client_probe_waker
+                .as_ref()
+                .is_none_or(|waker| !waker.will_wake(cx.waker()))
+            {
                 self.client_probe_waker = Some(cx.waker().clone());
-            } else {
+            }
+            if !self.client_probes_paused() {
                 match self.as_client().poll_auto_probe(cx) {
                     Poll::Ready(event) => {
                         self.pending_actions
