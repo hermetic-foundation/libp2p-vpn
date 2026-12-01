@@ -606,10 +606,13 @@ fn build_bootstrap_path(
                         connection_limits: connection_limits::Behaviour::new(
                             ResourceConfig::default().to_connection_limits(),
                         ),
-                        identify: identify::Behaviour::new(identify::Config::new(
-                            BOOTSTRAP_IDENTIFY_PROTOCOL.to_owned(),
-                            keypair.public(),
-                        )),
+                        identify: identify::Behaviour::new(
+                            identify::Config::new(
+                                BOOTSTRAP_IDENTIFY_PROTOCOL.to_owned(),
+                                keypair.public(),
+                            )
+                            .with_periodic_requests(false),
+                        ),
                         ping: ping::Behaviour::new(ping::Config::new()),
                         kad,
                         mdns: mdns::tokio::Behaviour::new(mdns::Config::default(), local_peer)?,

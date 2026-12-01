@@ -268,7 +268,34 @@ pub(super) fn attempt_with_configured_at(
             );
             continue;
         }
-        if let Some(id) = matching_connection_where(peer, &pending, epochs, connections, eligible) {
+        let needs_identify = |id| {
+            if !eligible(id) {
+                return None;
+            }
+            match swarm
+                .behaviour()
+                .connection_retention
+                .fresh_services(peer, id, now)
+            {
+                Some(services) => services.relay.then_some(false),
+                None => Some(true),
+            }
+        };
+        if let Some((needs_identify, id)) =
+            best_matching_connection(peer, &pending, epochs, connections, needs_identify)
+        {
+            if needs_identify {
+                if pending.identify_requested != Some(id)
+                    && swarm.behaviour_mut().identify.request(peer, id)
+                {
+                    state
+                        .pending_reservations
+                        .get_mut(&peer)
+                        .expect("pending attempt")
+                        .identify_requested = Some(id);
+                }
+                continue;
+            }
             if !swarm
                 .behaviour_mut()
                 .relay
@@ -442,16 +469,16 @@ fn matching_connection(
     epochs: &ConnectionEpochs,
     connections: &HashMap<(Libp2pPeerId, ConnectionId), ConnectedPoint>,
 ) -> Option<ConnectionId> {
-    matching_connection_where(peer, pending, epochs, connections, |_| true)
+    best_matching_connection(peer, pending, epochs, connections, |_| Some(false)).map(|(_, id)| id)
 }
 
-fn matching_connection_where(
+fn best_matching_connection(
     peer: Libp2pPeerId,
     pending: &PendingAutoRelayReservation,
     epochs: &ConnectionEpochs,
     connections: &HashMap<(Libp2pPeerId, ConnectionId), ConnectedPoint>,
-    eligible: impl Fn(ConnectionId) -> bool,
-) -> Option<ConnectionId> {
+    needs_identify: impl Fn(ConnectionId) -> Option<bool>,
+) -> Option<(bool, ConnectionId)> {
     let desired = transport_kind(&pending.address)?;
     connections
         .iter()
@@ -460,7 +487,6 @@ fn matching_connection_where(
             (*owner == peer
                 && epochs.is_usable(*id)
                 && epochs.established.contains_key(id)
-                && eligible(*id)
                 && !endpoint.is_relayed()
                 && transport_kind(address).is_some()
                 && (pending.owned_dial == Some(*id)
@@ -474,7 +500,8 @@ fn matching_connection_where(
                                 .address
                                 .iter()
                                 .filter(|p| !matches!(p, Protocol::P2p(_))))))))
-            .then_some(*id)
+            .then(|| needs_identify(*id).map(|refresh| (refresh, *id)))
+            .flatten()
         })
         .min()
 }

@@ -2,6 +2,7 @@ use std::{
     collections::BTreeMap,
     convert::Infallible,
     task::{Context, Poll},
+    time::{Duration, Instant},
 };
 
 use libp2p::{
@@ -32,7 +33,7 @@ struct Retention {
     peer: PeerId,
     desired: bool,
     notified: bool,
-    services: Option<IdentifiedServices>,
+    services: Option<(IdentifiedServices, Instant)>,
 }
 
 /// Service reports belong to an authenticated live connection, not a peer cache.
@@ -43,6 +44,8 @@ pub(crate) struct IdentifiedServices {
     pub autonat: bool,
     pub relay: bool,
 }
+
+pub(crate) const IDENTIFIED_SERVICES_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 
 impl IdentifiedServices {
     pub(crate) fn include(&mut self, other: Self) {
@@ -113,6 +116,16 @@ impl Behaviour {
         id: ConnectionId,
         services: IdentifiedServices,
     ) -> bool {
+        self.record_services_at(peer, id, services, Instant::now())
+    }
+
+    pub(crate) fn record_services_at(
+        &mut self,
+        peer: PeerId,
+        id: ConnectionId,
+        services: IdentifiedServices,
+        observed: Instant,
+    ) -> bool {
         let Some(owner) = self
             .connections
             .get_mut(&id)
@@ -120,7 +133,7 @@ impl Behaviour {
         else {
             return false;
         };
-        owner.services = Some(services);
+        owner.services = Some((services, observed));
         true
     }
 
@@ -135,6 +148,25 @@ impl Behaviour {
     }
 
     pub(crate) fn services(&self, peer: PeerId, id: ConnectionId) -> Option<IdentifiedServices> {
+        self.service_observation(peer, id)
+            .map(|(services, _)| services)
+    }
+
+    pub(crate) fn fresh_services(
+        &self,
+        peer: PeerId,
+        id: ConnectionId,
+        now: Instant,
+    ) -> Option<IdentifiedServices> {
+        let (services, observed) = self.service_observation(peer, id)?;
+        (now.saturating_duration_since(observed) < IDENTIFIED_SERVICES_MAX_AGE).then_some(services)
+    }
+
+    fn service_observation(
+        &self,
+        peer: PeerId,
+        id: ConnectionId,
+    ) -> Option<(IdentifiedServices, Instant)> {
         self.connections
             .get(&id)
             .filter(|owner| owner.peer == peer)?
@@ -153,7 +185,7 @@ impl Behaviour {
             .iter()
             .filter(|(other, owner)| **other != id && owner.peer == peer && usable(**other))
         {
-            if let Some(other) = owner.services {
+            if let Some((other, _)) = owner.services {
                 services.include(other);
             }
         }
@@ -582,7 +614,7 @@ mod tests {
                     peer: owner,
                     desired: false,
                     notified: false,
-                    services: Some(services),
+                    services: Some((services, Instant::now())),
                 },
             );
         }

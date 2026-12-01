@@ -102,6 +102,7 @@ fn connection_selection_requires_current_established_direct_host_and_transport()
         address: tcp.clone(),
         expires_at: Instant::now(),
         owned_dial: None,
+        identify_requested: None,
     };
     let mut epochs = ConnectionEpochs::default();
     let mut connections = HashMap::new();
@@ -344,6 +345,7 @@ fn owned_transport_fallback_accepts_only_authenticated_current_supported_connect
         address: address(peer, "tcp/4001"),
         expires_at: Instant::now(),
         owned_dial: Some(id),
+        identify_requested: None,
     };
     let mut epochs = ConnectionEpochs::default();
     epochs.record_started(id);

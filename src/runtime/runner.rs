@@ -10538,6 +10538,7 @@ struct PendingAutoRelayReservation {
     address: Multiaddr,
     expires_at: Instant,
     owned_dial: Option<ConnectionId>,
+    identify_requested: Option<ConnectionId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -10786,6 +10787,7 @@ impl AutoRelayState {
                     address: address.clone(),
                     expires_at: now + AUTO_RELAY_RESERVATION_PENDING_TIMEOUT,
                     owned_dial: None,
+                    identify_requested: None,
                 },
             );
             targets.push((*peer, address.clone()));

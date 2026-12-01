@@ -163,6 +163,7 @@ pub(super) async fn identify_relay(
     let transport = discovery_only_transport(physical, Arc::clone(&path.routes));
     let identify = identify::Behaviour::new(
         identify::Config::new("/p2p-vpn/0.1.0".into(), key.public())
+            .with_periodic_requests(false)
             .with_hide_listen_addrs(true)
             .with_cache_size(0),
     );

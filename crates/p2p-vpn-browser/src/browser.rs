@@ -334,10 +334,10 @@ impl BrowserVpn {
                 ),
                 packet: packet::behaviour(local_mtu, 32),
                 service: service::inbound_behaviour(8),
-                identify: identify::Behaviour::new(identify::Config::new(
-                    "/p2p-vpn/0.1.0".into(),
-                    keys.public(),
-                )),
+                identify: identify::Behaviour::new(
+                    identify::Config::new("/p2p-vpn/0.1.0".into(), keys.public())
+                        .with_periodic_requests(false),
+                ),
                 ping: ping::Behaviour::default(),
             },
             keys.public().to_peer_id(),

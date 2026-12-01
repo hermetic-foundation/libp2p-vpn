@@ -480,6 +480,7 @@ pub(crate) fn build_node_with_startup_members(
                     blocked_peers: allow_block_list::Behaviour::default(),
                     identify: identify::Behaviour::new(
                         identify::Config::new(PROTOCOL_VERSION.to_owned(), keypair.public())
+                            .with_periodic_requests(false)
                             .with_hide_listen_addrs(true),
                     ),
                     ping: ping::Behaviour::new(

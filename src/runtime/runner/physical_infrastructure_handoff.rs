@@ -473,7 +473,7 @@ pub(super) fn drive(context: &mut Context<'_>) {
                                 .swarm
                                 .behaviour()
                                 .connection_retention
-                                .services(peer, *id)
+                                .fresh_services(peer, *id, context.now)
                                 .is_some_and(|services| services.covers(round.required))
                     })
                     .map(|(route, _)| route)
@@ -529,7 +529,7 @@ pub(super) fn drive(context: &mut Context<'_>) {
                         .swarm
                         .behaviour()
                         .connection_retention
-                        .services(peer, candidate)
+                        .fresh_services(peer, candidate, context.now)
                         .is_some_and(|services| services.covers(round.required))
                     && routes.iter().any(|route| {
                         route.peer == peer

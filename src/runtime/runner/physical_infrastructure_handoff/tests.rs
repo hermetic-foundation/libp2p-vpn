@@ -129,10 +129,15 @@ async fn validated_owner_is_exact_and_survives_fallback_loss_but_not_candidate_d
 
 #[tokio::test]
 async fn public_service_reuse_and_dialing_accept_selected_alternate_with_exact_identify() {
+    use crate::runtime::connection_retention::IDENTIFIED_SERVICES_MAX_AGE;
     use libp2p::swarm::{FromSwarm, NetworkBehaviour};
     for dialing in [false, true] {
         for protocol in [SocketProtocol::Tcp, SocketProtocol::Udp] {
-            for identified in [false, true] {
+            for report_age in [
+                None,
+                Some(Duration::ZERO),
+                Some(IDENTIFIED_SERVICES_MAX_AGE),
+            ] {
                 let peer = Libp2pPeerId::random();
                 let mut fixture = Fixture::new(peer);
                 let owners = fixture
@@ -172,8 +177,17 @@ async fn public_service_reuse_and_dialing_accept_selected_alternate_with_exact_i
                             other_established: 0,
                         },
                     ));
-                    if id == old || identified {
-                        assert!(retention.record_services(peer, id, required));
+                    if let Some(age) = if id == old {
+                        Some(Duration::ZERO)
+                    } else {
+                        report_age
+                    } {
+                        assert!(retention.record_services_at(
+                            peer,
+                            id,
+                            required,
+                            Instant::now() - age
+                        ));
                     }
                     fixture.epochs.record_started(id);
                     assert!(fixture.epochs.record_established(id));
@@ -234,8 +248,8 @@ async fn public_service_reuse_and_dialing_accept_selected_alternate_with_exact_i
                     .rounds[&peer];
                 assert_eq!(
                     matches!(round.phase, Phase::Draining(id, _) if id == candidate),
-                    identified,
-                    "dialing={dialing}, protocol={protocol:?}, identified={identified}"
+                    report_age == Some(Duration::ZERO),
+                    "dialing={dialing}, protocol={protocol:?}, report_age={report_age:?}"
                 );
                 assert!(
                     fixture.epochs.is_usable(old),

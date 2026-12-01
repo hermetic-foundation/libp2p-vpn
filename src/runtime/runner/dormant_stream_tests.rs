@@ -262,6 +262,7 @@ async fn infrastructure_and_inner_circuit_dependencies_are_preserved() {
                         address,
                         expires_at: f.now + Duration::from_secs(30),
                         owned_dial: None,
+                        identify_requested: None,
                     },
                 );
             }

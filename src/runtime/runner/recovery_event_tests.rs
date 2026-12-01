@@ -220,6 +220,7 @@ async fn network_fallback_intent_includes_identity_only_members_not_public_candi
             address,
             expires_at: Instant::now() + Duration::from_secs(30),
             owned_dial: None,
+            identify_requested: None,
         },
     );
     attempt_auto_relay_reservations(
@@ -756,6 +757,64 @@ async fn automatic_incoming_anchor_uses_tcp_after_quic_and_accepts_fresh_relay_c
 #[tokio::test]
 async fn automatic_incoming_anchor_reuses_tcp_without_another_transport_dial() {
     automatic_incoming_anchor_scenario(AnchorSetup::ReuseTcp).await;
+}
+
+#[tokio::test]
+async fn automatic_reservation_refreshes_an_old_report_on_the_existing_connection() {
+    use crate::runtime::connection_retention::IDENTIFIED_SERVICES_MAX_AGE;
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let (mut relay, address, _) = incoming_anchor_test_relay().await;
+        let peer = relay.local_peer_id;
+        let mut client = EventFixture::new(Libp2pPeerId::random());
+        client.infrastructure.insert(peer, address.clone());
+        client.auto_relay.policy.max_reservations = 0;
+        let opts = known_peer_dial_options(peer, [address.clone()], PeerCondition::Always);
+        let id = opts.connection_id();
+        client.epochs.dial(&mut client.node.swarm, opts).unwrap();
+        let mut replies = 0;
+        let mut started = false;
+        while !client.auto_relay.accepted_reservation_peers.contains(&peer) {
+            tokio::select! {
+                event = relay.swarm.select_next_some() => {
+                    if matches!(event, SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Sent { .. }))) {
+                        replies += 1;
+                    }
+                }
+                event = client.node.swarm.select_next_some() => {
+                    let initial_report = !started && matches!(&event,
+                        SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received {
+                            peer_id, connection_id, ..
+                        })) if (*peer_id, *connection_id) == (peer, id)
+                    );
+                    client.dispatch(event).await;
+                    if initial_report {
+                        started = true;
+                        let retention = &mut client.node.swarm.behaviour_mut().connection_retention;
+                        let report = retention.services(peer, id).expect("authenticated relay report");
+                        let now = Instant::now();
+                        assert!(retention.record_services_at(
+                            peer, id, report, now - IDENTIFIED_SERVICES_MAX_AGE,
+                        ));
+                        client.auto_relay.policy.max_reservations = 1;
+                        client.auto_relay.record_candidate(peer, address.clone());
+                        attempt_auto_relay_reservations_at(
+                            &mut client.node.swarm, &mut client.auto_relay, &client.metrics,
+                            &mut client.epochs, &client.active_connections,
+                            now,
+                        );
+                        assert!(client.auto_relay.reservation_listeners.is_empty(),
+                            "old report must not open a reservation");
+                    }
+                }
+            }
+        }
+        assert_eq!(client.auto_relay.reservation_listeners[&peer].connection, id);
+        assert_eq!(client.active_connections.len(), 1);
+        assert_eq!(replies, 2, "one initial exchange and one explicit refresh");
+    })
+    .await
+    .expect("existing relay connection should refresh Identify and accept the reservation");
 }
 
 #[tokio::test]
@@ -1524,7 +1583,9 @@ async fn automatic_incoming_anchor_scenario(setup: AnchorSetup) {
         let owned = receiver.auto_relay.pending_reservations.get(&relay_peer).and_then(|pending| pending.owned_dial);
         let expected_owner = reuse.or(owned);
         assert_eq!(owned.is_some(), matches!(setup, AnchorSetup::DialTcp | AnchorSetup::RecoverQuic | AnchorSetup::ColdQuic | AnchorSetup::PruneIdle | AnchorSetup::QuietDiscovery));
-        assert_eq!(receiver.auto_relay.reservation_listeners.is_empty(), owned.is_some() || discover);
+        if owned.is_some() || discover {
+            assert!(receiver.auto_relay.reservation_listeners.is_empty());
+        }
         let kind = if use_quic {PathKind::DirectQuicStream} else {PathKind::DirectTcpStream};
         let mut tick = tokio::time::interval(Duration::from_millis(20));
         while !receiver.auto_relay.accepted_reservation_peers.contains(&relay_peer) {
