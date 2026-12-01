@@ -137,6 +137,15 @@ and negotiation retries off the shared probe tick without dropping either job.
 - [ ] Verify that a member with no application traffic can still be found by a
   fresh lookup across a renewal, and that a closed invitation is never republished.
 
+### 12. Wake the browser foreground loop on events
+
+- [ ] Replace the visible tab's repeated 100 ms wait with a wait for a network
+  event, user action, visibility change, or the next deadline for pending work.
+- [ ] Continue processing inbound connections and packets without a user gesture.
+  Cancel or reschedule waits on disconnect, tab visibility changes, and relay lease changes.
+- [ ] Verify a quiet visible tab has no periodic foreground poll but accepts
+  a new connection and its first packet. Check hide, resume, and disconnect while waiting.
+
 ## Next poll under review
 
 **Android service status:** The [VPN service](https://github.com/hermetic-foundation/p2p-vpn/blob/41e18123526d6681ee727abad23b897486903b52/android/app/src/main/java/org/hermeticfoundation/p2pvpn/P2pVpnService.java#L726-L801)
@@ -154,4 +163,4 @@ These are review candidates, not decisions to delete them.
 | Timer | Question |
 | --- | --- |
 | Native libp2p QUIC idle keepalive (five-second default) | Leave unchanged for now. Revisit only with evidence that incoming reachability is preserved. |
-| Browser foreground polling and optional metrics reporting | Is there a consumer for an update? Separate visible or explicitly requested monitoring from unattended idle work. |
+| Optional metrics reporting | The CLI and NixOS module default to no reporting interval. When requested, the timer prints a local diagnostic snapshot; it does not contact peers. |
