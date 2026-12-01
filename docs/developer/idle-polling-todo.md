@@ -42,6 +42,17 @@ Follow the [public discovery diagram](protocol/recovery-discovery-budget.md#publ
 - [ ] Verify idle time alone starts no public lookup; failing a directory contact
   during a needed lookup recovers within that search. Keep required relay renewal independent.
 
+### 4. Remove the idle pair-by-code poll
+
+- [ ] Replace the [shared runner's](../../src/runtime/runner.rs) one-second pairing
+  tick with session events and one-shot deadlines. With no pending work, arm no timer.
+- [ ] Check expiry when handling a request. Reject expired codes even if cleanup
+  has not run. Withdraw an advertised invitation at expiry without waiting for a request.
+- [ ] Schedule retries, canceled-session cleanup and temporary membership-check
+  connection expiry only while that work is pending. Cancel obsolete deadlines.
+- [ ] Verify with a controlled clock: idle time causes no pairing wakeups, an unused
+  invitation is withdrawn on time, and a request at or after expiry is rejected.
+
 ## Next poll under review
 
 **Android service status:** The [VPN service](https://github.com/hermetic-foundation/p2p-vpn/blob/41e18123526d6681ee727abad23b897486903b52/android/app/src/main/java/org/hermeticfoundation/p2pvpn/P2pVpnService.java#L726-L801)
