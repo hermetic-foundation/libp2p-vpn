@@ -93,6 +93,17 @@ Follow the [public discovery diagram](protocol/recovery-discovery-budget.md#publ
 Incoming relay reservation renewal is separate. Move pending control delivery
 and negotiation retries off the shared probe tick without dropping either job.
 
+### 8. Remove the ten-second redial poll
+
+- [ ] Remove the [shared runner's](../../src/runtime/runner.rs) recurring redial
+  tick. Do not replace it with a ten-second timer per member.
+- [ ] On loss of the last usable path, start or join one bounded repair round.
+  After idle exhaustion, wait for fresh demand or a material route change.
+- [ ] Drive handoff and membership delivery from their own events. Preserve
+  one-shot deadlines for pending retries and incoming relay reservation renewal or loss.
+- [ ] Verify that advancing an idle clock causes no redial scan or member dial.
+  Then test last-path loss, inbound reachability after relay expiry, and a timely preferred-path return.
+
 ## Next poll under review
 
 **Android service status:** The [VPN service](https://github.com/hermetic-foundation/p2p-vpn/blob/41e18123526d6681ee727abad23b897486903b52/android/app/src/main/java/org/hermeticfoundation/p2pvpn/P2pVpnService.java#L726-L801)
@@ -102,3 +113,15 @@ permission, detects native runtime failure, and updates peer and diagnostic snap
 Review native failure notifications and on-demand status reads before removing the
 poll. Check how permission and lockdown changes are reported. The separate
 30-second blocked-mode check restores service when lockdown no longer blocks it.
+
+## Other timers to review
+
+These are review candidates, not decisions to delete them.
+
+| Timer | Question |
+| --- | --- |
+| LAN discovery (mDNS, ten-second configured query interval) | Can item 2 drive outgoing queries while the listener stays available to answer? |
+| Native libp2p QUIC idle keepalive (five-second default) and libp2p ping (60 seconds) | Which open connections need either mechanism for reachability, and which use both unnecessarily? |
+| AutoNAT reachability checks and Identify refresh | When is a fresh public reachability or address observation actually needed? |
+| Kademlia record replication and republication | Which records must stay discoverable before expiry? These library jobs are distinct from item 3's lookup scheduler. |
+| Browser foreground polling and optional metrics reporting | Is there a consumer for an update? Separate visible or explicitly requested monitoring from unattended idle work. |
