@@ -28051,6 +28051,10 @@ fn handle_kademlia_event_at(
             // Retain validated hints before terminal cleanup. Dial eligibility
             // has a fixed ticket deadline independent of native query draining.
             handle_kademlia_peer_address_record_result(swarm, &mut context, &result, now);
+            let target_member = context
+                .discovered_peer_addresses
+                .recovery_queries
+                .data_peer(id);
             handle_kademlia_closest_peer_result_at(
                 swarm,
                 context.connection_epochs,
@@ -28062,6 +28066,7 @@ fn handle_kademlia_event_at(
                 context.metrics,
                 context.discovery,
                 context.public_discovery_quiet,
+                target_member,
                 &result,
                 now,
             );
@@ -28562,6 +28567,7 @@ fn handle_kademlia_closest_peer_result(
         metrics,
         discovery,
         public_discovery_quiet,
+        None,
         result,
         Instant::now(),
     );
@@ -28578,6 +28584,7 @@ fn handle_kademlia_closest_peer_result_at(
     metrics: &RuntimeMetrics,
     discovery: &DiscoveryConfig,
     public_discovery_quiet: bool,
+    target_member: Option<Libp2pPeerId>,
     result: &kad::QueryResult,
     now: Instant,
 ) {
@@ -28587,6 +28594,9 @@ fn handle_kademlia_closest_peer_result_at(
     ) = result
     {
         for peer in peers {
+            if target_member.is_some_and(|target| target != peer.peer_id) {
+                continue;
+            }
             let lan_first = public_discovery_quiet
                 || discovered_peer_addresses.lan_first_recovery_active(peer.peer_id, now);
             let accepted_addresses = accepted_discovery_addresses(
@@ -28620,7 +28630,9 @@ fn handle_kademlia_closest_peer_result_at(
                     now,
                 );
             }
-            if !public_discovery_quiet || auto_relay.should_discover_candidates() {
+            if target_member.is_none()
+                && (!public_discovery_quiet || auto_relay.should_discover_candidates())
+            {
                 admit_discovered_relay_infrastructure_peer(
                     swarm,
                     connection_epochs,
@@ -39157,6 +39169,43 @@ mod tests {
         assert_eq!(snapshot.discovered_address_dial_failures, 0);
         assert_eq!(snapshot.discovered_addresses_rejected, 0);
         assert_eq!(discovered.as_vec(), vec![(configured, configured_address)]);
+    }
+
+    #[tokio::test]
+    async fn targeted_member_lookup_does_not_probe_its_directory_referrals_as_relays() {
+        let identity = NodeIdentity::generate_ed25519().unwrap();
+        let target = peer_id();
+        let referral = peer_id();
+        let forwarder = Forwarder::from_config(&config_with_peer(&identity, target)).unwrap();
+        let mut node = membership_sync_test_node(identity);
+        let mut infrastructure = InfrastructurePeers::default();
+        let mut auto_relay = AutoRelayState::default();
+        let metrics = RuntimeMetrics::default();
+        let result = kad::QueryResult::GetClosestPeers(Ok(kad::GetClosestPeersOk {
+            key: target.to_bytes(),
+            peers: vec![kad::PeerInfo {
+                peer_id: referral,
+                addrs: vec!["/ip4/1.1.1.1/tcp/4001".parse().unwrap()],
+            }],
+        }));
+
+        handle_kademlia_closest_peer_result_at(
+            &mut node.swarm,
+            &mut ConnectionEpochs::default(),
+            &forwarder,
+            &mut infrastructure,
+            &mut auto_relay,
+            &mut DiscoveredPeerAddresses::default(),
+            &PathSet::default(),
+            &metrics,
+            &DiscoveryConfig::default(),
+            false,
+            Some(target),
+            &result,
+            Instant::now(),
+        );
+        assert!(!infrastructure.contains(referral));
+        assert!(!node.swarm.is_dialing(&referral));
     }
 
     #[tokio::test]
