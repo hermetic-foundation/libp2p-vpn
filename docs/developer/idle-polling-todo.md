@@ -22,6 +22,8 @@ and [budget rules](protocol/recovery-discovery-budget.md#what-counts).
 
 - [ ] Share one eligible LAN query per round; consider all eligible replies.
   A failed public dial does not repeat the broadcast. A genuine new round starts on LAN again.
+- [ ] Disable periodic outbound mDNS queries between rounds. Verify an idle
+  listener still answers a query initiated by another member.
 - [ ] Remove fixed host counts for LAN and credible direct paths. Keep the full
   eligible built-in list available without requiring a sweep after success.
 - [ ] Use the proposed ten distinct relay peer IDs per search, not ten concurrent
@@ -83,6 +85,8 @@ Follow the [public discovery diagram](protocol/recovery-discovery-budget.md#publ
 
 - [ ] Stop sending five-second probes just to refresh the status of an unused
   member path. Treat it as last known working, not recently verified.
+- [ ] Apply the [same idle rule](protocol/recovery-discovery-budget.md#no-idle-discovery-or-liveness-polls)
+  to libp2p ping; verify that its own interval does not generate substitute probes.
 - [ ] Keep targeted validation for [preferred handoff](protocol/preferred-handoff.md).
   Keep the working path until the replacement meets the existing proof requirements.
 - [ ] Start or join [bounded recovery](protocol/bounded-peer-recovery.md) on
@@ -149,6 +153,5 @@ These are review candidates, not decisions to delete them.
 
 | Timer | Question |
 | --- | --- |
-| LAN discovery (mDNS, ten-second configured query interval) | Can item 2 drive outgoing queries while the listener stays available to answer? |
-| Native libp2p QUIC idle keepalive (five-second default) and libp2p ping (60 seconds) | Which open connections need either mechanism for reachability, and which use both unnecessarily? |
+| Native libp2p QUIC idle keepalive (five-second default) | Leave unchanged for now. Revisit only with evidence that incoming reachability is preserved. |
 | Browser foreground polling and optional metrics reporting | Is there a consumer for an update? Separate visible or explicitly requested monitoring from unattended idle work. |

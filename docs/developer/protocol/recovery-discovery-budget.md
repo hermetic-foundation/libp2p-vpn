@@ -9,9 +9,9 @@ limit LAN, direct and relayed paths to four addresses each.
 ```mermaid
 flowchart TD
     E["Wait for an event"] --> I{"Usable, authorized path now?"}
-    I -->|Yes, including a new inbound path| U["Use the path; wait for a new event"]
+    I -->|Yes, including a new inbound path| U["Use the path; no periodic idle member ping"]
     I -->|No| T{"Last path lost, new demand, or meaningful route change?"}
-    T -->|No| W["Wait without dialing"]
+    T -->|No| W["Wait without dialing or sending LAN queries"]
     T -->|Yes| L["Start or join one round: one LAN query"]
     L --> K["Try eligible LAN replies, then known direct or relay paths"]
     K --> A{"Validated member path?"}
@@ -31,6 +31,19 @@ flowchart TD
   remaining time and candidates. Do not repeat its LAN query or refill its budget.
 - Silence means no LAN reply **this round**. Start the next genuine round on
   LAN again. A late, authenticated LAN path can still win.
+
+### No idle discovery or liveness polls
+
+- **LAN discovery:** Keep the mDNS listener available on eligible LAN links
+  and answer incoming queries. Do not arm a periodic outbound query timer:
+  the recovery round owns the single shared query, not each peer or dial.
+- **Member liveness:** Do not schedule libp2p pings or path probes just to
+  check an idle member connection. Accept a reported close immediately; if the
+  path fails silently, a failed real send can start recovery.
+
+These rules do not remove validation before a handoff, maintenance needed for
+the only incoming path, or deadlines for work in progress. They do not change
+QUIC transport keepalives.
 
 ## What counts
 
