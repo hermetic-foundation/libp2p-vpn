@@ -95,6 +95,10 @@ member evidence can admit appropriately scoped private hints.
 
 ### Runtime Scheduling
 
+For the proposed change to **when** public directory work starts and stops,
+see the [public discovery flowchart](recovery-discovery-budget.md#public-discovery).
+The proposal is not a description of the deployed scheduler.
+
 Use bounded lookup, publication, and dial budgets. Prioritize unresolved member
 recovery over routine public maintenance, and cancel obsolete queries when a
 working path or newer network generation supersedes them.

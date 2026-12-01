@@ -59,7 +59,39 @@ lookup and time limits: a referral is not a reason to start another search.
 | Reach a member through a relay | Use a known or discovered circuit address for that member and authenticate it over the circuit. | The relay named in that address, not the peer that supplied it. |
 | Remain reachable for incoming connections | Find a relay that offers the service and accepts a reservation. Publish the usable entrance. | That relay forwards when another member opens a circuit. |
 
-Bootstrap at startup when public discovery is needed. If a required directory
-contact fails, try another and refresh contacts during that switch. Cache
-referrals without dialing them all. Do not poll public peers just to check
-which ones are alive. Renewal of a needed incoming reservation is separate.
+## Public discovery
+
+**A caller must have a specific lookup or publication to perform.** This does
+not require a user command. For example, member recovery can request fresh
+addresses after LAN and known paths fail. A working path needs no such lookup.
+
+```mermaid
+flowchart TD
+    A["Public lookup or publication is needed"] --> B{"Have a usable directory contact?"}
+    B -->|Yes| C["Use the current contact"]
+    B -->|No| D["Try an eligible cached or built-in contact on the OS default network"]
+    D --> E{"Did a contact answer?"}
+    E -->|Yes| F["Use that contact and refresh the contact list"]
+    E -->|No| G{"Untried contacts and time left?"}
+    G -->|Yes| D
+    G -->|No| H["Report discovery unavailable; stop this search"]
+    C --> I{"What happened?"}
+    F --> I
+    I -->|Lookup or publication finished| J["Return the result; stop discovery"]
+    I -->|Useful untried referral and budget left| K["Follow the lead within this lookup"]
+    K --> I
+    I -->|Contact failed| G
+    I -->|Deadline or no useful leads| H
+```
+
+- **Startup:** Bootstrap if an operation needs the public directory. Enabling
+  an instance alone does not require a sweep of the built-in list.
+- **Switch:** If a contact fails during needed work, try another eligible
+  contact. Learn fresh contacts during that exchange; do not probe every referral.
+- **Stop:** Completion, cancellation or exhaustion ends the operation. An idle
+  timer, an expired cooldown or a cached referral does not start another one.
+- **Keep reachability separate:** Renew a needed incoming relay reservation
+  before expiry. Renewal is not a reason to search for spare relays or members.
+
+A result can name a direct member address or a relay circuit. Trying that path
+belongs to member recovery, outside this graph.
