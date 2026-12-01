@@ -133,7 +133,17 @@ struct InterfaceTaskState {
     installed: AtomicBool,
     preparation: Mutex<Preparation>,
     waker: Arc<AtomicWaker>,
+    query_waker: AtomicWaker,
 }
+
+#[derive(Debug)]
+struct QueryRequest {
+    until: Instant,
+    packet: Vec<u8>,
+    sent: HashSet<IpAddr>,
+}
+
+type QueryLatch = Arc<Mutex<Option<QueryRequest>>>;
 
 #[derive(Debug, Default)]
 struct Preparation {
@@ -155,6 +165,7 @@ impl InterfaceTaskState {
             installed: AtomicBool::new(false),
             preparation: Mutex::new(Preparation::default()),
             waker,
+            query_waker: AtomicWaker::new(),
         }
     }
 
@@ -274,6 +285,7 @@ where
     allowed_interfaces: InterfaceFilter,
     interface_bindings: InterfaceBindings,
     task_waker: Arc<AtomicWaker>,
+    on_demand_queries: Option<QueryLatch>,
 
     query_response_receiver: mpsc::Receiver<OwnedDiscovery>,
     query_response_sender: mpsc::Sender<OwnedDiscovery>,
@@ -316,6 +328,19 @@ where
 {
     /// Builds a new `Mdns` behaviour.
     pub fn new(config: Config, local_peer_id: PeerId) -> io::Result<Self> {
+        Self::with_queries(config, local_peer_id, None)
+    }
+
+    /// Build a listener that answers queries but never starts a periodic probe.
+    pub fn new_on_demand(config: Config, local_peer_id: PeerId) -> io::Result<Self> {
+        Self::with_queries(config, local_peer_id, Some(QueryLatch::default()))
+    }
+
+    fn with_queries(
+        config: Config,
+        local_peer_id: PeerId,
+        on_demand_queries: Option<QueryLatch>,
+    ) -> io::Result<Self> {
         let (tx, rx) = mpsc::channel(10); // Chosen arbitrarily.
 
         Ok(Self {
@@ -326,6 +351,7 @@ where
             allowed_interfaces: Arc::new(RwLock::new(None)),
             interface_bindings: None,
             task_waker: Arc::new(AtomicWaker::new()),
+            on_demand_queries,
             query_response_receiver: rx,
             query_response_sender: tx,
             discovered_nodes: Default::default(),
@@ -334,6 +360,30 @@ where
             local_peer_id,
             pending_events: Default::default(),
         })
+    }
+
+    /// Request one query per eligible source. Sources installed before `until`
+    /// can send the same query, but a replacement for a source that sent it cannot.
+    /// Does nothing for a behaviour created with [`Self::new`].
+    pub fn request_query_until(&mut self, until: Instant) {
+        let Some(query) = &self.on_demand_queries else {
+            return;
+        };
+        *query.lock().unwrap_or_else(|error| error.into_inner()) = Some(QueryRequest {
+            until,
+            packet: iface::dns::build_query(),
+            sent: HashSet::new(),
+        });
+        for task in self.if_tasks.values() {
+            task.state.query_waker.wake();
+        }
+    }
+
+    /// Cancel an on-demand query that has not yet been sent on all sources.
+    pub fn cancel_query(&mut self) {
+        if let Some(query) = &self.on_demand_queries {
+            *query.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        }
     }
 
     /// Restrict discovery sockets to these source addresses. `None` preserves
@@ -684,6 +734,7 @@ where
                 let listen_addresses = self.listen_addresses.clone();
                 let sender = self.query_response_sender.clone();
                 let allowed = self.allowed_interfaces.clone();
+                let queries = self.on_demand_queries.clone();
                 let state = task_state.clone();
                 let finished = TaskFinished(state.clone());
                 let handle = P::spawn(async move {
@@ -714,6 +765,7 @@ where
                                 allowed.clone(),
                                 state.clone(),
                                 Some(sockets),
+                                queries.clone(),
                             )
                         });
                         match result {
@@ -777,6 +829,7 @@ where
                 self.allowed_interfaces.clone(),
                 task_state.clone(),
                 None,
+                self.on_demand_queries.clone(),
             ) {
                 Ok(state) => {
                     let finished = TaskFinished(task_state.clone());

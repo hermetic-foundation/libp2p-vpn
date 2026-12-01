@@ -14,6 +14,90 @@ const LOOKUPS_PER_ROUND: u8 = 2;
 const LOOKUP_SLOT_TIME: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LanQuery {
+    generation: u64,
+    grace_until: Instant,
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(super) struct MemberLanQueries {
+    generation: u64,
+    current: Option<LanQuery>,
+    promotion_until: Option<Instant>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum LanQueryAction {
+    Unchanged,
+    RequestUntil(Instant),
+    Cancel,
+}
+
+impl MemberLanQueries {
+    pub(super) fn reset(&mut self) {
+        self.current = None;
+        self.promotion_until = None;
+    }
+
+    pub(super) fn promote(&mut self, now: Instant, grace: Duration) -> LanQueryAction {
+        if let Some(active) = self.current.filter(|query| now < query.grace_until) {
+            self.promotion_until = Some(active.grace_until);
+            return LanQueryAction::Unchanged;
+        }
+        let until = now + grace;
+        self.start_pass(until);
+        self.promotion_until = Some(until);
+        LanQueryAction::RequestUntil(until)
+    }
+
+    fn start_pass(&mut self, grace_until: Instant) -> LanQuery {
+        self.generation += 1;
+        let query = LanQuery {
+            generation: self.generation,
+            grace_until,
+        };
+        self.current = Some(query);
+        query
+    }
+
+    pub(super) fn reconcile<'a, C: Eq + 'a, R: Eq + Hash + 'a>(
+        &mut self,
+        now: Instant,
+        grace: Duration,
+        rounds: impl Iterator<Item = &'a mut PeerRecovery<C, R>>,
+    ) -> LanQueryAction {
+        let mut still_searching = false;
+        let mut new_rounds = Vec::new();
+        for recovery in rounds.filter(|round| round.searching_at(now)) {
+            let PeerRecovery::Searching(round) = recovery else {
+                continue;
+            };
+            if let Some(query) = round.lan_query {
+                still_searching |= self.current == Some(query) && now < query.grace_until;
+            } else {
+                new_rounds.push(round);
+            }
+        }
+        if still_searching || self.promotion_until.is_some_and(|until| now < until) {
+            for round in new_rounds {
+                round.lan_query = self.current;
+            }
+            LanQueryAction::Unchanged
+        } else if let Some(deadline) = new_rounds.iter().map(|round| round.deadline).max() {
+            let query = self.start_pass(deadline.min(now + grace));
+            for round in new_rounds {
+                round.lan_query = Some(query);
+            }
+            LanQueryAction::RequestUntil(query.grace_until)
+        } else if self.current.take().is_some() {
+            LanQueryAction::Cancel
+        } else {
+            LanQueryAction::Unchanged
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum RouteClass<R> {
     Lan,
     Direct,
@@ -34,6 +118,7 @@ pub(super) enum PeerRecovery<C, R> {
 pub(super) struct RecoveryRound<C, R> {
     deadline: Instant,
     usable_since: Option<Instant>,
+    lan_query: Option<LanQuery>,
     attempted: Vec<(RouteClass<R>, C, Instant)>,
     lookups: u8,
     required_demand: Option<RecoveryDemand>,
@@ -120,7 +205,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
-    pub(super) fn lan_available(&mut self, now: Instant) {
+    pub(super) fn lan_available(&mut self, now: Instant) -> bool {
         if matches!(
             self,
             Self::Waiting {
@@ -129,6 +214,9 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
             }
         ) {
             *self = Self::start(now);
+            true
+        } else {
+            false
         }
     }
 
@@ -144,6 +232,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         Self::Searching(RecoveryRound {
             deadline: start + SEARCH_TIME,
             usable_since: None,
+            lan_query: None,
             attempted: Vec::new(),
             lookups: 0,
             required_demand,
@@ -252,6 +341,16 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         matches!(self, Self::Searching(round) if now < round.deadline
             && round.usable_since.is_none()
             && round.required_demand.is_none_or(|work| work.pending_at(now)))
+    }
+
+    pub(super) fn lan_grace_active(&self, now: Instant) -> bool {
+        self.searching_at(now)
+            && matches!(self, Self::Searching(round) if round.lan_query.is_some_and(|query| now < query.grace_until))
+    }
+
+    pub(super) fn needs_lan_query(&self, now: Instant) -> bool {
+        self.searching_at(now)
+            && matches!(self, Self::Searching(round) if round.lan_query.is_none())
     }
 
     pub(super) fn has_usable_path(&self) -> bool {
@@ -403,6 +502,134 @@ mod tests {
         assert!(peer.can_lookup(after_first));
         assert!(!peer.can_dial(after_first, RouteClass::Direct, &"known"));
         assert!(!peer.can_lookup(second_expiry + Duration::from_nanos(1)));
+    }
+
+    #[test]
+    fn overlapping_members_share_a_query_and_do_not_restart_its_grace() {
+        use LanQueryAction::{Cancel, RequestUntil, Unchanged};
+        let now = Instant::now();
+        let grace = Duration::from_secs(15);
+        let mut queries = MemberLanQueries::default();
+        let mut first = PeerRecovery::<&str, u8>::start(now);
+        assert_eq!(
+            queries.reconcile(now, grace, [&mut first].into_iter()),
+            RequestUntil(now + grace)
+        );
+
+        let overlapping = now + Duration::from_secs(1);
+        let mut second = PeerRecovery::start(overlapping);
+        assert_eq!(
+            queries.reconcile(overlapping, grace, [&mut first, &mut second].into_iter()),
+            Unchanged
+        );
+        assert!(second.lan_grace_active(overlapping));
+        let after_grace = now + grace;
+        assert!(first.record_dial(after_grace, RouteClass::Direct, "public"));
+        assert!(!second.lan_grace_active(after_grace));
+
+        first.finish(after_grace, false);
+        second.observe(after_grace, true, RecoveryDemand::None);
+        assert_eq!(
+            queries.reconcile(after_grace, grace, [&mut first, &mut second].into_iter()),
+            Cancel
+        );
+        let dropped = after_grace + Duration::from_secs(1);
+        assert!(!second.path_lost(dropped));
+        assert_eq!(
+            queries.reconcile(dropped, grace, [&mut first, &mut second].into_iter()),
+            Unchanged
+        );
+        second.finish(dropped, false);
+        assert_eq!(
+            queries.reconcile(dropped, grace, [&mut first, &mut second].into_iter()),
+            Unchanged
+        );
+        second.observe(dropped, false, RecoveryDemand::OtherWork);
+        assert_eq!(
+            queries.reconcile(dropped, grace, [&mut first, &mut second].into_iter()),
+            RequestUntil(dropped + grace)
+        );
+        assert!(second.lan_grace_active(dropped));
+    }
+
+    #[test]
+    fn a_material_network_change_starts_on_lan_again() {
+        let now = Instant::now();
+        let grace = Duration::from_secs(15);
+        let mut queries = MemberLanQueries::default();
+        let mut peer = PeerRecovery::<(), u8>::start(now);
+        assert_eq!(
+            queries.reconcile(now, grace, [&mut peer].into_iter()),
+            LanQueryAction::RequestUntil(now + grace)
+        );
+        let changed = now + Duration::from_secs(1);
+        queries.reset();
+        peer.path_changed(changed);
+        assert_eq!(
+            queries.reconcile(changed, grace, [&mut peer].into_iter()),
+            LanQueryAction::RequestUntil(changed + grace)
+        );
+    }
+
+    #[test]
+    fn a_new_member_round_does_not_join_an_expired_lan_pass() {
+        use LanQueryAction::RequestUntil;
+        let now = Instant::now();
+        let grace = Duration::from_secs(15);
+        let mut queries = MemberLanQueries::default();
+        let mut first = PeerRecovery::<(), u8>::start(now);
+        assert_eq!(
+            queries.reconcile(now, grace, [&mut first].into_iter()),
+            RequestUntil(now + grace)
+        );
+        let later = now + grace;
+        let mut second = PeerRecovery::start(later);
+        assert_eq!(
+            queries.reconcile(later, grace, [&mut first, &mut second].into_iter()),
+            RequestUntil(later + grace)
+        );
+        assert!(!first.lan_grace_active(later));
+        assert!(second.lan_grace_active(later));
+    }
+
+    #[test]
+    fn lan_return_can_share_one_query_without_replacing_a_working_path() {
+        let now = Instant::now();
+        let grace = Duration::from_secs(15);
+        let mut queries = MemberLanQueries::default();
+        let mut healthy = PeerRecovery::<(), u8>::Ready;
+        let mut recovering = PeerRecovery::start(now);
+        assert_eq!(
+            queries.promote(now, grace),
+            LanQueryAction::RequestUntil(now + grace)
+        );
+        assert_eq!(
+            queries.reconcile(now, grace, [&mut healthy, &mut recovering].into_iter()),
+            LanQueryAction::Unchanged
+        );
+        assert!(recovering.lan_grace_active(now));
+        assert_eq!(healthy, PeerRecovery::Ready);
+        assert_eq!(
+            queries.reconcile(
+                now + grace,
+                grace,
+                [&mut healthy, &mut recovering].into_iter()
+            ),
+            LanQueryAction::Cancel
+        );
+    }
+
+    #[test]
+    fn a_late_lan_admission_cannot_leave_a_query_pending_past_the_round() {
+        let now = Instant::now();
+        let deadline = now + SEARCH_TIME;
+        let admitted = deadline - Duration::from_secs(1);
+        let mut queries = MemberLanQueries::default();
+        let mut peer = PeerRecovery::<(), u8>::start(now);
+        assert_eq!(
+            queries.reconcile(admitted, Duration::from_secs(15), [&mut peer].into_iter()),
+            LanQueryAction::RequestUntil(deadline)
+        );
     }
 
     #[test]

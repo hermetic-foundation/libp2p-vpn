@@ -18,7 +18,7 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 // DEALINGS IN THE SOFTWARE.
 
-mod dns;
+pub(super) mod dns;
 mod query;
 
 use std::{
@@ -43,7 +43,7 @@ use self::{
     dns::{build_query, build_query_response, build_service_discovery_response},
     query::MdnsPacket,
 };
-use super::{InterfaceFilter, InterfaceTaskState, OwnedDiscovery};
+use super::{InterfaceFilter, InterfaceTaskState, OwnedDiscovery, QueryLatch};
 use crate::{
     behaviour::{socket::AsyncSocket, timer::Builder},
     Config,
@@ -69,6 +69,33 @@ impl ProbeState {
         match self {
             ProbeState::Probing(query_interval) => query_interval,
             ProbeState::Finished(query_interval) => query_interval,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Queries<T> {
+    Periodic {
+        interval: Duration,
+        timeout: T,
+        state: ProbeState,
+    },
+    OnDemand(QueryLatch),
+}
+
+impl<T: Builder> Queries<T> {
+    fn new(config: &Config, latch: Option<QueryLatch>) -> Self {
+        match latch {
+            Some(latch) => Self::OnDemand(latch),
+            None => {
+                use rand::Rng;
+                let jitter = rand::thread_rng().gen_range(0..100);
+                Self::Periodic {
+                    interval: config.query_interval + Duration::from_millis(jitter),
+                    timeout: T::interval_at(Instant::now(), INITIAL_TIMEOUT_INTERVAL),
+                    state: ProbeState::default(),
+                }
+            }
         }
     }
 }
@@ -99,17 +126,13 @@ pub(crate) struct InterfaceState<U, T> {
     recv_buffer: [u8; 4096],
     /// Buffers pending to send on the main socket.
     send_buffer: VecDeque<Vec<u8>>,
-    /// Discovery interval.
-    query_interval: Duration,
-    /// Discovery timer.
-    timeout: T,
+    queries: Queries<T>,
     /// Multicast address.
     multicast_addr: SocketAddr,
     /// Discovered addresses.
     discovered: VecDeque<(PeerId, Multiaddr, Instant)>,
     /// TTL
     ttl: Duration,
-    probe_state: ProbeState,
     local_peer_id: PeerId,
 }
 
@@ -128,6 +151,7 @@ where
         allowed_interfaces: InterfaceFilter,
         task_state: Arc<InterfaceTaskState>,
         prepared: Option<(UdpSocket, UdpSocket)>,
+        queries: Option<QueryLatch>,
     ) -> io::Result<Self> {
         tracing::info!(address=%addr, "creating instance on iface address");
         let restricted = allowed_interfaces
@@ -143,13 +167,7 @@ where
         let send_socket = U::from_std(send_socket)?;
         ensure_current(&task_state)?;
 
-        // randomize timer to prevent all converging and firing at the same time.
-        let query_interval = {
-            use rand::Rng;
-            let mut rng = rand::thread_rng();
-            let jitter = rng.gen_range(0..100);
-            config.query_interval + Duration::from_millis(jitter)
-        };
+        let queries = Queries::new(&config, queries);
         let (_, multicast_addr) = socket_addresses(addr, task_state.identity.map(|(_, i)| i));
         task_state
             .installed
@@ -165,23 +183,41 @@ where
             recv_buffer: [0; 4096],
             send_buffer: Default::default(),
             discovered: Default::default(),
-            query_interval,
-            timeout: T::interval_at(Instant::now(), INITIAL_TIMEOUT_INTERVAL),
+            queries,
             multicast_addr,
             ttl: config.ttl,
-            probe_state: Default::default(),
             local_peer_id,
         })
     }
 
-    pub(crate) fn reset_timer(&mut self) {
-        tracing::trace!(address=%self.addr, probe_state=?self.probe_state, "reset timer");
-        let interval = *self.probe_state.interval();
-        self.timeout = T::interval(interval);
-    }
-
     fn mdns_socket(&self) -> SocketAddr {
         self.multicast_addr
+    }
+
+    fn poll_requested_query(&mut self, cx: &mut Context<'_>) {
+        let Queries::OnDemand(latch) = &self.queries else {
+            return;
+        };
+        self.task_state.query_waker.register(cx.waker());
+        let mut request = latch.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(request) = request
+            .as_mut()
+            .filter(|request| Instant::now() < request.until && !request.sent.contains(&self.addr))
+        else {
+            return;
+        };
+        if !self.is_current() {
+            return;
+        }
+        let result = self
+            .send_socket
+            .poll_write(cx, &request.packet, self.multicast_addr);
+        if let Poll::Ready(result) = result {
+            request.sent.insert(self.addr);
+            if let Err(error) = result {
+                tracing::error!(address=%self.addr, %error, "error sending requested mDNS query");
+            }
+        }
     }
 
     fn is_current(&self) -> bool {
@@ -482,23 +518,28 @@ where
             if !this.is_current() {
                 return Poll::Ready(());
             }
-            // 1st priority: Low latency: Create packet ASAP after timeout.
-            if this.timeout.poll_next_unpin(cx).is_ready() {
-                tracing::trace!(address=%this.addr, "sending query on iface");
-                this.send_buffer.push_back(build_query());
-                tracing::trace!(address=%this.addr, probe_state=?this.probe_state, "tick");
-
-                // Stop to probe when the initial interval reach the query interval
-                if let ProbeState::Probing(interval) = this.probe_state {
-                    let interval = interval * 2;
-                    this.probe_state = if interval >= this.query_interval {
-                        ProbeState::Finished(this.query_interval)
-                    } else {
-                        ProbeState::Probing(interval)
-                    };
+            match &mut this.queries {
+                Queries::Periodic {
+                    interval,
+                    timeout,
+                    state,
+                } => {
+                    if timeout.poll_next_unpin(cx).is_ready() {
+                        this.send_buffer.push_back(build_query());
+                        if let ProbeState::Probing(delay) = *state {
+                            let delay = delay * 2;
+                            *state = if delay >= *interval {
+                                ProbeState::Finished(*interval)
+                            } else {
+                                ProbeState::Probing(delay)
+                            };
+                        }
+                        *timeout = T::interval(*state.interval());
+                    }
                 }
-
-                this.reset_timer();
+                Queries::OnDemand(_) => {
+                    this.poll_requested_query(cx);
+                }
             }
 
             // 2nd priority: Keep local buffers small: Send packets to remote.
@@ -599,8 +640,15 @@ where
 
                     // Stop probing when we have a valid response
                     if !this.discovered.is_empty() {
-                        this.probe_state = ProbeState::Finished(this.query_interval);
-                        this.reset_timer();
+                        if let Queries::Periodic {
+                            interval,
+                            timeout,
+                            state,
+                        } = &mut this.queries
+                        {
+                            *state = ProbeState::Finished(*interval);
+                            *timeout = T::interval(*interval);
+                        }
                     }
                     continue;
                 }
@@ -844,12 +892,14 @@ mod tests {
             query_response_sender: mpsc::channel(1).0,
             recv_buffer: [0; 4096],
             send_buffer: VecDeque::from([vec![0]]),
-            query_interval: Duration::from_secs(1),
-            timeout: ObservedTimer::default(),
+            queries: Queries::Periodic {
+                interval: Duration::from_secs(1),
+                timeout: ObservedTimer::default(),
+                state: ProbeState::default(),
+            },
             multicast_addr: socket_addresses(addr, None).1,
             discovered: Default::default(),
             ttl: Duration::from_secs(1),
-            probe_state: Default::default(),
             local_peer_id: PeerId::random(),
         }
     }
@@ -861,7 +911,10 @@ mod tests {
         binding.current.store(false, Ordering::Release);
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         assert!(Pin::new(&mut future).poll(&mut cx).is_ready());
-        assert_eq!(future.timeout.polls, 0);
+        let Queries::Periodic { timeout, .. } = &future.queries else {
+            panic!("expected a periodic timer");
+        };
+        assert_eq!(timeout.polls, 0);
         assert_eq!(future.recv_socket.polls.load(Ordering::Relaxed), 0);
         assert_eq!(future.send_socket.polls.load(Ordering::Relaxed), 0);
     }
@@ -870,10 +923,115 @@ mod tests {
     fn revocation_during_timer_poll_fences_the_queued_send() {
         let binding = RecordingBinding::new(0);
         let mut future = observed_future(binding.clone());
-        future.timeout.revoke = Some(binding);
+        let Queries::Periodic { timeout, .. } = &mut future.queries else {
+            panic!("expected a periodic timer");
+        };
+        timeout.revoke = Some(binding);
         let mut cx = Context::from_waker(futures::task::noop_waker_ref());
         assert!(Pin::new(&mut future).poll(&mut cx).is_ready());
         assert_eq!(future.recv_socket.polls.load(Ordering::Relaxed), 0);
         assert_eq!(future.send_socket.polls.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[::tokio::test]
+    async fn on_demand_listener_is_quiet_queries_once_and_answers_while_idle() {
+        use crate::behaviour::{timer::tokio::TokioTimer, tokio::Behaviour, InterfaceTask};
+        use ::tokio::{net::UdpSocket, time::timeout};
+        use libp2p_core::transport::ListenerId;
+        use libp2p_swarm::behaviour::{FromSwarm, NewListenAddr};
+
+        let addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let wire = UdpSocket::bind((addr, 0)).await.unwrap();
+        let recv_socket = UdpSocket::bind((addr, 0)).await.unwrap();
+        let recv_addr = recv_socket.local_addr().unwrap();
+        let listen_addr = "/ip4/127.0.0.1/tcp/9876".parse().unwrap();
+        let peer = PeerId::random();
+        let mut behaviour = Behaviour::new_on_demand(Config::default(), peer).unwrap();
+        behaviour
+            .listen_addresses
+            .write()
+            .unwrap()
+            .on_swarm_event(&FromSwarm::NewListenAddr(NewListenAddr {
+                listener_id: ListenerId::next(),
+                addr: &listen_addr,
+            }));
+        let task_state = behaviour.interface_task_state(addr);
+        let task = InterfaceState::<_, TokioTimer> {
+            addr,
+            allowed_interfaces: behaviour.allowed_interfaces.clone(),
+            task_state: task_state.clone(),
+            recv_socket,
+            send_socket: UdpSocket::bind((addr, 0)).await.unwrap(),
+            listen_addresses: behaviour.listen_addresses.clone(),
+            query_response_sender: behaviour.query_response_sender.clone(),
+            recv_buffer: [0; 4096],
+            send_buffer: Default::default(),
+            queries: Queries::new(&behaviour.config, behaviour.on_demand_queries.clone()),
+            multicast_addr: wire.local_addr().unwrap(),
+            discovered: Default::default(),
+            ttl: Duration::from_secs(60),
+            local_peer_id: peer,
+        };
+        behaviour.if_tasks.insert(
+            addr,
+            InterfaceTask {
+                handle: ::tokio::spawn(task),
+                state: task_state,
+            },
+        );
+
+        let quiet = Duration::from_millis(50);
+        let deadline = Duration::from_secs(2);
+        let mut packet = [0; 4096];
+        assert!(timeout(quiet, wire.recv_from(&mut packet)).await.is_err());
+
+        behaviour.request_query_until(Instant::now() + deadline);
+        let (len, from) = timeout(deadline, wire.recv_from(&mut packet))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            MdnsPacket::new_from_bytes(&packet[..len], from),
+            Ok(Some(MdnsPacket::Query(_)))
+        ));
+        assert!(timeout(quiet, wire.recv_from(&mut packet)).await.is_err());
+
+        behaviour.request_query_until(Instant::now());
+        assert!(timeout(quiet, wire.recv_from(&mut packet)).await.is_err());
+        behaviour.request_query_until(Instant::now() + deadline);
+        behaviour.cancel_query();
+        assert!(timeout(quiet, wire.recv_from(&mut packet)).await.is_err());
+
+        wire.send_to(&build_query(), recv_addr).await.unwrap();
+        let (len, from) = timeout(deadline, wire.recv_from(&mut packet))
+            .await
+            .unwrap()
+            .unwrap();
+        let Some(MdnsPacket::Response(response)) =
+            MdnsPacket::new_from_bytes(&packet[..len], from).unwrap()
+        else {
+            panic!("expected a response from the idle listener");
+        };
+        let expected = listen_addr.with_p2p(peer).unwrap();
+        assert!(response
+            .extract_discovered(Instant::now(), PeerId::random())
+            .any(|(found, address, _)| found == peer && address == expected));
+        assert!(timeout(quiet, wire.recv_from(&mut packet)).await.is_err());
+
+        let remote = PeerId::random();
+        let remote_addr = "/ip4/127.0.0.1/tcp/9877".parse().unwrap();
+        for reply in build_query_response(0, remote, [&remote_addr].into_iter(), deadline) {
+            wire.send_to(&reply, recv_addr).await.unwrap();
+        }
+        let ((found, address, _), _) = timeout(deadline, behaviour.query_response_receiver.next())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (found, address),
+            (remote, remote_addr.with_p2p(remote).unwrap())
+        );
+        assert!(timeout(quiet, wire.recv_from(&mut packet)).await.is_err());
     }
 }

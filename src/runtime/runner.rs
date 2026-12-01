@@ -2371,7 +2371,9 @@ where
             },
             now,
         );
-        if packet_authorization_revision != Some(forwarder.authorization_revision()) {
+        let authorization_changed =
+            packet_authorization_revision != Some(forwarder.authorization_revision());
+        if authorization_changed {
             control_delivery_due = true;
             demand_lifecycle::RuntimeInputs {
                 forwarder: &forwarder,
@@ -2448,8 +2450,10 @@ where
                 .as_ref()
                 .is_some_and(PacketPlaneQuicRuntime::can_receive);
         let mut processed_runtime_data = false;
+        let mut lan_policy_changed = false;
         if let Some(policy) = physical_policy.as_mut() {
             if let Some((generation, sources, closed)) = policy.reconcile(&mut node.swarm) {
+                lan_policy_changed = true;
                 log_runtime_event(
                     LogLevel::Info,
                     "physical_network_discovery_policy",
@@ -2460,6 +2464,16 @@ where
                     ],
                 );
             }
+        }
+        if authorization_changed || lan_policy_changed {
+            queue_runtime
+                .discovered_peer_addresses
+                .reconcile_member_lan_queries(&mut node.swarm, &forwarder, Instant::now());
+        }
+        if lan_policy_changed {
+            queue_runtime
+                .discovered_peer_addresses
+                .probe_preferred_member_lan(&mut node.swarm, &forwarder, Instant::now());
         }
         if std::mem::take(&mut infrastructure_handoff_schedule.due) {
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -5620,12 +5634,15 @@ fn reconcile_pairing_mdns(
     sessions: &CodePairingSessions,
     discovery: &DiscoveryConfig,
 ) {
-    if discovery.mdns {
-        return;
-    }
+    let needed =
+        sessions.has_active_open() || (discovery.mdns && sessions.active_join_code().is_some());
     let enabled = swarm.behaviour().pairing_mdns.is_enabled();
-    if sessions.has_active_open() && !enabled {
-        match mdns::tokio::Behaviour::new(mdns::Config::default(), *swarm.local_peer_id()) {
+    if needed && !enabled {
+        let mut config = mdns::Config::default();
+        if discovery.mdns {
+            config.query_interval = Duration::from_secs(10);
+        }
+        match mdns::tokio::Behaviour::new(config, *swarm.local_peer_id()) {
             Ok(behaviour) => {
                 swarm.behaviour_mut().pairing_mdns = Some(behaviour).into();
             }
@@ -5637,7 +5654,7 @@ fn reconcile_pairing_mdns(
                 );
             }
         }
-    } else if !sessions.has_active_open() && enabled {
+    } else if !needed && enabled {
         swarm.behaviour_mut().pairing_mdns = None.into();
     }
 }
@@ -7925,24 +7942,30 @@ fn handle_runtime_physical_network_change(
     let now = Instant::now();
     let mut recovering = 0;
     if context.episodes.begin(context.node) {
+        context
+            .discovered
+            .reset_member_lan_query(&mut context.node.swarm);
         for peer in context.forwarder.configured_transport_peers() {
             let overlay = PeerId::from_libp2p(peer);
-            if !context.node.swarm.is_connected(&peer)
-                && !context.forwarder.data_path_maintenance_is_paused(overlay)
-            {
-                if let Some(round) = context.discovered.member_rounds.get_mut(&peer) {
-                    round.path_changed(now);
-                }
-                context.discovered.finish_lan_first_recovery(peer);
-                start_peer_lan_first_recovery(
-                    context.discovered,
-                    peer,
-                    now,
-                    "physical_network_change",
-                );
-                recovering += usize::from(context.discovered.lan_first_recovery_active(peer, now));
+            if !context.forwarder.data_path_maintenance_is_paused(overlay) {
+                context
+                    .discovered
+                    .member_rounds
+                    .entry(peer)
+                    .and_modify(|round| round.path_changed(now))
+                    .or_insert_with(|| peer_recovery::PeerRecovery::start(now));
             }
         }
+        context.discovered.reconcile_member_lan_queries(
+            &mut context.node.swarm,
+            context.forwarder,
+            now,
+        );
+        recovering = context
+            .forwarder
+            .configured_transport_peers()
+            .filter(|peer| context.discovered.lan_first_recovery_active(*peer, now))
+            .count();
     }
     if recovering > 0
         && context.public_bootstrap_defaults
@@ -8056,19 +8079,13 @@ fn handle_runtime_network_change(
         .discovered_peer_addresses
         .reset_recovery_backoff(&mut context.node.swarm.behaviour_mut().kad);
     let recovery_started_at = Instant::now();
+    context
+        .discovered_peer_addresses
+        .reset_member_lan_query(&mut context.node.swarm);
     for peer in context.forwarder.configured_transport_peers() {
-        if let Some(round) = context
-            .discovered_peer_addresses
-            .member_rounds
-            .get_mut(&peer)
-        {
-            *round = peer_recovery::PeerRecovery::start(recovery_started_at);
-        }
-        start_peer_lan_first_recovery(
-            context.discovered_peer_addresses,
+        context.discovered_peer_addresses.member_rounds.insert(
             peer,
-            recovery_started_at,
-            "network_change",
+            peer_recovery::PeerRecovery::start(recovery_started_at),
         );
     }
     context.configured_relay_reservation_retries.reset();
@@ -9588,6 +9605,11 @@ fn handle_redial_tick(
     public_discovery_quiet: bool,
     metrics: &RuntimeMetrics,
 ) {
+    discovered_peer_addresses.reconcile_member_lan_queries(
+        &mut node.swarm,
+        forwarder,
+        Instant::now(),
+    );
     // AutoNAT owns queries even when periodic overlay DHT maintenance is disabled.
     expire_kademlia_maintenance_queries(
         &mut node.swarm.behaviour_mut().kad,
@@ -13105,6 +13127,7 @@ struct DiscoveredPeerAddresses {
     recovery_queries: RecoveryQueries,
     offline: quiet_discovery::OfflineGate,
     lan_first_recovery_until: HashMap<Libp2pPeerId, Instant>,
+    member_lan_queries: peer_recovery::MemberLanQueries,
     member_rounds: HashMap<Libp2pPeerId, peer_recovery::PeerRecovery<Multiaddr, Libp2pPeerId>>,
     member_recovery_candidates_admitted: u64,
     last_member_query: Option<Libp2pPeerId>,
@@ -13222,6 +13245,114 @@ fn record_public_discovery_address_rejected(
 }
 
 impl DiscoveredPeerAddresses {
+    fn reset_member_lan_query(&mut self, swarm: &mut Swarm<Behaviour>) {
+        self.member_lan_queries.reset();
+        if let Some(mdns) = swarm.behaviour_mut().mdns.as_mut() {
+            mdns.cancel_query();
+        }
+    }
+
+    fn reconcile_member_lan_queries(
+        &mut self,
+        swarm: &mut Swarm<Behaviour>,
+        forwarder: &Forwarder,
+        now: Instant,
+    ) {
+        let Some(mdns) = swarm.behaviour_mut().mdns.as_mut() else {
+            return;
+        };
+        if mdns
+            .allowed_interfaces()
+            .is_some_and(|sources| sources.is_empty())
+        {
+            self.member_lan_queries.reset();
+            mdns.cancel_query();
+            return;
+        }
+        let eligible = |peer: Libp2pPeerId| {
+            forwarder.is_configured_transport_peer(peer)
+                && !forwarder.data_path_maintenance_is_paused(PeerId::from_libp2p(peer))
+        };
+        let starting: HashSet<_> = self
+            .member_rounds
+            .iter()
+            .filter_map(|(&peer, round)| {
+                (eligible(peer) && round.needs_lan_query(now)).then_some(peer)
+            })
+            .collect();
+        if !starting.is_empty() {
+            self.clear_lan_retry_history(
+                &starting,
+                &local_interface_networks(&forwarder.config().interface.name),
+            );
+        }
+        let rounds = self
+            .member_rounds
+            .iter_mut()
+            .filter_map(|(&peer, round)| eligible(peer).then_some(round));
+        match self
+            .member_lan_queries
+            .reconcile(now, PEER_RECOVERY_LAN_FIRST_GRACE, rounds)
+        {
+            peer_recovery::LanQueryAction::Unchanged => {}
+            peer_recovery::LanQueryAction::RequestUntil(until) => {
+                mdns.request_query_until(until);
+                log_runtime_event(LogLevel::Info, "member_recovery_lan_query_requested", &[]);
+            }
+            peer_recovery::LanQueryAction::Cancel => mdns.cancel_query(),
+        }
+    }
+
+    fn probe_preferred_member_lan(
+        &mut self,
+        swarm: &mut Swarm<Behaviour>,
+        forwarder: &Forwarder,
+        now: Instant,
+    ) {
+        let Some(mdns) = swarm.behaviour_mut().mdns.as_mut() else {
+            return;
+        };
+        if mdns
+            .allowed_interfaces()
+            .is_some_and(|sources| sources.is_empty())
+            || !self.member_rounds.iter().any(|(&peer, round)| {
+                round.has_usable_path()
+                    && forwarder.is_configured_transport_peer(peer)
+                    && !forwarder.data_path_maintenance_is_paused(PeerId::from_libp2p(peer))
+            })
+        {
+            return;
+        }
+        if let peer_recovery::LanQueryAction::RequestUntil(until) = self
+            .member_lan_queries
+            .promote(now, PEER_RECOVERY_LAN_FIRST_GRACE)
+        {
+            mdns.request_query_until(until);
+        }
+    }
+
+    fn clear_lan_retry_history(
+        &mut self,
+        starting: &HashSet<Libp2pPeerId>,
+        local_networks: &[LocalInterfaceNetwork],
+    ) {
+        let local = |address: &Multiaddr| {
+            relayed_address_relay_peer(address).is_none()
+                && first_ip_in_multiaddr(address)
+                    .is_some_and(|ip| local_networks.iter().any(|network| network.contains(ip)))
+        };
+        for entry in &mut self.addresses {
+            if starting.contains(&entry.peer) && local(&entry.address) {
+                entry.failure_count = 0;
+                entry.quarantined_until = None;
+            }
+        }
+        self.recovery_dial_attempts.retain(|(peer, target), _| {
+            !starting.contains(peer)
+                || !matches!(target, RecoveryDialTarget::Endpoint(address) if local(address))
+        });
+    }
+
     fn add_authorized_member_rounds(
         &mut self,
         forwarder: &Forwarder,
@@ -13389,6 +13520,9 @@ impl DiscoveredPeerAddresses {
     }
 
     fn lan_first_recovery_active(&self, peer: Libp2pPeerId, now: Instant) -> bool {
+        if let Some(round) = self.member_rounds.get(&peer) {
+            return round.lan_grace_active(now);
+        }
         self.lan_first_recovery_until
             .get(&peer)
             .is_some_and(|until| *until > now)
@@ -13756,11 +13890,7 @@ fn start_peer_lan_first_recovery(
     now: Instant,
     reason: &'static str,
 ) {
-    if recovery
-        .member_rounds
-        .get(&peer)
-        .is_some_and(|round| !round.searching_at(now))
-    {
+    if recovery.member_rounds.contains_key(&peer) {
         return;
     }
     if !recovery.start_lan_first_recovery(peer, now) {
@@ -14972,6 +15102,9 @@ fn dial_blocked_queue_peers(
     if blocked_transport_peers.is_empty() {
         return;
     }
+    context
+        .discovered_peer_addresses
+        .reconcile_member_lan_queries(swarm, forwarder, now);
     let discovered_addresses = context.discovered_peer_addresses.redial_candidates_at(now);
     redial_selected_addresses(
         swarm,
@@ -16820,8 +16953,9 @@ async fn handle_swarm_event(
                 peer_id,
                 connection_id,
             );
-            let retired_current_connection = context.connection_epochs.is_current(connection_id)
-                && context.connection_epochs.retiring.contains(&connection_id);
+            let current_connection = context.connection_epochs.is_current(connection_id);
+            let retired_current_connection =
+                current_connection && context.connection_epochs.retiring.contains(&connection_id);
             context.connection_epochs.remove(connection_id);
             context.active_connections.remove(&(peer_id, connection_id));
             context.membership_record_syncs.control_connection_closed(
@@ -16897,7 +17031,8 @@ async fn handle_swarm_event(
                 &endpoint,
             );
             let now = Instant::now();
-            if !retired_current_connection
+            if current_connection
+                && !retired_current_connection
                 && peer_lacks_supported_packet_path(
                     context.paths,
                     context.peer_capabilities,
@@ -16913,7 +17048,7 @@ async fn handle_swarm_event(
             {
                 context
                     .discovered_peer_addresses
-                    .finish_lan_first_recovery(peer_id);
+                    .reconcile_member_lan_queries(swarm, context.forwarder, now);
             }
             redial_configured_peer_after_supported_path_loss(swarm, &mut context, peer_id);
             invalidate_peer_capabilities_when_disconnected(
@@ -27039,6 +27174,14 @@ fn handle_behaviour_event(
     }
 
     match event {
+        BehaviourEvent::PairingMdns(mdns::Event::Discovered(peers)) => {
+            for (peer, address) in peers {
+                context.metrics.record_code_pairing_lan_candidate();
+                context
+                    .code_pairing_sessions
+                    .record_lan_candidate(peer, address, Instant::now());
+            }
+        }
         BehaviourEvent::Mdns(mdns::Event::Discovered(peers)) if context.discovery.mdns => {
             for (peer, address) in peers {
                 if context.membership.allows_membership_sync(peer)
@@ -29050,8 +29193,9 @@ fn learn_peer_address_with_dial_policy(
         && lan_promotion
         && !forwarder.data_path_maintenance_is_paused(PeerId::from_libp2p(peer))
         && let Some(round) = discovered_peer_addresses.member_rounds.get_mut(&peer)
+        && round.lan_available(now)
     {
-        round.lan_available(now);
+        discovered_peer_addresses.reconcile_member_lan_queries(swarm, forwarder, now);
     }
 
     if discovery.autonat
@@ -42009,6 +42153,34 @@ mod tests {
         assert!(recovery.member_rounds[&second].searching_at(idle_at));
     }
 
+    #[tokio::test]
+    async fn initial_member_round_waits_for_lan_admission_before_starting_query_grace() {
+        let identity = NodeIdentity::generate_ed25519().unwrap();
+        let peer = peer_id();
+        let forwarder = Forwarder::from_config(&config_with_peer(&identity, peer)).unwrap();
+        let mut node = pairing_test_node(&identity);
+        let mut recovery = DiscoveredPeerAddresses::default();
+        let now = Instant::now();
+        recovery.add_authorized_member_rounds(&forwarder, now, None);
+        node.swarm
+            .behaviour_mut()
+            .mdns
+            .as_mut()
+            .unwrap()
+            .set_allowed_interfaces(Some(HashSet::new()));
+        recovery.reconcile_member_lan_queries(&mut node.swarm, &forwarder, now);
+        assert!(!recovery.lan_first_recovery_active(peer, now));
+
+        node.swarm
+            .behaviour_mut()
+            .mdns
+            .as_mut()
+            .unwrap()
+            .set_allowed_interfaces(None);
+        recovery.reconcile_member_lan_queries(&mut node.swarm, &forwarder, now);
+        assert!(recovery.lan_first_recovery_active(peer, now));
+    }
+
     #[test]
     fn a_successful_dial_does_not_charge_other_routes_in_its_batch() {
         let now = Instant::now();
@@ -42176,6 +42348,41 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn a_new_lan_pass_can_retry_local_addresses_without_resetting_wan_backoff() {
+        let now = Instant::now();
+        let peer = peer_id();
+        let lan: Multiaddr = "/ip4/192.168.51.20/tcp/4001".parse().unwrap();
+        let wan: Multiaddr = "/ip4/192.0.2.20/tcp/4001".parse().unwrap();
+        let mut recovery = DiscoveredPeerAddresses::default();
+        recovery
+            .member_rounds
+            .insert(peer, peer_recovery::PeerRecovery::start(now));
+        for address in [&lan, &wan] {
+            recovery.insert_at(peer, address.clone(), now);
+            assert!(recovery.should_attempt_recovery_dial_at(peer, address, now));
+            recovery.record_failure_at(peer, address, now);
+            recovery.record_recovery_dial_failure_at(peer, address, now);
+        }
+        let retry = now + Duration::from_secs(1);
+        recovery
+            .member_rounds
+            .get_mut(&peer)
+            .unwrap()
+            .path_changed(retry);
+        recovery.clear_lan_retry_history(
+            &HashSet::from([peer]),
+            &[LocalInterfaceNetwork {
+                ip: "192.168.51.10".parse().unwrap(),
+                netmask: "255.255.255.0".parse().unwrap(),
+            }],
+        );
+        assert!(recovery.is_ready_at(peer, &lan, retry));
+        assert!(recovery.should_attempt_recovery_dial_at(peer, &lan, retry));
+        assert!(!recovery.is_ready_at(peer, &wan, retry));
+        assert!(!recovery.should_attempt_recovery_dial_at(peer, &wan, retry));
     }
 
     #[test]
