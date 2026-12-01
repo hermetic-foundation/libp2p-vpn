@@ -53,6 +53,19 @@ Follow the [public discovery diagram](protocol/recovery-discovery-budget.md#publ
 - [ ] Verify with a controlled clock: idle time causes no pairing wakeups, an unused
   invitation is withdrawn on time, and a request at or after expiry is rejected.
 
+### 5. Drop expired packets when using the queue
+
+- [ ] On dequeue, check each packet's own expiry. Discard expired packets
+  and continue to the next eligible packet in the same pass.
+- [ ] Before rejecting a new packet for lack of space, reclaim expired entries.
+  Preserve the [queue's](../../src/queue.rs) packet and byte limits and expiry counters.
+- [ ] Before starting or retrying recovery on behalf of the queue, check for
+  fresh demand. Expired packets alone must not cause a dial or lookup.
+- [ ] Remove the periodic packet sweep; do not replace it with a packet expiry alarm.
+  Keep membership, replay and packet-session deadlines independent of queue access.
+- [ ] Verify that two expired packets followed by a fresh one deliver only the
+  fresh packet, and that an untouched queue causes no packet-cleanup wakeups.
+
 ## Next poll under review
 
 **Android service status:** The [VPN service](https://github.com/hermetic-foundation/p2p-vpn/blob/41e18123526d6681ee727abad23b897486903b52/android/app/src/main/java/org/hermeticfoundation/p2pvpn/P2pVpnService.java#L726-L801)
