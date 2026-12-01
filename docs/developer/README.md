@@ -31,6 +31,7 @@ Use these docs when changing, testing, or debugging `p2p-vpn`.
 | [Cellular Battery Comparison](android-cellular-comparison.md) | Matched raw-report/rail analysis, conservative uncertainty bounds, and paired criteria. |
 | [Cellular Window Capture](android-cellular-capture.md) | USB-only collection contract, frozen workloads, trace padding, and restoration safeguards. |
 | [Demand-Driven Lifecycle](demand-driven-lifecycle.md) | Planned idle negotiation, incoming relay policy, compatibility, and battery acceptance gates. |
+| [Idle Polling To-do Log](idle-polling-todo.md) | Open work on tunnel wakeups, recovery budgets and public discovery; next timer under review. |
 | [Activated Runner Trials](demand-lifecycle-activated-runner.md) | Native idle/wake evidence, controlled application builds, and remaining device/energy gates. |
 | [Incoming Anchor Ownership](demand-lifecycle-incoming-anchor.md) | Native reservation ownership, TCP preference, compatibility, and staged activation. |
 | [Incoming Relay Recovery](demand-lifecycle-relay-recovery.md) | Bounded repair independent of application traffic and ordinary discovery. |

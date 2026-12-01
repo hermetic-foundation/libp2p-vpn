@@ -1,0 +1,53 @@
+# Idle polling to-do log
+
+Replace periodic checks with events where possible. Keep deadlines that belong
+to a pending operation or an expiring lease. The items below are open; publishing
+the design does not implement it or establish battery savings.
+
+## Agreed work
+
+### 1. Wake the tunnel reader on packets or local stop
+
+- [ ] Replace the [Android TUN reader's](../../crates/p2p-vpn-android/src/lib.rs)
+  250 ms shutdown check with a blocking wait for packet readiness or local stop.
+- [ ] Signal stop on orderly teardown, including disconnect and tunnel replacement.
+  Stop must work before or during the wait, without a final packet from a peer.
+- [ ] Verify an idle reader has no periodic timeout, the first packet wakes it,
+  and disconnect and replacement both finish without leaking a reader.
+
+### 2. Implement the member recovery budget
+
+Follow the [member recovery diagram](protocol/recovery-discovery-budget.md#when-to-search)
+and [budget rules](protocol/recovery-discovery-budget.md#what-counts).
+
+- [ ] Share one eligible LAN query per round; consider all eligible replies.
+  A failed public dial does not repeat the broadcast. A genuine new round starts on LAN again.
+- [ ] Remove fixed host counts for LAN and credible direct paths. Keep the full
+  eligible built-in list available without requiring a sweep after success.
+- [ ] Use the proposed ten distinct relay peer IDs per search, not ten concurrent
+  connections. Charge unsuccessful relay assessments, not directory-only referrals.
+- [ ] Retain bounded concurrency, the tunable 75-second search window and
+  eight-second targeted lookup slot. A referral or brief connection does not refill the round.
+- [ ] Verify a fifth LAN or direct candidate can succeed, an eleventh relay is not
+  tried, and an exhausted idle member waits without dialing.
+
+### 3. Trigger public discovery only for needed work
+
+Follow the [public discovery diagram](protocol/recovery-discovery-budget.md#public-discovery).
+
+- [ ] Start with a concrete lookup or publication. Reuse a working contact.
+  If a needed contact fails, switch on the OS default physical network and refresh contacts then.
+- [ ] Stop on completion, cancellation or exhaustion. No idle sweep, cooldown-only
+  retry, or new search just because a referral arrived.
+- [ ] Verify idle time alone starts no public lookup; failing a directory contact
+  during a needed lookup recovers within that search. Keep required relay renewal independent.
+
+## Next poll under review
+
+**Android service status:** The [VPN service](https://github.com/hermetic-foundation/p2p-vpn/blob/41e18123526d6681ee727abad23b897486903b52/android/app/src/main/java/org/hermeticfoundation/p2pvpn/P2pVpnService.java#L726-L801)
+reads status every two seconds while connected. It checks VPN mode and LAN
+permission, detects native runtime failure, and updates peer and diagnostic snapshots.
+
+Review native failure notifications and on-demand status reads before removing the
+poll. Check how permission and lockdown changes are reported. The separate
+30-second blocked-mode check restores service when lockdown no longer blocks it.
