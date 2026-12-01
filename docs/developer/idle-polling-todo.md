@@ -113,6 +113,15 @@ and negotiation retries off the shared probe tick without dropping either job.
 - [ ] Verify both cases: relay-backed idle produces no outbound AutoNAT probes
   and still accepts connections; silent loss of direct-only access triggers recovery without local traffic.
 
+### 10. Refresh Identify on demand
+
+- [ ] Keep the initial Identify exchange on connection and continue answering
+  incoming requests. Do not repeat the exchange locally every five minutes just because the connection is open.
+- [ ] Apply pushed address and protocol updates. If current information is
+  needed for a decision, such as selecting a relay, request it rather than assuming the peer sends updates.
+- [ ] Verify that an idle connection sends no scheduled Identify request after
+  the initial exchange. Test both a pushed change and an on-demand refresh with a peer that never pushes.
+
 ## Next poll under review
 
 **Android service status:** The [VPN service](https://github.com/hermetic-foundation/p2p-vpn/blob/41e18123526d6681ee727abad23b897486903b52/android/app/src/main/java/org/hermeticfoundation/p2pvpn/P2pVpnService.java#L726-L801)
@@ -131,6 +140,5 @@ These are review candidates, not decisions to delete them.
 | --- | --- |
 | LAN discovery (mDNS, ten-second configured query interval) | Can item 2 drive outgoing queries while the listener stays available to answer? |
 | Native libp2p QUIC idle keepalive (five-second default) and libp2p ping (60 seconds) | Which open connections need either mechanism for reachability, and which use both unnecessarily? |
-| Identify refresh | When does an existing connection need updated peer addresses or protocol information? |
 | Kademlia record replication and republication | Which records must stay discoverable before expiry? These library jobs are distinct from item 3's lookup scheduler. |
 | Browser foreground polling and optional metrics reporting | Is there a consumer for an update? Separate visible or explicitly requested monitoring from unattended idle work. |
