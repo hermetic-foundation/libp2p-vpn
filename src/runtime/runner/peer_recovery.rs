@@ -1,25 +1,29 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::HashSet,
+    hash::Hash,
+    time::{Duration, Instant},
+};
 
 use crate::queue::PacketExpiry;
 
 const SEARCH_TIME: Duration = Duration::from_secs(75);
 const STABILITY_TIME: Duration = Duration::from_secs(90);
 const ACTIVE_BACKOFF: Duration = Duration::from_secs(5);
-const DIALS_PER_CLASS: usize = 4;
+const RELAY_PEERS_PER_ROUND: usize = 10;
 const LOOKUPS_PER_ROUND: u8 = 2;
 const LOOKUP_SLOT_TIME: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum RouteClass {
+pub(super) enum RouteClass<R> {
     Lan,
     Direct,
-    Relay,
+    Relay(R),
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(super) enum PeerRecovery<C> {
+pub(super) enum PeerRecovery<C, R> {
     Ready,
-    Searching(RecoveryRound<C>),
+    Searching(RecoveryRound<C, R>),
     Waiting {
         usable_since: Option<Instant>,
         demand_retry_at: Option<Instant>,
@@ -27,10 +31,10 @@ pub(super) enum PeerRecovery<C> {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(super) struct RecoveryRound<C> {
+pub(super) struct RecoveryRound<C, R> {
     deadline: Instant,
     usable_since: Option<Instant>,
-    attempted: Vec<(RouteClass, C, Instant)>,
+    attempted: Vec<(RouteClass<R>, C, Instant)>,
     lookups: u8,
     required_demand: Option<RecoveryDemand>,
 }
@@ -52,7 +56,32 @@ impl RecoveryDemand {
     }
 }
 
-impl<C: Eq> PeerRecovery<C> {
+impl<C: Eq, R: Eq + Hash> RecoveryRound<C, R> {
+    fn has_untried_candidate(&self, candidate: &C, relay: Option<&R>) -> bool {
+        if self
+            .attempted
+            .iter()
+            .any(|(_, tried, _)| tried == candidate)
+        {
+            return false;
+        }
+        let Some(relay) = relay else {
+            return true;
+        };
+        let mut tried_relays = HashSet::new();
+        for (class, _, _) in &self.attempted {
+            if let RouteClass::Relay(tried) = class {
+                if tried == relay {
+                    return true;
+                }
+                tried_relays.insert(tried);
+            }
+        }
+        tried_relays.len() < RELAY_PEERS_PER_ROUND
+    }
+}
+
+impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
     pub(super) fn path_lost(&mut self, now: Instant) -> bool {
         match self {
             Self::Ready => {
@@ -201,7 +230,7 @@ impl<C: Eq> PeerRecovery<C> {
         now: Instant,
         demand: bool,
         attempt_timeout: Duration,
-        known: impl IntoIterator<Item = C>,
+        known: impl IntoIterator<Item = (C, Option<R>)>,
     ) {
         let Self::Searching(round) = self else {
             return;
@@ -211,12 +240,9 @@ impl<C: Eq> PeerRecovery<C> {
                 .attempted
                 .last()
                 .is_some_and(|(_, _, last)| now.saturating_duration_since(*last) >= attempt_timeout)
-            && known.into_iter().all(|candidate| {
-                round
-                    .attempted
-                    .iter()
-                    .any(|(_, tried, _)| *tried == candidate)
-            })
+            && !known
+                .into_iter()
+                .any(|(candidate, relay)| round.has_untried_candidate(&candidate, relay.as_ref()))
         {
             self.finish(now, demand);
         }
@@ -251,24 +277,21 @@ impl<C: Eq> PeerRecovery<C> {
             && round.required_demand.is_some_and(|demand| !demand.pending_at(now)))
     }
 
-    pub(super) fn can_dial(&self, now: Instant, class: RouteClass, candidate: &C) -> bool {
+    pub(super) fn can_dial(&self, now: Instant, class: RouteClass<R>, candidate: &C) -> bool {
         let Self::Searching(round) = self else {
             return false;
         };
-        self.searching_at(now)
-            && !round
-                .attempted
-                .iter()
-                .any(|(_, tried, _)| tried == candidate)
-            && round
-                .attempted
-                .iter()
-                .filter(|(kind, _, _)| *kind == class)
-                .count()
-                < DIALS_PER_CLASS
+        let relay = match &class {
+            RouteClass::Lan | RouteClass::Direct => None,
+            RouteClass::Relay(peer) => Some(peer),
+        };
+        self.searching_at(now) && round.has_untried_candidate(candidate, relay)
     }
 
-    pub(super) fn record_dial(&mut self, now: Instant, class: RouteClass, candidate: C) -> bool {
+    pub(super) fn record_dial(&mut self, now: Instant, class: RouteClass<R>, candidate: C) -> bool
+    where
+        R: Copy,
+    {
         if !self.can_dial(now, class, &candidate) {
             return false;
         }
@@ -338,7 +361,7 @@ mod tests {
 
         peer.observe_queued_demand(now, PacketExpiry::At(expiry));
         assert_eq!(peer.lookup_deadline(now), Some(expiry));
-        assert!(peer.record_dial(now, RouteClass::Relay, "previous relay"));
+        assert!(peer.record_dial(now, RouteClass::Relay(1), "previous relay"));
         assert!(peer.can_dial(expiry, RouteClass::Direct, &"known"));
         assert!(peer.can_lookup(expiry));
         assert!(!peer.can_dial(after_expiry, RouteClass::Direct, &"known"));
@@ -349,7 +372,7 @@ mod tests {
             after_expiry,
             PacketExpiry::At(after_expiry + Duration::from_secs(2)),
         );
-        assert!(peer.can_dial(after_expiry, RouteClass::Relay, &"previous relay"));
+        assert!(peer.can_dial(after_expiry, RouteClass::Relay(1), &"previous relay"));
     }
 
     #[test]
@@ -358,7 +381,7 @@ mod tests {
         let later = now + Duration::from_secs(1);
         let first_expiry = now + Duration::from_secs(2);
         let second_expiry = later + Duration::from_secs(2);
-        let mut peer = PeerRecovery::Ready;
+        let mut peer = PeerRecovery::<_, u8>::Ready;
         assert!(peer.path_lost(now));
         peer.finish(now, false);
 
@@ -373,47 +396,58 @@ mod tests {
     }
 
     #[test]
-    fn failed_candidates_do_not_spend_other_route_classes() {
+    fn fifth_lan_and_direct_candidates_can_still_be_tried() {
         let now = Instant::now();
-        let mut peer = PeerRecovery::start(now);
-        assert!(peer.record_dial(now, RouteClass::Lan, "lan"));
-        assert!(!peer.record_dial(now, RouteClass::Lan, "lan"));
-        for direct in ["direct1", "direct2", "direct3", "direct4"] {
-            assert!(peer.record_dial(now, RouteClass::Direct, direct));
+        for class in [RouteClass::<u8>::Lan, RouteClass::Direct] {
+            let mut peer = PeerRecovery::start(now);
+            for endpoint in 1..=5 {
+                assert!(peer.record_dial(now, class, endpoint));
+            }
+            peer.observe(now, true, RecoveryDemand::None);
+            assert!(peer.has_usable_path());
+            assert!(!peer.record_dial(now, class, 6));
         }
-        assert!(!peer.record_dial(now, RouteClass::Direct, "another"));
-        assert!(peer.record_dial(now, RouteClass::Relay, "relay"));
-        assert!(!peer.record_dial(now, RouteClass::Relay, "relay"));
-        assert!(peer.record_dial(now, RouteClass::Relay, "different relay"));
     }
 
     #[test]
     fn a_flapping_replacement_neither_refills_nor_extends_the_round() {
         let start = Instant::now();
         let mut peer = PeerRecovery::start(start);
-        assert!(peer.record_dial(start, RouteClass::Relay, "first"));
         assert!(peer.record_lookup(start));
+        for relay in 1..=10 {
+            assert!(peer.record_dial(start, RouteClass::Relay(relay), (relay, 1)));
+        }
         let up = start + Duration::from_secs(20);
         peer.observe(up, true, RecoveryDemand::None);
-        assert!(!peer.can_dial(up, RouteClass::Direct, &"other"));
+        assert!(!peer.can_dial(up, RouteClass::Direct, &(0, 1)));
         let down = up + Duration::from_secs(23);
         peer.observe(down, false, RecoveryDemand::None);
-        assert!(!peer.can_dial(down, RouteClass::Relay, &"first"));
-        assert!(peer.record_dial(down, RouteClass::Relay, "second"));
+        assert!(!peer.can_dial(down, RouteClass::Relay(1), &(1, 1)));
+        assert!(peer.record_dial(down, RouteClass::Relay(1), (1, 2)));
+        assert!(!peer.record_dial(down, RouteClass::Relay(11), (11, 1)));
+        assert!(peer.record_dial(down, RouteClass::Lan, (0, 1)));
+        assert!(!peer.record_dial(down, RouteClass::Direct, (0, 1)));
+        assert!(peer.record_dial(down, RouteClass::Direct, (0, 2)));
         assert!(peer.record_lookup(down));
         assert!(!peer.record_lookup(down));
-        let expired = start + SEARCH_TIME;
+        let expired = start + Duration::from_secs(75);
+        assert!(peer.can_dial(
+            expired - Duration::from_millis(1),
+            RouteClass::Direct,
+            &(0, 3)
+        ));
+        assert!(!peer.can_dial(expired, RouteClass::Direct, &(0, 3)));
         peer.observe(expired, false, RecoveryDemand::None);
         peer.observe(expired + ACTIVE_BACKOFF, false, RecoveryDemand::None);
-        assert!(!peer.can_dial(expired, RouteClass::Direct, &"other"));
+        assert!(!peer.can_dial(expired + ACTIVE_BACKOFF, RouteClass::Direct, &(0, 3)));
         peer.observe(expired + ACTIVE_BACKOFF, false, RecoveryDemand::OtherWork);
-        assert!(peer.can_dial(expired + ACTIVE_BACKOFF, RouteClass::Direct, &"other"));
+        assert!(peer.can_dial(expired + ACTIVE_BACKOFF, RouteClass::Relay(11), &(11, 1)));
     }
 
     #[test]
     fn a_stable_path_can_be_used_before_earning_a_new_round() {
         let start = Instant::now();
-        let mut peer = PeerRecovery::start(start);
+        let mut peer = PeerRecovery::<_, u8>::start(start);
         assert!(peer.record_dial(start, RouteClass::Direct, "first"));
         let up = start + SEARCH_TIME - Duration::from_secs(1);
         peer.observe(up, true, RecoveryDemand::None);
@@ -429,7 +463,7 @@ mod tests {
     #[test]
     fn short_incoming_sessions_do_not_rearm_an_exhausted_search() {
         let now = Instant::now();
-        let mut peer = PeerRecovery::<()>::start(now);
+        let mut peer = PeerRecovery::<(), u8>::start(now);
         peer.finish(now, false);
         let incoming = now + Duration::from_secs(10);
         peer.observe(incoming, true, RecoveryDemand::None);
@@ -443,7 +477,7 @@ mod tests {
     #[test]
     fn continuing_demand_only_retries_after_backoff() {
         let now = Instant::now();
-        let mut peer = PeerRecovery::<()>::start(now);
+        let mut peer = PeerRecovery::<(), u8>::start(now);
         peer.finish(now, true);
         peer.observe(now, false, RecoveryDemand::OtherWork);
         assert!(!peer.searching_at(now));
@@ -453,18 +487,27 @@ mod tests {
     }
 
     #[test]
-    fn an_attempt_rejected_before_dialing_can_be_dispatched_again() {
+    fn deferring_a_relay_endpoint_does_not_refund_a_relay_already_tried() {
         let now = Instant::now();
         let mut peer = PeerRecovery::start(now);
-        assert!(peer.record_dial(now, RouteClass::Relay, "first"));
-        peer.release_unstarted_dial(&"first", now);
-        assert!(peer.record_dial(now, RouteClass::Relay, "first"));
+        for relay in 1..=10 {
+            assert!(peer.record_dial(now, RouteClass::Relay(relay), (relay, 1)));
+        }
+        let later = now + Duration::from_secs(1);
+        assert!(peer.record_dial(later, RouteClass::Relay(1), (1, 2)));
+        peer.release_unstarted_dial(&(1, 1), later);
+        peer.release_unstarted_dial(&(1, 2), later);
+        assert!(!peer.can_dial(later, RouteClass::Relay(1), &(1, 1)));
+        assert!(!peer.can_dial(later, RouteClass::Relay(11), &(11, 1)));
+        assert!(peer.record_dial(later, RouteClass::Relay(1), (1, 2)));
+        peer.release_unstarted_dial(&(10, 1), now);
+        assert!(peer.record_dial(later, RouteClass::Relay(11), (11, 1)));
     }
 
     #[test]
     fn a_replacement_lost_after_the_search_deadline_enters_fallback() {
         let now = Instant::now();
-        let mut peer = PeerRecovery::<()>::start(now);
+        let mut peer = PeerRecovery::<(), u8>::start(now);
         peer.observe(now + Duration::from_secs(1), true, RecoveryDemand::None);
         peer.observe(now + SEARCH_TIME, false, RecoveryDemand::None);
         assert!(peer.awaiting_demand(now + SEARCH_TIME));
@@ -475,23 +518,54 @@ mod tests {
         let now = Instant::now();
         let mut peer = PeerRecovery::start(now);
         let timeout = Duration::from_secs(10);
-        assert!(peer.record_dial(now, RouteClass::Relay, "relay"));
-        peer.finish_if_known_routes_exhausted(now + timeout, true, timeout, ["relay", "direct"]);
-        assert!(peer.searching_at(now + timeout));
-        peer.finish_if_known_routes_exhausted(now + timeout, true, timeout, ["relay"]);
-        assert!(!peer.searching_at(now + timeout));
-        peer.observe(
-            now + timeout + ACTIVE_BACKOFF,
+        for relay in 1..=10 {
+            assert!(peer.record_dial(now, RouteClass::Relay(relay), relay));
+        }
+        let known = [(1, Some(1)), (11, Some(11))];
+        peer.finish_if_known_routes_exhausted(
+            now + timeout,
             false,
-            RecoveryDemand::OtherWork,
+            timeout,
+            known.into_iter().chain([(0, None)]),
         );
-        assert!(peer.can_dial(now + timeout + ACTIVE_BACKOFF, RouteClass::Relay, &"relay"));
+        assert!(peer.searching_at(now + timeout));
+        peer.finish_if_known_routes_exhausted(
+            now + timeout,
+            false,
+            timeout,
+            known.into_iter().chain([(12, Some(1))]),
+        );
+        assert!(peer.searching_at(now + timeout));
+        peer.finish_if_known_routes_exhausted(now + timeout, false, timeout, known);
+        let idle = now + timeout + ACTIVE_BACKOFF;
+        peer.observe(idle, false, RecoveryDemand::None);
+        assert!(peer.awaiting_demand(idle));
+        assert!(!peer.can_dial(idle, RouteClass::Relay(1), &12));
+        assert!(!peer.can_lookup(idle));
+    }
+
+    #[test]
+    fn targeted_lookup_has_eight_seconds_or_the_remaining_round_time() {
+        let now = Instant::now();
+        let mut peer = PeerRecovery::<(), u8>::start(now);
+        assert!(peer.record_lookup(now));
+        assert_eq!(
+            peer.lookup_deadline(now),
+            Some(now + Duration::from_secs(8))
+        );
+        let late = now + Duration::from_secs(74);
+        assert!(peer.record_lookup(late));
+        assert_eq!(
+            peer.lookup_deadline(late),
+            Some(now + Duration::from_secs(75))
+        );
+        assert!(!peer.can_lookup(late));
     }
 
     #[test]
     fn a_material_path_change_reopens_idle_search_without_disturbing_a_usable_path() {
         let now = Instant::now();
-        let mut peer = PeerRecovery::<()>::start(now);
+        let mut peer = PeerRecovery::<(), u8>::start(now);
         peer.finish(now, false);
         assert!(!peer.searching_at(now));
         peer.path_changed(now);

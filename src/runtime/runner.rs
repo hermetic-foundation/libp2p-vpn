@@ -12955,7 +12955,9 @@ fn record_discovered_outgoing_connection_failure(
     let failed_addresses = recovery_failed_dial_addresses(error);
     let mut recorded_recovery_failures = HashSet::new();
     for address in failed_addresses {
-        if recorded_recovery_failures.insert(recovery_dial_target(peer, &address)) {
+        if recorded_recovery_failures
+            .insert(discovered_peer_addresses.recovery_dial_target(peer, &address))
+        {
             discovered_peer_addresses.record_recovery_dial_failure_at(peer, &address, now);
         }
         if dial_error_reports_relay_no_reservation(error)
@@ -13088,7 +13090,7 @@ struct DiscoveredPeerAddresses {
     recovery_queries: RecoveryQueries,
     offline: quiet_discovery::OfflineGate,
     lan_first_recovery_until: HashMap<Libp2pPeerId, Instant>,
-    member_rounds: HashMap<Libp2pPeerId, peer_recovery::PeerRecovery<Multiaddr>>,
+    member_rounds: HashMap<Libp2pPeerId, peer_recovery::PeerRecovery<Multiaddr, Libp2pPeerId>>,
     member_recovery_candidates_admitted: u64,
     last_member_query: Option<Libp2pPeerId>,
 }
@@ -13113,7 +13115,7 @@ struct RecoveryDialAttempt {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 enum RecoveryDialTarget {
-    Direct(Multiaddr),
+    Endpoint(Multiaddr),
     Relay(Libp2pPeerId),
 }
 
@@ -13257,7 +13259,12 @@ impl DiscoveredPeerAddresses {
                                     .filter(|entry| entry.peer == transport)
                                     .map(|entry| &entry.address),
                             )
-                            .map(|address| peer_dial_address(transport, address.clone())),
+                            .map(|address| {
+                                (
+                                    peer_dial_address(transport, address.clone()),
+                                    relayed_address_relay_peer(address),
+                                )
+                            }),
                     );
                 }
             }
@@ -13517,8 +13524,8 @@ impl DiscoveredPeerAddresses {
         now: Instant,
     ) -> bool {
         if let Some(round) = self.member_rounds.get_mut(&peer) {
-            let class = if relayed_address_relay_peer(address).is_some() {
-                peer_recovery::RouteClass::Relay
+            let class = if let Some(relay) = relayed_address_relay_peer(address) {
+                peer_recovery::RouteClass::Relay(relay)
             } else if first_ip_in_multiaddr(address)
                 .is_some_and(|ip| local_networks.iter().any(|network| network.contains(ip)))
             {
@@ -13545,8 +13552,9 @@ impl DiscoveredPeerAddresses {
             return;
         };
         for address in addresses {
-            round.release_unstarted_dial(&peer_dial_address(peer, address.clone()), now);
-            let key = (peer, recovery_dial_target(peer, address));
+            let endpoint = peer_dial_address(peer, address.clone());
+            round.release_unstarted_dial(&endpoint, now);
+            let key = (peer, RecoveryDialTarget::Endpoint(endpoint));
             if let Some(attempt) = self.recovery_dial_attempts.get_mut(&key)
                 && attempt.last_attempt == now
             {
@@ -13571,7 +13579,7 @@ impl DiscoveredPeerAddresses {
         address: &Multiaddr,
         now: Instant,
     ) -> Option<(Libp2pPeerId, RecoveryDialTarget)> {
-        let key = (peer, recovery_dial_target(peer, address));
+        let key = (peer, self.recovery_dial_target(peer, address));
         if self
             .recovery_dial_attempts
             .get(&key)
@@ -13607,7 +13615,7 @@ impl DiscoveredPeerAddresses {
         address: &Multiaddr,
         now: Instant,
     ) {
-        let key = (peer, recovery_dial_target(peer, address));
+        let key = (peer, self.recovery_dial_target(peer, address));
         if !self.make_recovery_dial_room(&key, now) {
             return;
         }
@@ -13636,6 +13644,14 @@ impl DiscoveredPeerAddresses {
             self.finish_lan_first_recovery(peer);
         }
         self.recovery_queries.connected(peer, now);
+    }
+
+    fn recovery_dial_target(&self, peer: Libp2pPeerId, address: &Multiaddr) -> RecoveryDialTarget {
+        if self.member_rounds.contains_key(&peer) {
+            RecoveryDialTarget::Endpoint(peer_dial_address(peer, address.clone()))
+        } else {
+            nonmember_recovery_dial_target(peer, address)
+        }
     }
 
     fn should_query_recovery_discovery_at(&mut self, peer: Libp2pPeerId, now: Instant) -> bool {
@@ -13740,9 +13756,9 @@ fn start_peer_lan_first_recovery(
     );
 }
 
-fn recovery_dial_target(peer: Libp2pPeerId, address: &Multiaddr) -> RecoveryDialTarget {
+fn nonmember_recovery_dial_target(peer: Libp2pPeerId, address: &Multiaddr) -> RecoveryDialTarget {
     relayed_address_relay_peer(address).map_or_else(
-        || RecoveryDialTarget::Direct(peer_dial_address(peer, address.clone())),
+        || RecoveryDialTarget::Endpoint(peer_dial_address(peer, address.clone())),
         RecoveryDialTarget::Relay,
     )
 }
@@ -28167,7 +28183,7 @@ fn handle_recovery_provider_result(
             .into_iter()
             .filter(|address| {
                 *admitted
-                    .entry(recovery_dial_target(peer, address))
+                    .entry(nonmember_recovery_dial_target(peer, address))
                     .or_insert_with(|| {
                         discovered.should_attempt_recovery_dial_via_at(
                             peer,
@@ -28196,7 +28212,7 @@ fn handle_recovery_provider_result(
         }
         let mut failed = HashSet::new();
         for address in retained {
-            if failed.insert(recovery_dial_target(peer, &address)) {
+            if failed.insert(discovered.recovery_dial_target(peer, &address)) {
                 discovered.record_recovery_dial_failure_at(peer, &address, now);
             }
             discovered.record_failure_at(peer, &address, now);
@@ -41956,6 +41972,89 @@ mod tests {
     }
 
     #[test]
+    fn member_recovery_batches_can_reach_the_fifth_lan_or_direct_endpoint() {
+        let now = Instant::now();
+        let local_networks = [LocalInterfaceNetwork {
+            ip: "192.168.51.10".parse().unwrap(),
+            netmask: "255.255.255.0".parse().unwrap(),
+        }];
+        for network in ["192.168.51", "203.0.113"] {
+            let peer = peer_id();
+            let mut recovery = DiscoveredPeerAddresses::default();
+            recovery
+                .member_rounds
+                .insert(peer, peer_recovery::PeerRecovery::start(now));
+            let candidates = (20..=25)
+                .map(|host| format!("/ip4/{network}.{host}/tcp/4001").parse().unwrap())
+                .collect::<Vec<Multiaddr>>();
+            for address in &candidates[..5] {
+                assert_eq!(
+                    recovery.admit_recovery_addresses(
+                        peer,
+                        candidates.clone(),
+                        &local_networks,
+                        now
+                    ),
+                    vec![address.clone()]
+                );
+                if address != &candidates[4] {
+                    recovery.record_recovery_dial_failure_at(peer, address, now);
+                }
+            }
+            recovery
+                .member_rounds
+                .get_mut(&peer)
+                .unwrap()
+                .observe(now, true, false);
+            assert!(
+                recovery
+                    .admit_recovery_addresses(peer, candidates, &local_networks, now)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn member_recovery_tries_ten_relay_ids_and_distinguishes_their_endpoints() {
+        let now = Instant::now();
+        let peer = peer_id();
+        let mut recovery = DiscoveredPeerAddresses::default();
+        recovery
+            .member_rounds
+            .insert(peer, peer_recovery::PeerRecovery::start(now));
+        let circuit = |relay, port| -> Multiaddr {
+            format!("/ip4/192.0.2.1/tcp/{port}/p2p/{relay}/p2p-circuit")
+                .parse()
+                .unwrap()
+        };
+
+        let relay = peer_id();
+        let first = circuit(relay, 4001);
+        assert!(recovery.should_attempt_recovery_dial_at(peer, &first, now));
+        recovery.record_recovery_dial_failure_at(peer, &first, now);
+        let with_destination = peer_dial_address(peer, first);
+        assert!(!recovery.should_attempt_recovery_dial_at(
+            peer,
+            &with_destination,
+            now + DISCOVERED_ADDRESS_FAILURE_BACKOFF_BASE
+        ));
+        assert!(recovery.should_attempt_recovery_dial_at(peer, &circuit(relay, 4002), now));
+
+        for _ in 0..9 {
+            let next = circuit(peer_id(), 4001);
+            assert!(recovery.should_attempt_recovery_dial_at(peer, &next, now));
+            recovery.record_recovery_dial_failure_at(peer, &next, now);
+        }
+        let eleventh = circuit(peer_id(), 4001);
+        assert!(
+            recovery
+                .admit_recovery_addresses(peer, vec![eleventh], &[], now)
+                .is_empty()
+        );
+        assert!(recovery.should_attempt_recovery_dial_at(peer, &circuit(relay, 4003), now));
+    }
+
+    #[test]
     fn recovery_dial_failures_apply_exponential_backoff() {
         let peer = peer_id();
         let address: Multiaddr = "/ip4/127.0.0.1/tcp/4001".parse().expect("address");
@@ -46573,7 +46672,7 @@ mod tests {
             let now = Instant::now();
             assert!(discovered.should_attempt_recovery_dial_at(peer, &address, now));
             discovered.record_recovery_connection_at(peer, now);
-            let key = (peer, recovery_dial_target(peer, &address));
+            let key = (peer, discovered.recovery_dial_target(peer, &address));
             let retry_before = discovered.recovery_dial_attempts[&key].retry_after;
             let mut paths = PathSet::new();
             paths.record_established(PeerId::from_libp2p(peer), PathKind::DirectTcpStream);
