@@ -79,6 +79,20 @@ Follow the [public discovery diagram](protocol/recovery-discovery-budget.md#publ
 - [ ] Verify that an unchanged roster causes no polling, a connected member
   applies a valid revocation on receipt, and a returning member catches up after missing it.
 
+### 7. Probe member paths only when the result is needed
+
+- [ ] Stop sending five-second probes just to refresh the status of an unused
+  member path. Treat it as last known working, not recently verified.
+- [ ] Keep targeted validation for [preferred handoff](protocol/preferred-handoff.md).
+  Keep the working path until the replacement meets the existing proof requirements.
+- [ ] Start or join [bounded recovery](protocol/bounded-peer-recovery.md) on
+  reported loss of the last usable path, a relevant network change, or a failed real send.
+- [ ] Verify that an idle member sends no path probes, a silent failure can
+  recover on demand, and an unvalidated replacement never displaces a working path.
+
+Incoming relay reservation renewal is separate. Move pending control delivery
+and negotiation retries off the shared probe tick without dropping either job.
+
 ## Next poll under review
 
 **Android service status:** The [VPN service](https://github.com/hermetic-foundation/p2p-vpn/blob/41e18123526d6681ee727abad23b897486903b52/android/app/src/main/java/org/hermeticfoundation/p2pvpn/P2pVpnService.java#L726-L801)
