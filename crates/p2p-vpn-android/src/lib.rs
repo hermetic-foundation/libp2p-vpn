@@ -927,8 +927,8 @@ mod android {
     };
 
     use jni::{
-        JNIEnv,
-        objects::{JClass, JString},
+        JNIEnv, JavaVM,
+        objects::{GlobalRef, JClass, JObject, JString},
         sys::{jint, jstring},
     };
     use p2p_vpn::pairing_code::PairingCode;
@@ -945,7 +945,7 @@ mod android {
     use tokio::sync::{oneshot, watch};
 
     use super::{
-        recovery::{HEALTHY_RESET_AFTER, RecoveryBackoff, wait_or_shutdown},
+        recovery::{RecoveryBackoff, wait_or_shutdown},
         supervisor::{NetworkLease, NetworkPort, NetworkSpec, PacketSwitch, QueueLimits},
         tun_reader::TunStop,
         *,
@@ -1000,8 +1000,7 @@ mod android {
     static PENDING_PROFILE_JOIN_CANCELLATION: Mutex<Option<String>> = Mutex::new(None);
     const CONTROL_FAILURE_LIMIT: u8 = 3;
     const TUN_WRITE_POLL_TIMEOUT: Duration = Duration::from_millis(250);
-    const RUNTIME_HEALTH_INITIAL_DELAY: Duration = Duration::from_millis(500);
-    const RUNTIME_HEALTH_INTERVAL: Duration = Duration::from_secs(5);
+    const STARTUP_RETRY_DELAY: Duration = Duration::from_secs(5);
     const PEER_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(1);
     const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
     const RUNTIME_ABORT_GRACE: Duration = Duration::from_secs(1);
@@ -1071,12 +1070,34 @@ mod android {
         tun_error: Arc<Mutex<Option<String>>>,
         packet_switch: Arc<PacketSwitch>,
         supervisor_shutdown: watch::Sender<bool>,
+        listener: Option<Arc<LifecycleListener>>,
         thread: Option<thread::JoinHandle<()>>,
         tun_threads: Vec<thread::JoinHandle<()>>,
     }
 
     struct RuntimeNetworkSlot {
         state: Mutex<RuntimeNetworkSlotState>,
+        listener: Option<Arc<LifecycleListener>>,
+    }
+
+    struct LifecycleListener {
+        vm: JavaVM,
+        callback: GlobalRef,
+    }
+
+    fn notify_lifecycle(listener: Option<&LifecycleListener>) {
+        let Some(listener) = listener else { return };
+        match listener.vm.attach_current_thread() {
+            Ok(mut env) => {
+                if let Err(error) = env.call_method(listener.callback.as_obj(), "run", "()V", &[]) {
+                    let _ = env.exception_clear();
+                    log::warn!("Android runtime lifecycle callback failed: {error}");
+                }
+            }
+            Err(error) => {
+                log::warn!("failed to attach Android runtime lifecycle callback: {error}")
+            }
+        }
     }
 
     struct RuntimeNetworkSlotState {
@@ -1085,6 +1106,12 @@ mod android {
         restarts: u64,
         control: Option<RuntimeControlHandle>,
         status: AndroidNetworkRuntimeStatus,
+    }
+
+    struct RuntimeNetworkDiagnostics {
+        generation: u64,
+        lines: Vec<String>,
+        peers: Option<NetworkPeerSnapshot>,
     }
 
     struct RuntimeLaunch {
@@ -1097,8 +1124,9 @@ mod android {
     }
 
     impl RuntimeNetworkSlot {
-        fn new(id: String) -> Self {
+        fn new(id: String, listener: Option<Arc<LifecycleListener>>) -> Self {
             Self {
+                listener,
                 state: Mutex::new(RuntimeNetworkSlotState {
                     generation: 0,
                     consecutive_failures: 0,
@@ -1132,22 +1160,19 @@ mod android {
             state.status.detail = Some(format!("Starting runtime generation {generation}"));
             state.status.lines.clear();
             state.status.peer_snapshot = None;
+            drop(state);
+            notify_lifecycle(self.listener.as_deref());
         }
 
-        fn record_running(
-            &self,
-            generation: u64,
-            lines: Vec<String>,
-            peer_snapshot: Option<NetworkPeerSnapshot>,
-        ) {
+        fn record_running(&self, generation: u64) {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             if state.generation != generation || state.control.is_none() {
                 return;
             }
             state.status.phase = AndroidRuntimePhase::Running;
             state.status.detail = None;
-            state.status.lines = lines;
-            state.status.peer_snapshot = peer_snapshot;
+            drop(state);
+            notify_lifecycle(self.listener.as_deref());
         }
 
         fn record_health_failure(&self, generation: u64, failures: u8, error: &str) {
@@ -1158,6 +1183,8 @@ mod android {
             state.status.detail = Some(format!(
                 "Runtime health check {failures} of {CONTROL_FAILURE_LIMIT} failed: {error}"
             ));
+            drop(state);
+            notify_lifecycle(self.listener.as_deref());
         }
 
         fn record_recovery(
@@ -1180,6 +1207,8 @@ mod android {
             ));
             state.status.lines.clear();
             state.status.peer_snapshot = None;
+            drop(state);
+            notify_lifecycle(self.listener.as_deref());
         }
 
         fn record_activation_failure(
@@ -1198,6 +1227,8 @@ mod android {
             ));
             state.status.lines.clear();
             state.status.peer_snapshot = None;
+            drop(state);
+            notify_lifecycle(self.listener.as_deref());
         }
 
         fn record_stopped(&self, generation: Option<u64>) {
@@ -1219,11 +1250,23 @@ mod android {
             state.status.detail = Some(detail);
             state.status.lines.clear();
             state.status.peer_snapshot = None;
+            drop(state);
+            notify_lifecycle(self.listener.as_deref());
         }
 
-        fn snapshot(&self) -> AndroidNetworkRuntimeStatus {
+        fn snapshot(
+            &self,
+            diagnostics: Option<RuntimeNetworkDiagnostics>,
+        ) -> AndroidNetworkRuntimeStatus {
             let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             let mut status = state.status.clone();
+            if let Some(diagnostics) = diagnostics
+                && state.generation == diagnostics.generation
+                && state.status.phase == AndroidRuntimePhase::Running
+            {
+                status.lines = diagnostics.lines;
+                status.peer_snapshot = diagnostics.peers;
+            }
             status
                 .lines
                 .retain(|line| !line.starts_with("android_runtime_supervisor "));
@@ -1244,6 +1287,25 @@ mod android {
                 .unwrap_or_else(|error| error.into_inner())
                 .control
                 .clone()
+        }
+
+        async fn read_diagnostics(&self) -> Option<RuntimeNetworkDiagnostics> {
+            let (generation, control) = {
+                let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+                if state.status.phase != AndroidRuntimePhase::Running {
+                    return None;
+                }
+                (state.generation, state.control.clone()?)
+            };
+            let (lines, peers) = tokio::join!(
+                tokio::time::timeout(CONTROL_TIMEOUT, control.status()),
+                tokio::time::timeout(PEER_SNAPSHOT_TIMEOUT, control.peer_snapshot()),
+            );
+            Some(RuntimeNetworkDiagnostics {
+                generation,
+                lines: lines.ok().and_then(Result::ok).unwrap_or_default(),
+                peers: peers.ok().and_then(Result::ok),
+            })
         }
     }
 
@@ -1452,7 +1514,7 @@ mod android {
                 &pairing_state_path,
                 &membership_state_path,
             )?;
-            start_runtime(&request_json, tun_file)
+            start_runtime(&request_json, tun_file, None)
         })
     }
 
@@ -1470,7 +1532,32 @@ mod android {
             // `VpnService` detached the descriptor, so JNI must adopt it before any fallible work.
             let tun_file = unsafe { File::from_raw_fd(tun_fd) };
             let request_json = read_string(env, &request_json)?;
-            start_runtime(&request_json, tun_file)
+            start_runtime(&request_json, tun_file, None)
+        })
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_org_hermeticfoundation_p2pvpn_NativeBridge_nativeStartNetworksWithListener(
+        mut env: JNIEnv,
+        _class: JClass,
+        request_json: JString,
+        tun_fd: jint,
+        callback: JObject,
+    ) -> jstring {
+        jni_response(&mut env, |env| {
+            if tun_fd < 0 {
+                return Err("Android supplied an invalid TUN descriptor".to_owned());
+            }
+            // The detached TUN belongs to the SDK even if listener setup fails.
+            let tun_file = unsafe { File::from_raw_fd(tun_fd) };
+            let request_json = read_string(env, &request_json)?;
+            let listener = LifecycleListener {
+                vm: env.get_java_vm().map_err(|error| error.to_string())?,
+                callback: env
+                    .new_global_ref(callback)
+                    .map_err(|error| error.to_string())?,
+            };
+            start_runtime(&request_json, tun_file, Some(Arc::new(listener)))
         })
     }
 
@@ -1499,7 +1586,15 @@ mod android {
         mut env: JNIEnv,
         _class: JClass,
     ) -> jstring {
-        jni_response(&mut env, |_| runtime_status())
+        jni_response(&mut env, |_| runtime_status(true))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_org_hermeticfoundation_p2pvpn_NativeBridge_nativeLifecycleStatus(
+        mut env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        jni_response(&mut env, |_| runtime_status(false))
     }
 
     #[unsafe(no_mangle)]
@@ -1798,6 +1893,7 @@ mod android {
     fn start_runtime(
         request_json: &str,
         writer_file: File,
+        listener: Option<Arc<LifecycleListener>>,
     ) -> Result<AndroidRuntimeStatus, String> {
         init_logging();
         let prepared = prepare_android_runtime_start(request_json)?;
@@ -1833,7 +1929,10 @@ mod android {
             let lease = packet_switch
                 .network_lease(&network.id)
                 .map_err(|error| error.to_string())?;
-            let slot = Arc::new(RuntimeNetworkSlot::new(network.id.clone()));
+            let slot = Arc::new(RuntimeNetworkSlot::new(
+                network.id.clone(),
+                listener.clone(),
+            ));
             networks.insert(network.id.clone(), Arc::clone(&slot));
             launches.push(RuntimeLaunch {
                 id: network.id,
@@ -1870,6 +1969,7 @@ mod android {
         let reader_stop = Arc::clone(&tun_stop);
         let reader_error = Arc::clone(&tun_error);
         let reader_shutdown = supervisor_shutdown.clone();
+        let reader_listener = listener.clone();
         let reader_thread = thread::Builder::new()
             .name("p2p-vpn-tun-reader".to_owned())
             .spawn(move || {
@@ -1886,6 +1986,7 @@ mod android {
                             }
                             stop_tun(&reader_stop, &reader_switch);
                             let _ = reader_shutdown.send(true);
+                            notify_lifecycle(reader_listener.as_deref());
                             return;
                         }
                     }
@@ -1897,6 +1998,7 @@ mod android {
         let writer_stop = Arc::clone(&tun_stop);
         let writer_error = Arc::clone(&tun_error);
         let writer_shutdown = supervisor_shutdown.clone();
+        let writer_listener = listener.clone();
         let writer_thread = match thread::Builder::new()
             .name("p2p-vpn-tun-writer".to_owned())
             .spawn(move || {
@@ -1918,6 +2020,7 @@ mod android {
                             }
                             stop_tun(&writer_stop, &writer_switch);
                             let _ = writer_shutdown.send(true);
+                            notify_lifecycle(writer_listener.as_deref());
                             return;
                         }
                     }
@@ -1995,6 +2098,7 @@ mod android {
             tun_error,
             packet_switch,
             supervisor_shutdown,
+            listener,
             thread: Some(thread),
             tun_threads: vec![reader_thread, writer_thread],
         };
@@ -2076,56 +2180,41 @@ mod android {
                 .map_err(|error| format!("runtime failed: {error:?}"))
             });
             let mut shutdown = Some(shutdown);
-            let mut probe = Box::pin(runtime_health_probe(
-                control.clone(),
-                RUNTIME_HEALTH_INITIAL_DELAY,
-            ));
-            let mut health_failures = 0_u8;
+            let mut readiness = Box::pin(runtime_readiness(control.clone(), Duration::ZERO));
+            let mut startup_failures = 0_u8;
             let mut running_since = None;
-            let mut reset_backoff = false;
 
             let exit = loop {
                 tokio::select! {
                     result = &mut runtime => break RuntimeAttemptExit::Runtime(result),
-                    result = &mut probe => {
+                    result = &mut readiness, if running_since.is_none() => {
                         match result {
-                            Ok(probe) => {
-                                health_failures = 0;
-                                running_since.get_or_insert_with(Instant::now);
-                                reset_backoff |= running_since
-                                    .is_some_and(|since| since.elapsed() >= HEALTHY_RESET_AFTER);
-                                launch.slot.record_running(
-                                    generation,
-                                    probe.lines,
-                                    probe.peer_snapshot,
-                                );
+                            Ok(()) => {
+                                running_since = Some(Instant::now());
+                                launch.slot.record_running(generation);
                             }
                             Err(error) => {
-                                health_failures = health_failures.saturating_add(1);
-                                reset_backoff |= running_since
-                                    .is_some_and(|since| since.elapsed() >= HEALTHY_RESET_AFTER);
-                                running_since = None;
+                                startup_failures = startup_failures.saturating_add(1);
                                 log::warn!(
-                                    "event=android_network_health_failed network_id={} generation={} failures={} error={}",
+                                    "event=android_network_startup_health_failed network_id={} generation={} failures={} error={}",
                                     launch.id,
                                     generation,
-                                    health_failures,
+                                    startup_failures,
                                     error,
                                 );
                                 launch.slot.record_health_failure(
                                     generation,
-                                    health_failures,
+                                    startup_failures,
                                     &error,
                                 );
-                                if health_failures >= CONTROL_FAILURE_LIMIT {
+                                if startup_failures >= CONTROL_FAILURE_LIMIT {
                                     break RuntimeAttemptExit::Unhealthy(error);
                                 }
+                                readiness = Box::pin(runtime_readiness(
+                                    control.clone(), STARTUP_RETRY_DELAY,
+                                ));
                             }
                         }
-                        probe = Box::pin(runtime_health_probe(
-                            control.clone(),
-                            RUNTIME_HEALTH_INTERVAL,
-                        ));
                     }
                     changed = supervisor_shutdown.changed() => {
                         if changed.is_err() || *supervisor_shutdown.borrow() {
@@ -2135,11 +2224,7 @@ mod android {
                 }
             };
 
-            let healthy_for = if reset_backoff {
-                HEALTHY_RESET_AFTER
-            } else {
-                running_since.map_or(Duration::ZERO, |since| since.elapsed())
-            };
+            let healthy_for = running_since.map_or(Duration::ZERO, |since| since.elapsed());
             let failure = match exit {
                 RuntimeAttemptExit::Shutdown => {
                     stop_runtime_attempt(&mut runtime, shutdown.take()).await;
@@ -2155,7 +2240,7 @@ mod android {
                 RuntimeAttemptExit::Unhealthy(error) => {
                     stop_runtime_attempt(&mut runtime, shutdown.take()).await;
                     format!(
-                        "runtime became unhealthy after {CONTROL_FAILURE_LIMIT} control failures: {error}"
+                        "runtime did not become ready after {CONTROL_FAILURE_LIMIT} control failures: {error}"
                     )
                 }
             };
@@ -2184,28 +2269,18 @@ mod android {
         Unhealthy(String),
     }
 
-    struct RuntimeHealthProbe {
-        lines: Vec<String>,
-        peer_snapshot: Option<NetworkPeerSnapshot>,
-    }
-
-    async fn runtime_health_probe(
+    async fn runtime_readiness(
         control: RuntimeControlHandle,
         delay: Duration,
-    ) -> Result<RuntimeHealthProbe, String> {
-        tokio::time::sleep(delay).await;
-        let lines = tokio::time::timeout(CONTROL_TIMEOUT, control.status())
+    ) -> Result<(), String> {
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        tokio::time::timeout(CONTROL_TIMEOUT, control.status())
             .await
             .map_err(|_| "runtime control request timed out".to_owned())?
             .map_err(|error| format!("runtime control request failed: {error}"))?;
-        let peer_snapshot = tokio::time::timeout(PEER_SNAPSHOT_TIMEOUT, control.peer_snapshot())
-            .await
-            .ok()
-            .and_then(Result::ok);
-        Ok(RuntimeHealthProbe {
-            lines,
-            peer_snapshot,
-        })
+        Ok(())
     }
 
     async fn stop_runtime_attempt(
@@ -2298,6 +2373,7 @@ mod android {
                 join_error = Some("shared TUN thread panicked while stopping".to_owned());
             }
         }
+        notify_lifecycle(instance.listener.as_deref());
         if let Some(error) = join_error {
             return Err(error);
         }
@@ -2313,18 +2389,14 @@ mod android {
         ))
     }
 
-    fn runtime_status() -> Result<AndroidRuntimeStatus, String> {
-        let (snapshots, tun_error, packet_switch) = {
+    fn runtime_status(with_diagnostics: bool) -> Result<AndroidRuntimeStatus, String> {
+        let (networks, tun_error, packet_switch) = {
             let runtime = RUNTIME.lock().unwrap_or_else(|error| error.into_inner());
             let Some(instance) = runtime.as_ref() else {
                 return Ok(stopped_runtime_status());
             };
             (
-                instance
-                    .networks
-                    .values()
-                    .map(|network| network.snapshot())
-                    .collect(),
+                instance.networks.values().cloned().collect::<Vec<_>>(),
                 Arc::clone(&instance.tun_error),
                 Arc::clone(&instance.packet_switch),
             )
@@ -2333,6 +2405,25 @@ mod android {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone();
+        let snapshots = if with_diagnostics && tun_failure.is_none() {
+            control_runtime()?.block_on(async move {
+                let mut tasks = tokio::task::JoinSet::new();
+                for network in networks {
+                    tasks.spawn(async move {
+                        let diagnostics = network.read_diagnostics().await;
+                        network.snapshot(diagnostics)
+                    });
+                }
+                let mut snapshots = tasks.join_all().await;
+                snapshots.sort_by(|left, right| left.id.cmp(&right.id));
+                snapshots
+            })
+        } else {
+            networks
+                .iter()
+                .map(|network| network.snapshot(None))
+                .collect()
+        };
         Ok(aggregate_runtime_snapshots(
             snapshots,
             tun_failure,
@@ -2356,7 +2447,7 @@ mod android {
     ) -> AndroidRuntimeStatus {
         let snapshots = networks
             .values()
-            .map(|network| network.snapshot())
+            .map(|network| network.snapshot(None))
             .collect();
         aggregate_runtime_snapshots(snapshots, tun_failure, packet_switch)
     }

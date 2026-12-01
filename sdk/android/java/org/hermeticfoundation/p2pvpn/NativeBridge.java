@@ -37,11 +37,18 @@ public final class NativeBridge {
      */
     public static native String nativeStartNetworks(String requestJson, int tunFd);
 
+    /** The listener runs on a native thread and must enqueue work without blocking. */
+    public static native String nativeStartNetworksWithListener(
+            String requestJson, int tunFd, Runnable lifecycleListener);
+
     public static native String nativeValidateStartNetworks(String requestJson);
 
     public static native String nativeStop();
 
     public static native String nativeStatus();
+
+    /** Reads lifecycle state without querying running networks for diagnostics. */
+    public static native String nativeLifecycleStatus();
 
     static native String nativeDebugTransportSnapshot(String networkId);
 
