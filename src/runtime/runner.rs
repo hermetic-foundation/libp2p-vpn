@@ -212,6 +212,8 @@ mod kademlia_contention_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod native_infrastructure_scheduling_tests;
 #[cfg(test)]
+mod record_renewal_live_tests;
+#[cfg(test)]
 mod recovery_event_tests;
 #[cfg(test)]
 mod settling_timeline_tests;
@@ -258,6 +260,11 @@ const AUTO_RELAY_CANDIDATE_FAILURE_EVICTION_THRESHOLD: u8 = 2;
 const MAX_KADEMLIA_MEMBERSHIP_RECORD_BYTES: usize = 64 * 1024;
 const KADEMLIA_PEER_ADDRESS_RECORD_REFRESH: Duration =
     Duration::from_secs(KADEMLIA_PEER_ADDRESS_RECORD_TTL / 2);
+// Match the vendored provider republish cadence, well inside its 48-hour receiver TTL.
+const KADEMLIA_MEMBER_PROVIDER_REFRESH: Duration = Duration::from_secs(12 * 60 * 60);
+const KADEMLIA_MEMBERSHIP_HINT_TTL: Duration = Duration::from_secs(48 * 60 * 60);
+const KADEMLIA_MEMBERSHIP_HINT_REFRESH: Duration = Duration::from_secs(22 * 60 * 60);
+const KADEMLIA_MEMBER_PUBLICATION_RETRY: Duration = Duration::from_secs(60);
 const MAX_RECOVERY_DIAL_ATTEMPTS: usize =
     MAX_MEMBERSHIP_RECORDS * MAX_KADEMLIA_PEER_ADDRESS_RECORD_ADDRESSES;
 const AUTO_RELAY_MAX_INFRASTRUCTURE_PEERS: usize = 64;
@@ -2575,8 +2582,61 @@ where
                 )
                 .min()
         });
+        let member_publication_deadline = {
+            let now = Instant::now();
+            let active = node.discovery.kademlia
+                && checkpoint_runtime.as_ref().map_or_else(
+                    || {
+                        forwarder
+                            .effective_membership()
+                            .authorizes_configured_peer(PeerId::from_libp2p(node.local_peer_id))
+                    },
+                    // Roster members still need to be found for catch-up while forwarding is gated.
+                    |checkpoint| {
+                        checkpoint
+                            .state()
+                            .snapshot()
+                            .payload
+                            .member(&node.identity.peer_id)
+                            .is_some_and(|member| member.active_at(current_unix_seconds_lossy()))
+                    },
+                );
+            let scope = node.membership_tag.as_deref();
+            kademlia_maintenance.reconcile_member_publications(
+                &mut node.swarm,
+                &node.network_name,
+                scope,
+                active,
+                node.discovery.kademlia_provider_advertisement,
+                &forwarder,
+                &metrics,
+                now,
+            );
+            if active {
+                let previous = kademlia_maintenance.address_publication;
+                drive_kademlia_address_publication(
+                    node.discovery.kademlia_provider_advertisement,
+                    &mut node.swarm,
+                    &mut kademlia_maintenance,
+                    &node.network_name,
+                    scope,
+                    &node.identity,
+                    now,
+                );
+                if kademlia_maintenance.address_publication.is_some()
+                    && kademlia_maintenance.address_publication != previous
+                    && uses_public_member_provider(&node.swarm)
+                {
+                    metrics.record_kademlia_provider_advertisement();
+                }
+            }
+            kademlia_maintenance.member_publication_deadline()
+        };
         tokio::select! {
             biased;
+
+            () = kademlia_member_publication_deadline_due(member_publication_deadline),
+                if member_publication_deadline.is_some() => {}
 
             () = wait_for_deadline(control_delivery_deadline) => {
                 runtime_data_priority.record_other();
@@ -3174,15 +3234,6 @@ where
                     }),
                 );
                 let now = Instant::now();
-                drive_kademlia_address_publication(
-                    node.discovery.kademlia_provider_advertisement,
-                    &mut node.swarm,
-                    &mut kademlia_maintenance,
-                    &node.network_name,
-                    node.membership_tag.as_deref(),
-                    &node.identity,
-                    now,
-                );
                 let recovery_active = queue_runtime
                     .discovered_peer_addresses
                     .has_pending_recovery_discovery_query();
@@ -3241,19 +3292,9 @@ where
                     let started = refresh_kademlia_rendezvous(
                         &mut node.swarm,
                         &KademliaRefreshContext {
-                            advertise_key: kademlia_rendezvous_key
-                                .as_ref()
-                                .expect("kademlia rendezvous key is present"),
                             lookup_keys: &kademlia_lookup_keys,
-                            membership_record_advertise_key:
-                                kademlia_membership_records_key.as_ref(),
                             membership_record_lookup_keys:
                                 &kademlia_membership_record_lookup_keys,
-                            network_name: &node.network_name,
-                            membership_tag: node.membership_tag.as_deref(),
-                            forwarder: &forwarder,
-                            identity: &node.identity,
-                            advertise_provider: discovery.kademlia_provider_advertisement,
                             auto_relay: &auto_relay,
                             public_discovery_backoff: &public_discovery_backoff,
                             routing_peer_count: routing_infrastructure_peers.len(),
@@ -4308,10 +4349,40 @@ struct KademliaMaintenance {
     started_at: Option<Instant>,
     queries: HashSet<kad::QueryId>,
     task_cursor: usize,
+    address_publication_dirty: bool,
     address_publication_pending: bool,
     address_publication: Option<(kad::QueryId, Instant)>,
     address_publication_next: Instant,
     address_publication_refresh: Option<Instant>,
+    address_advertisement: Option<(MemberAddressKey, Vec<Multiaddr>)>,
+    member_publication_scope: Option<Option<String>>,
+    member_provider_enabled: bool,
+    address_publication_backoff: Duration,
+    membership_hint: MembershipHintPublication,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum MemberAddressKey {
+    Signed(kad::RecordKey),
+    Provider(kad::RecordKey),
+}
+
+impl MemberAddressKey {
+    const fn refresh_interval(&self) -> Duration {
+        match self {
+            Self::Signed(_) => KADEMLIA_PEER_ADDRESS_RECORD_REFRESH,
+            Self::Provider(_) => KADEMLIA_MEMBER_PROVIDER_REFRESH,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct MembershipHintPublication {
+    revision: Option<u64>,
+    advertisement: Option<(kad::RecordKey, Vec<u8>)>,
+    query: Option<(kad::QueryId, Instant)>,
+    due: Option<Instant>,
+    backoff: Duration,
 }
 
 impl KademliaMaintenance {
@@ -4322,10 +4393,142 @@ impl KademliaMaintenance {
             started_at: None,
             queries: HashSet::new(),
             task_cursor: 0,
+            address_publication_dirty: false,
             address_publication_pending: false,
             address_publication: None,
             address_publication_next: now,
             address_publication_refresh: Some(now),
+            address_advertisement: None,
+            member_publication_scope: None,
+            member_provider_enabled: false,
+            address_publication_backoff: Duration::ZERO,
+            membership_hint: MembershipHintPublication::default(),
+        }
+    }
+
+    fn member_publication_deadline(&self) -> Option<Instant> {
+        let due = if self.address_publication_pending {
+            Some(self.address_publication_next)
+        } else {
+            self.address_publication_refresh
+        };
+        due.into_iter()
+            .chain(publication_query_deadline(self.address_publication))
+            .chain(self.membership_hint.due)
+            .chain(publication_query_deadline(self.membership_hint.query))
+            .min()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconcile_member_publications(
+        &mut self,
+        swarm: &mut Swarm<Behaviour>,
+        network: &str,
+        scope: Option<&str>,
+        active: bool,
+        advertise_provider: bool,
+        forwarder: &Forwarder,
+        metrics: &RuntimeMetrics,
+        now: Instant,
+    ) {
+        let new_scope = active.then_some(scope);
+        if self
+            .member_publication_scope
+            .as_ref()
+            .map(|scope| scope.as_deref())
+            != new_scope
+        {
+            self.withdraw_member_address(swarm);
+            self.membership_hint.withdraw(swarm);
+            self.member_publication_scope = new_scope.map(|scope| scope.map(str::to_owned));
+            self.address_publication_pending = active;
+            self.address_publication_next = now;
+        }
+        if !active {
+            self.address_publication_dirty = false;
+            self.address_publication_pending = false;
+            self.address_publication_refresh = None;
+        }
+        if self.member_provider_enabled != advertise_provider {
+            self.member_provider_enabled = advertise_provider;
+            self.address_publication_dirty = active;
+        }
+        if active && advertise_provider {
+            self.membership_hint
+                .drive(swarm, network, scope, forwarder, metrics, now);
+        } else if self.membership_hint.advertisement.is_some() {
+            self.membership_hint.withdraw(swarm);
+        }
+    }
+
+    fn withdraw_member_address(&mut self, swarm: &mut Swarm<Behaviour>) {
+        let kad = &mut swarm.behaviour_mut().kad;
+        if let Some((query, _)) = self.address_publication.take() {
+            kad.cancel_query(&query);
+        }
+        if let Some((key, _)) = self.address_advertisement.take() {
+            match key {
+                MemberAddressKey::Signed(key) => kad.remove_record(&key),
+                MemberAddressKey::Provider(key) => kad.stop_providing(&key),
+            }
+        }
+        self.address_publication_refresh = None;
+        self.address_publication_backoff = Duration::ZERO;
+    }
+
+    fn finish_member_publication(
+        &mut self,
+        id: kad::QueryId,
+        result: &kad::QueryResult,
+        stats: &kad::QueryStats,
+        now: Instant,
+        metrics: &RuntimeMetrics,
+    ) {
+        if self
+            .address_publication
+            .is_some_and(|(query, _)| query == id)
+        {
+            let failed = match result {
+                kad::QueryResult::StartProviding(result) => {
+                    let failed = !provider_publication_reached_peer(result, stats);
+                    if failed {
+                        metrics.record_kademlia_provider_advertisement_failure();
+                        log_runtime_event(
+                            LogLevel::Warn,
+                            "kademlia_address_provider_publication_failed",
+                            &[("reason", provider_publication_failure_reason(result))],
+                        );
+                    }
+                    failed
+                }
+                kad::QueryResult::PutRecord(result) => result.is_err(),
+                _ => false,
+            };
+            if failed && let Some((key, _)) = &self.address_advertisement {
+                self.address_publication_refresh = Some(member_publication_retry_at(
+                    now,
+                    &mut self.address_publication_backoff,
+                    key.refresh_interval(),
+                ));
+            } else {
+                self.address_publication_backoff = Duration::ZERO;
+            }
+        }
+        if self
+            .membership_hint
+            .query
+            .is_some_and(|(query, _)| query == id)
+            && let kad::QueryResult::PutRecord(result) = result
+        {
+            if result.is_err() {
+                self.membership_hint.due = Some(member_publication_retry_at(
+                    now,
+                    &mut self.membership_hint.backoff,
+                    KADEMLIA_MEMBERSHIP_HINT_REFRESH,
+                ));
+            } else {
+                self.membership_hint.backoff = Duration::ZERO;
+            }
         }
     }
 
@@ -4353,7 +4556,13 @@ impl KademliaMaintenance {
     }
 
     fn owns_query(&self, query: kad::QueryId) -> bool {
-        self.queries.contains(&query) || self.incoming.owns(query)
+        self.queries.contains(&query)
+            || self.incoming.owns(query)
+            || self.address_publication.is_some_and(|(id, _)| id == query)
+            || self
+                .membership_hint
+                .query
+                .is_some_and(|(id, _)| id == query)
     }
 
     fn finish_query(&mut self, query: kad::QueryId) -> bool {
@@ -4362,6 +4571,14 @@ impl KademliaMaintenance {
         }
         if self.address_publication.is_some_and(|(id, _)| id == query) {
             self.address_publication = None;
+            return true;
+        }
+        if self
+            .membership_hint
+            .query
+            .is_some_and(|(id, _)| id == query)
+        {
+            self.membership_hint.query = None;
             return true;
         }
         let removed = self.queries.remove(&query);
@@ -9880,15 +10097,8 @@ fn expire_discovered_peer_addresses(
 }
 
 struct KademliaRefreshContext<'a> {
-    advertise_key: &'a kad::RecordKey,
     lookup_keys: &'a [kad::RecordKey],
-    membership_record_advertise_key: Option<&'a kad::RecordKey>,
     membership_record_lookup_keys: &'a [kad::RecordKey],
-    network_name: &'a str,
-    membership_tag: Option<&'a str>,
-    forwarder: &'a Forwarder,
-    identity: &'a NodeIdentity,
-    advertise_provider: bool,
     auto_relay: &'a AutoRelayState,
     public_discovery_backoff: &'a PublicDiscoveryBackoff,
     routing_peer_count: usize,
@@ -9899,10 +10109,7 @@ struct KademliaRefreshContext<'a> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum KademliaMaintenanceTask {
     DiscoverRelay,
-    PublishPeerAddress,
-    AdvertiseProvider,
     LookupProvider(kad::RecordKey),
-    PublishMembership(kad::RecordKey),
     LookupMembership(kad::RecordKey),
     Bootstrap,
 }
@@ -9911,10 +10118,7 @@ impl KademliaMaintenanceTask {
     const fn name(&self) -> &'static str {
         match self {
             Self::DiscoverRelay => "discover_relay",
-            Self::PublishPeerAddress => "publish_peer_address",
-            Self::AdvertiseProvider => "advertise_provider",
             Self::LookupProvider(_) => "lookup_provider",
-            Self::PublishMembership(_) => "publish_membership",
             Self::LookupMembership(_) => "lookup_membership",
             Self::Bootstrap => "bootstrap",
         }
@@ -9934,27 +10138,8 @@ fn refresh_kademlia_rendezvous(
     if context.auto_relay.should_discover_candidates() {
         tasks.push(KademliaMaintenanceTask::DiscoverRelay);
     }
-    if !swarm
-        .behaviour()
-        .kad
-        .protocol_names()
-        .iter()
-        .any(|protocol| protocol.as_ref() == PUBLIC_IPFS_KADEMLIA_PROTOCOL)
-    {
-        tasks.push(KademliaMaintenanceTask::PublishPeerAddress);
-    }
-    if context.advertise_provider {
-        tasks.push(KademliaMaintenanceTask::AdvertiseProvider);
-    }
     for lookup_key in context.lookup_keys {
         tasks.push(KademliaMaintenanceTask::LookupProvider(lookup_key.clone()));
-    }
-    if context.advertise_provider
-        && let Some(record_key) = context.membership_record_advertise_key
-    {
-        tasks.push(KademliaMaintenanceTask::PublishMembership(
-            record_key.clone(),
-        ));
     }
     for lookup_key in context.membership_record_lookup_keys {
         tasks.push(KademliaMaintenanceTask::LookupMembership(
@@ -9975,39 +10160,6 @@ fn refresh_kademlia_rendezvous(
             KademliaMaintenanceTask::DiscoverRelay => {
                 query_auto_relay_infrastructure(swarm, context.metrics, "kademlia_maintenance")
             }
-            KademliaMaintenanceTask::PublishPeerAddress => {
-                start_kademlia_peer_address_record_publication(
-                    context.advertise_provider,
-                    swarm,
-                    context.network_name,
-                    context.membership_tag,
-                    context.identity,
-                )
-                .ok()?
-            }
-            KademliaMaintenanceTask::AdvertiseProvider => {
-                let key = crate::runtime::p2p::kademlia_provider_wire_key(
-                    &swarm.behaviour().kad,
-                    context.advertise_key,
-                );
-                match swarm.behaviour_mut().kad.try_start_providing(key).ok()? {
-                    Ok(query) => {
-                        context.metrics.record_kademlia_provider_advertisement();
-                        Some(query)
-                    }
-                    Err(error) => {
-                        context
-                            .metrics
-                            .record_kademlia_provider_advertisement_failure();
-                        log_runtime_event(
-                            LogLevel::Warn,
-                            "kademlia_provider_advertisement_failed",
-                            &[("error", &format!("{error:?}"))],
-                        );
-                        None
-                    }
-                }
-            }
             KademliaMaintenanceTask::LookupProvider(key) => {
                 let key =
                     crate::runtime::p2p::kademlia_provider_wire_key(&swarm.behaviour().kad, key);
@@ -10015,14 +10167,6 @@ fn refresh_kademlia_rendezvous(
                 context.metrics.record_kademlia_provider_lookup();
                 Some(query)
             }
-            KademliaMaintenanceTask::PublishMembership(key) => publish_kademlia_membership_records(
-                swarm,
-                key,
-                context.network_name,
-                context.membership_tag,
-                context.forwarder,
-                context.metrics,
-            ),
             KademliaMaintenanceTask::LookupMembership(key) => {
                 let query = swarm.behaviour_mut().kad.try_get_record(key.clone()).ok()?;
                 context.metrics.record_kademlia_membership_record_lookup();
@@ -10056,57 +10200,124 @@ fn refresh_kademlia_rendezvous(
     None
 }
 
-fn publish_kademlia_membership_records(
-    swarm: &mut Swarm<Behaviour>,
-    record_key: &kad::RecordKey,
-    network_name: &str,
-    membership_tag: Option<&str>,
-    forwarder: &Forwarder,
-    metrics: &RuntimeMetrics,
-) -> Option<kad::QueryId> {
-    let records = advertised_member_records(forwarder);
-    let hostname_records = advertised_hostname_records(forwarder);
-    if records.is_empty() && hostname_records.is_empty() {
-        return None;
+impl MembershipHintPublication {
+    fn withdraw(&mut self, swarm: &mut Swarm<Behaviour>) {
+        let kad = &mut swarm.behaviour_mut().kad;
+        if let Some((query, _)) = self.query.take() {
+            kad.cancel_query(&query);
+        }
+        if let Some((key, _)) = self.advertisement.take() {
+            kad.remove_record(&key);
+        }
+        self.revision = None;
+        self.due = None;
+        self.backoff = Duration::ZERO;
     }
 
-    let Ok(value) =
-        encode_kademlia_membership_records(network_name, membership_tag, records, hostname_records)
-    else {
-        metrics.record_kademlia_membership_record_publication_failure();
-        log_runtime_event(
-            LogLevel::Warn,
-            "kademlia_membership_record_publication_failed",
-            &[("reason", "encode_failed")],
-        );
-        return None;
-    };
-    let record = kad::Record {
-        key: record_key.clone(),
-        value,
-        publisher: Some(*swarm.local_peer_id()),
-        expires: None,
-    };
+    fn drive(
+        &mut self,
+        swarm: &mut Swarm<Behaviour>,
+        network: &str,
+        scope: Option<&str>,
+        forwarder: &Forwarder,
+        metrics: &RuntimeMetrics,
+        now: Instant,
+    ) {
+        let revision = forwarder.membership_revision();
+        if self.revision != Some(revision) {
+            let records = advertised_member_records(forwarder);
+            let hostnames = advertised_hostname_records(forwarder);
+            let advertisement = if records.is_empty() && hostnames.is_empty() {
+                None
+            } else {
+                match encode_kademlia_membership_records(network, scope, records, hostnames) {
+                    Ok(value) => Some((
+                        crate::runtime::p2p::kademlia_membership_records_key(network, scope),
+                        value,
+                    )),
+                    Err(_) => {
+                        metrics.record_kademlia_membership_record_publication_failure();
+                        log_runtime_event(
+                            LogLevel::Warn,
+                            "kademlia_membership_record_publication_failed",
+                            &[("reason", "encode_failed")],
+                        );
+                        None
+                    }
+                }
+            };
+            if self.advertisement != advertisement {
+                self.withdraw(swarm);
+                self.due = advertisement.as_ref().map(|_| now);
+                self.advertisement = advertisement;
+            }
+            self.revision = Some(revision);
+        }
+        if publication_query_deadline(self.query).is_some_and(|deadline| now >= deadline) {
+            let (query, _) = self.query.take().expect("publication deadline has a query");
+            swarm.behaviour_mut().kad.cancel_query(&query);
+            self.due = Some(member_publication_retry_at(
+                now,
+                &mut self.backoff,
+                KADEMLIA_MEMBERSHIP_HINT_REFRESH,
+            ));
+        }
+        if self.due.is_none_or(|due| now < due) {
+            return;
+        }
+        let (key, value) = self
+            .advertisement
+            .as_ref()
+            .expect("publication needs a hint");
+        let record = kad::Record {
+            key: key.clone(),
+            value: value.clone(),
+            publisher: Some(*swarm.local_peer_id()),
+            expires: Some(now + KADEMLIA_MEMBERSHIP_HINT_TTL),
+        };
+        match swarm
+            .behaviour_mut()
+            .kad
+            .try_put_record(record, kad::Quorum::One)
+        {
+            Ok(Ok(query)) => {
+                metrics.record_kademlia_membership_record_publication();
+                self.query = Some((query, now));
+                self.due = Some(now + KADEMLIA_MEMBERSHIP_HINT_REFRESH);
+            }
+            Err(kad::QueryStartError::Capacity(_)) => {
+                self.due = Some(now + KADEMLIA_MAINTENANCE_POLL_INTERVAL);
+            }
+            result => {
+                metrics.record_kademlia_membership_record_publication_failure();
+                log_runtime_event(
+                    LogLevel::Warn,
+                    "kademlia_membership_record_publication_failed",
+                    &[("reason", &format!("{result:?}"))],
+                );
+                self.due = None;
+            }
+        }
+    }
+}
 
-    match swarm
-        .behaviour_mut()
-        .kad
-        .try_put_record(record, kad::Quorum::One)
-        .ok()?
-    {
-        Ok(query) => {
-            metrics.record_kademlia_membership_record_publication();
-            Some(query)
-        }
-        Err(error) => {
-            metrics.record_kademlia_membership_record_publication_failure();
-            log_runtime_event(
-                LogLevel::Warn,
-                "kademlia_membership_record_publication_failed",
-                &[("error", &format!("{error:?}"))],
-            );
-            None
-        }
+fn publication_query_deadline(query: Option<(kad::QueryId, Instant)>) -> Option<Instant> {
+    query.map(|(_, started)| started + KADEMLIA_MAINTENANCE_QUERY_TIMEOUT)
+}
+
+fn member_publication_retry_at(now: Instant, backoff: &mut Duration, refresh: Duration) -> Instant {
+    if *backoff >= KADEMLIA_MEMBER_PUBLICATION_RETRY * 4 {
+        return now + refresh;
+    }
+    *backoff = (*backoff * 2).max(KADEMLIA_MEMBER_PUBLICATION_RETRY);
+    now + *backoff
+}
+
+async fn kademlia_member_publication_deadline_due(deadline: Option<Instant>) {
+    if let Some(deadline) = deadline {
+        tokio::time::sleep_until(deadline.into()).await;
+    } else {
+        std::future::pending().await
     }
 }
 
@@ -10141,43 +10352,67 @@ fn drive_kademlia_address_publication_at(
     now: Instant,
     now_unix_seconds: u64,
 ) {
-    if now < maintenance.address_publication_next {
-        return;
-    }
     let refresh_due = maintenance
         .address_publication_refresh
         .is_some_and(|deadline| now >= deadline);
     if refresh_due {
         maintenance.address_publication_pending = true;
+        maintenance.address_publication_refresh = None;
     }
-    let expired = maintenance.address_publication.is_some_and(|(_, started)| {
-        now.saturating_duration_since(started) >= KADEMLIA_MAINTENANCE_QUERY_TIMEOUT
-    });
-    if !maintenance.address_publication_pending && !expired {
+    if publication_query_deadline(maintenance.address_publication)
+        .is_some_and(|deadline| now >= deadline)
+        && let Some((query, _)) = maintenance.address_publication.take()
+    {
+        swarm.behaviour_mut().kad.cancel_query(&query);
+        if !maintenance.address_publication_pending
+            && let Some((key, _)) = &maintenance.address_advertisement
+        {
+            maintenance.address_publication_refresh = Some(member_publication_retry_at(
+                now,
+                &mut maintenance.address_publication_backoff,
+                key.refresh_interval(),
+            ));
+        }
+    }
+    if !(std::mem::take(&mut maintenance.address_publication_dirty)
+        || maintenance.address_publication_pending && now >= maintenance.address_publication_next)
+    {
+        return;
+    }
+    let advertisement =
+        member_address_advertisement(advertise_provider, swarm, network_name, membership_tag);
+    if maintenance.address_advertisement != advertisement {
+        maintenance.withdraw_member_address(swarm);
+        maintenance.address_advertisement = advertisement;
+        maintenance.address_publication_pending = maintenance.address_advertisement.is_some();
+    }
+    let Some((key, addresses)) = &maintenance.address_advertisement else {
+        maintenance.address_publication_pending = false;
+        return;
+    };
+    if !maintenance.address_publication_pending || now < maintenance.address_publication_next {
         return;
     }
     if let Some((query, _)) = maintenance.address_publication.take() {
         swarm.behaviour_mut().kad.cancel_query(&query);
     }
-    if !std::mem::take(&mut maintenance.address_publication_pending) {
-        return;
-    }
-    // Freshness renewal shares the same owner and start-rate limit as address changes.
-    // A missing or permanently rejected snapshot waits for another address event.
+    maintenance.address_publication_pending = false;
     maintenance.address_publication_refresh = None;
     maintenance.address_publication_next = now + KADEMLIA_MAINTENANCE_POLL_INTERVAL;
-    match start_kademlia_peer_address_record_publication_at(
-        advertise_provider,
+    let refresh = key.refresh_interval();
+    match start_member_address_publication(
         swarm,
+        key,
+        addresses,
         network_name,
         membership_tag,
         identity,
+        now,
         now_unix_seconds,
     ) {
         Ok(query) => {
             maintenance.address_publication = query.map(|query| (query, now));
-            maintenance.address_publication_refresh =
-                query.map(|_| now + KADEMLIA_PEER_ADDRESS_RECORD_REFRESH);
+            maintenance.address_publication_refresh = query.map(|_| now + refresh);
         }
         Err(kad::QueryStartError::Capacity(_)) => maintenance.address_publication_pending = true,
         Err(kad::QueryStartError::InputTooLarge(error)) => log_runtime_event(
@@ -10199,6 +10434,7 @@ fn drive_kademlia_address_publication_at(
     );
 }
 
+#[cfg(test)]
 fn start_kademlia_peer_address_record_publication(
     advertise_provider: bool,
     swarm: &mut Swarm<Behaviour>,
@@ -10206,59 +10442,102 @@ fn start_kademlia_peer_address_record_publication(
     membership_tag: Option<&str>,
     identity: &NodeIdentity,
 ) -> Result<Option<kad::QueryId>, kad::QueryStartError> {
-    start_kademlia_peer_address_record_publication_at(
-        advertise_provider,
+    let Some((key, addresses)) =
+        member_address_advertisement(advertise_provider, swarm, network_name, membership_tag)
+    else {
+        return Ok(None);
+    };
+    start_member_address_publication(
         swarm,
+        &key,
+        &addresses,
         network_name,
         membership_tag,
         identity,
+        Instant::now(),
         current_unix_seconds_lossy(),
     )
 }
 
-fn start_kademlia_peer_address_record_publication_at(
-    advertise_provider: bool,
-    swarm: &mut Swarm<Behaviour>,
-    network_name: &str,
-    membership_tag: Option<&str>,
-    identity: &NodeIdentity,
-    now_unix_seconds: u64,
-) -> Result<Option<kad::QueryId>, kad::QueryStartError> {
-    let addresses = local_advertisable_addresses(swarm);
-    if swarm
+fn uses_public_member_provider(swarm: &Swarm<Behaviour>) -> bool {
+    swarm
         .behaviour()
         .kad
         .protocol_names()
         .iter()
         .any(|protocol| protocol.as_ref() == PUBLIC_IPFS_KADEMLIA_PROTOCOL)
-    {
-        if !advertise_provider || addresses.is_empty() {
-            return Ok(None);
-        }
-        let key = crate::runtime::p2p::kademlia_rendezvous_key(network_name, membership_tag);
-        let key = crate::runtime::p2p::kademlia_provider_wire_key(&swarm.behaviour().kad, &key);
-        return Ok(match swarm.behaviour_mut().kad.try_start_providing(key)? {
-            Ok(query) => Some(query),
-            Err(error) => {
-                log_runtime_event(
-                    LogLevel::Warn,
-                    "kademlia_address_provider_publication_failed",
-                    &[("reason", &error.to_string())],
-                );
-                None
-            }
+}
+
+fn member_address_key(
+    advertise_provider: bool,
+    swarm: &Swarm<Behaviour>,
+    network_name: &str,
+    membership_tag: Option<&str>,
+) -> Option<MemberAddressKey> {
+    if uses_public_member_provider(swarm) {
+        return advertise_provider.then(|| {
+            let key = crate::runtime::p2p::kademlia_rendezvous_key(network_name, membership_tag);
+            MemberAddressKey::Provider(crate::runtime::p2p::kademlia_provider_wire_key(
+                &swarm.behaviour().kad,
+                &key,
+            ))
         });
     }
-    let key = crate::runtime::p2p::kademlia_peer_addresses_key(
-        network_name,
-        membership_tag,
-        *swarm.local_peer_id(),
-    );
+    Some(MemberAddressKey::Signed(
+        crate::runtime::p2p::kademlia_peer_addresses_key(
+            network_name,
+            membership_tag,
+            *swarm.local_peer_id(),
+        ),
+    ))
+}
+
+fn member_address_advertisement(
+    advertise_provider: bool,
+    swarm: &Swarm<Behaviour>,
+    network_name: &str,
+    membership_tag: Option<&str>,
+) -> Option<(MemberAddressKey, Vec<Multiaddr>)> {
+    let key = member_address_key(advertise_provider, swarm, network_name, membership_tag)?;
+    let addresses =
+        local_advertisable_addresses(swarm, matches!(key, MemberAddressKey::Provider(_)));
+    (!addresses.is_empty()).then_some((key, addresses))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_member_address_publication(
+    swarm: &mut Swarm<Behaviour>,
+    key: &MemberAddressKey,
+    addresses: &[Multiaddr],
+    network_name: &str,
+    membership_tag: Option<&str>,
+    identity: &NodeIdentity,
+    now: Instant,
+    now_unix_seconds: u64,
+) -> Result<Option<kad::QueryId>, kad::QueryStartError> {
+    let key = match key {
+        MemberAddressKey::Signed(key) => key,
+        MemberAddressKey::Provider(key) => {
+            return Ok(
+                match swarm.behaviour_mut().kad.try_start_providing(key.clone())? {
+                    Ok(query) => Some(query),
+                    Err(error) => {
+                        log_runtime_event(
+                            LogLevel::Warn,
+                            "kademlia_address_provider_publication_failed",
+                            &[("reason", &error.to_string())],
+                        );
+                        None
+                    }
+                },
+            );
+        }
+    };
     let value = match encode_kademlia_peer_address_record(
         network_name,
         membership_tag,
         identity,
-        addresses,
+        addresses.to_vec(),
         now_unix_seconds,
     ) {
         Ok(value) => value,
@@ -10274,10 +10553,10 @@ fn start_kademlia_peer_address_record_publication_at(
         }
     };
     let record = kad::Record {
-        key,
+        key: key.clone(),
         value,
         publisher: Some(*swarm.local_peer_id()),
-        expires: None,
+        expires: Some(now + Duration::from_secs(KADEMLIA_PEER_ADDRESS_RECORD_TTL)),
     };
 
     Ok(
@@ -10307,10 +10586,10 @@ fn request_kademlia_address_publication(
         return;
     }
 
-    maintenance.address_publication_pending = true;
+    maintenance.address_publication_dirty = true;
 }
 
-fn local_advertisable_addresses(swarm: &Swarm<Behaviour>) -> Vec<Multiaddr> {
+fn local_advertisable_addresses(swarm: &Swarm<Behaviour>, provider: bool) -> Vec<Multiaddr> {
     let mut addresses =
         incoming_anchor::public_relay_publication_pair(swarm.listeners(), *swarm.local_peer_id())
             .into_iter()
@@ -10321,9 +10600,20 @@ fn local_advertisable_addresses(swarm: &Swarm<Behaviour>) -> Vec<Multiaddr> {
         .external_addresses()
         .cloned()
         .collect::<HashSet<Multiaddr>>();
+    let limit = if provider {
+        super::address_retention::MAX_DISCOVERED_ADDRESSES_PER_PEER
+    } else {
+        MAX_KADEMLIA_PEER_ADDRESS_RECORD_ADDRESSES
+    };
     for address in swarm.listeners().chain(swarm.external_addresses()) {
-        if addresses.len() >= MAX_KADEMLIA_PEER_ADDRESS_RECORD_ADDRESSES {
+        if addresses.len() >= limit {
             break;
+        }
+        if provider
+            && !confirmed_external_addresses.contains(address)
+            && relayed_address_relay_peer(address).is_none()
+        {
+            continue;
         }
         if !kademlia_peer_address_is_confirmed_for_publication(
             address,
@@ -10563,14 +10853,6 @@ fn reconcile_runtime_kademlia_scope(
     if node.membership_tag == local_capabilities.membership_tag {
         return;
     }
-    if let Some(key) = rendezvous_key.as_ref() {
-        let key = crate::runtime::p2p::kademlia_provider_wire_key(&node.swarm.behaviour().kad, key);
-        node.swarm.behaviour_mut().kad.stop_providing(&key);
-    }
-    if let Some(key) = membership_records_key.as_ref() {
-        node.swarm.behaviour_mut().kad.stop_providing(key);
-    }
-
     node.membership_tag = local_capabilities.membership_tag.clone();
     *rendezvous_key = node.discovery.kademlia.then(|| {
         crate::runtime::p2p::kademlia_rendezvous_key(
@@ -16851,6 +17133,7 @@ async fn handle_swarm_event(
             );
         }
         SwarmEvent::ExternalAddrConfirmed { address } => {
+            request_kademlia_address_publication(context.kademlia_maintenance, context.discovery);
             context.metrics.record_external_address_confirmed();
             let packet_plane_quic_snapshot = context
                 .packet_plane_quic
@@ -16940,10 +17223,6 @@ async fn handle_swarm_event(
                         ),
                     ],
                 );
-                request_kademlia_address_publication(
-                    context.kademlia_maintenance,
-                    context.discovery,
-                );
             }
             log_runtime_event(
                 LogLevel::Info,
@@ -16952,6 +17231,7 @@ async fn handle_swarm_event(
             );
         }
         SwarmEvent::ExternalAddrExpired { address } => {
+            request_kademlia_address_publication(context.kademlia_maintenance, context.discovery);
             context.metrics.record_external_address_expired();
             let packet_plane_quic_snapshot = context
                 .packet_plane_quic
@@ -16997,12 +17277,6 @@ async fn handle_swarm_event(
                             .contains(&endpoint)
                 }),
             };
-            if withdrawn.changed() {
-                request_kademlia_address_publication(
-                    context.kademlia_maintenance,
-                    context.discovery,
-                );
-            }
             log_runtime_event(
                 LogLevel::Info,
                 "external_address_expired",
@@ -17117,6 +17391,7 @@ async fn handle_swarm_event(
             listener_id,
             address,
         } => {
+            request_kademlia_address_publication(context.kademlia_maintenance, context.discovery);
             withdraw_relay_server_external_address(swarm, context.relay_server_enabled, &address);
             if context
                 .retiring_configured_relay_reservation_listeners
@@ -17151,6 +17426,7 @@ async fn handle_swarm_event(
                     .relay_readiness
                     .reconcile_reservation_pings(swarm, relay);
             }
+            request_kademlia_address_publication(context.kademlia_maintenance, context.discovery);
             if addresses
                 .iter()
                 .any(|address| relayed_address_relay_peer(address).is_some())
@@ -25366,12 +25642,6 @@ struct ObservedPacketPlaneEndpointWithdrawal {
     quic_removed: bool,
 }
 
-impl ObservedPacketPlaneEndpointWithdrawal {
-    fn changed(self) -> bool {
-        self.udp_removed || self.quic_removed
-    }
-}
-
 #[derive(Debug, Default, Eq, PartialEq)]
 struct ObservedPacketPlaneEndpoints {
     public_address_accepted: bool,
@@ -27570,7 +27840,10 @@ fn handle_kademlia_event_at(
     let handles_public_pairing = public_pairing_uses_primary_kad(swarm.behaviour());
     match event {
         kad::Event::OutboundQueryProgressed {
-            id, result, step, ..
+            id,
+            result,
+            step,
+            stats,
         } => {
             if control_delivery::handle_discovery_result(
                 swarm,
@@ -27683,22 +27956,13 @@ fn handle_kademlia_event_at(
                 }
             }
             match &result {
-                kad::QueryResult::StartProviding(Ok(_)) => {
-                    context
-                        .code_pairing_sessions
-                        .finish_open_provider(id, true, Instant::now());
-                    if handles_public_pairing {
-                        context.code_pairing_sessions.finish_open_provider_v2(
-                            id,
-                            true,
-                            Instant::now(),
-                        );
-                    }
-                }
-                kad::QueryResult::StartProviding(Err(error)) => {
+                kad::QueryResult::StartProviding(result) => {
+                    let reached_peer = provider_publication_reached_peer(result, &stats);
+                    let reason = provider_publication_failure_reason(result);
                     if context
                         .code_pairing_sessions
-                        .finish_open_provider(id, false, Instant::now())
+                        .finish_open_provider(id, reached_peer, now)
+                        && !reached_peer
                     {
                         context
                             .metrics
@@ -27709,15 +27973,16 @@ fn handle_kademlia_event_at(
                         log_runtime_event(
                             LogLevel::Warn,
                             "pairing_code_provider_advertisement_failed",
-                            &[("error", kademlia_add_provider_error_name(error))],
+                            &[("error", reason)],
                         );
                     }
                     if handles_public_pairing
                         && context.code_pairing_sessions.finish_open_provider_v2(
                             id,
-                            false,
-                            Instant::now(),
+                            reached_peer,
+                            now,
                         )
+                        && !reached_peer
                     {
                         context
                             .metrics
@@ -27728,7 +27993,7 @@ fn handle_kademlia_event_at(
                         log_runtime_event(
                             LogLevel::Warn,
                             "pairing_code_v2_provider_advertisement_failed",
-                            &[("error", kademlia_add_provider_error_name(error))],
+                            &[("error", reason)],
                         );
                     }
                 }
@@ -27761,6 +28026,13 @@ fn handle_kademlia_event_at(
                 now,
             );
             if step.last {
+                context.kademlia_maintenance.finish_member_publication(
+                    id,
+                    &result,
+                    &stats,
+                    now,
+                    context.metrics,
+                );
                 context.kademlia_maintenance.finish_query(id);
                 context
                     .discovered_peer_addresses
@@ -27939,25 +28211,44 @@ fn handle_public_pairing_kademlia_event(
     metrics: &RuntimeMetrics,
     event: kad::Event,
 ) {
-    let kad::Event::OutboundQueryProgressed { id, result, .. } = event else {
+    let kad::Event::OutboundQueryProgressed {
+        id, result, stats, ..
+    } = event
+    else {
         return;
     };
     match result {
-        kad::QueryResult::StartProviding(Ok(_)) => {
-            sessions.finish_open_provider_v2(id, true, Instant::now());
-        }
-        kad::QueryResult::StartProviding(Err(error)) => {
-            if sessions.finish_open_provider_v2(id, false, Instant::now()) {
+        kad::QueryResult::StartProviding(result) => {
+            let reached_peer = provider_publication_reached_peer(&result, &stats);
+            if sessions.finish_open_provider_v2(id, reached_peer, Instant::now()) && !reached_peer {
                 metrics.record_kademlia_provider_advertisement_failure();
                 metrics.record_code_pairing_provider_advertisement_failure();
                 log_runtime_event(
                     LogLevel::Warn,
                     "pairing_code_v2_provider_advertisement_failed",
-                    &[("error", kademlia_add_provider_error_name(&error))],
+                    &[("error", provider_publication_failure_reason(&result))],
                 );
             }
         }
         _ => {}
+    }
+}
+
+fn provider_publication_reached_peer(
+    result: &Result<kad::AddProviderOk, kad::AddProviderError>,
+    stats: &kad::QueryStats,
+) -> bool {
+    // An empty lookup yields an OK result without sending ADD_PROVIDER.
+    // Nonempty success is still not a remote storage acknowledgement.
+    result.is_ok() && stats.num_successes() > 0
+}
+
+fn provider_publication_failure_reason(
+    result: &Result<kad::AddProviderOk, kad::AddProviderError>,
+) -> &'static str {
+    match result {
+        Ok(_) => "no_peers_reached",
+        Err(error) => kademlia_add_provider_error_name(error),
     }
 }
 
@@ -37323,7 +37614,7 @@ mod tests {
         let record: KademliaPeerAddressRecord = serde_json::from_slice(&stored.value).unwrap();
         assert_eq!(record.payload.sequence, wall_start + 910);
         assert_eq!(record.payload.addresses, vec![latest.to_string()]);
-        for elapsed in [1000, 1809, 1810] {
+        for elapsed in [1000, 1059, 1060] {
             drive_kademlia_address_publication_at(
                 true,
                 &mut node.swarm,
@@ -37335,10 +37626,10 @@ mod tests {
                 wall_start + elapsed,
             );
             assert!(!node.swarm.behaviour().kad.query_is_retained(&refresh));
-            assert_eq!(maintenance.address_publication.is_some(), elapsed == 1810);
+            assert_eq!(maintenance.address_publication.is_some(), elapsed == 1060);
             assert_eq!(
                 node.swarm.behaviour().kad.query_pool_usage().retained,
-                usize::from(elapsed == 1810)
+                usize::from(elapsed == 1060)
             );
         }
     }
@@ -37393,7 +37684,7 @@ mod tests {
             ..DiscoveryConfig::default()
         };
         request_kademlia_address_publication(&mut maintenance, &discovery);
-        assert!(!maintenance.address_publication_pending);
+        assert!(!maintenance.address_publication_dirty);
         discovery.kademlia = true;
         request_kademlia_address_publication(&mut maintenance, &discovery);
         drive_kademlia_address_publication(
@@ -37432,11 +37723,13 @@ mod tests {
             maintenance.address_publication.is_some(),
             "healthy-path suppression must preserve updates"
         );
+        node.swarm
+            .add_external_address("/ip4/192.168.1.2/tcp/4002".parse().unwrap());
         request_kademlia_address_publication(&mut maintenance, &discovery);
         assert!(node.swarm.behaviour_mut().kad.cancel_query(&query));
         assert!(maintenance.finish_query(query));
         assert!(!maintenance.finish_query(query));
-        assert!(maintenance.address_publication_pending);
+        assert!(maintenance.address_publication_dirty);
         drive_kademlia_address_publication(
             true,
             &mut node.swarm,
@@ -37587,7 +37880,7 @@ mod tests {
             );
         }
         request_kademlia_address_publication(&mut maintenance, &DiscoveryConfig::default());
-        assert!(maintenance.address_publication_pending);
+        assert!(maintenance.address_publication_dirty);
     }
 
     #[tokio::test]
@@ -37632,10 +37925,8 @@ mod tests {
                     &identity,
                     tick - Duration::from_millis(1),
                 );
-                assert_eq!(
-                    maintenance.address_publication.map(|(query, _)| query),
-                    previous_query
-                );
+                assert!(maintenance.address_publication.is_none());
+                assert!(maintenance.address_publication_pending);
             }
             drive_kademlia_address_publication(
                 true,
@@ -37668,6 +37959,8 @@ mod tests {
         }
         let query = previous_query.unwrap();
         let last_started = maintenance.address_publication.unwrap().1;
+        let retry =
+            last_started + KADEMLIA_MAINTENANCE_QUERY_TIMEOUT + KADEMLIA_MEMBER_PUBLICATION_RETRY;
         drive_kademlia_address_publication(
             true,
             &mut node.swarm,
@@ -37687,7 +37980,7 @@ mod tests {
             "lab",
             None,
             &identity,
-            last_started + KADEMLIA_PEER_ADDRESS_RECORD_REFRESH - Duration::from_millis(1),
+            retry - Duration::from_millis(1),
         );
         assert_eq!(node.swarm.behaviour().kad.iter_queries().count(), 1);
         drive_kademlia_address_publication(
@@ -37697,7 +37990,7 @@ mod tests {
             "lab",
             None,
             &identity,
-            last_started + KADEMLIA_PEER_ADDRESS_RECORD_REFRESH,
+            retry,
         );
         assert!(maintenance.address_publication.is_some());
         assert_eq!(node.swarm.behaviour().kad.iter_queries().count(), 2);
@@ -37731,7 +38024,7 @@ mod tests {
                 1_800_000_000 + elapsed,
             );
             if let Some((id, _)) = maintenance.address_publication {
-                assert_eq!(elapsed % 900, 0);
+                assert_eq!(elapsed % KADEMLIA_MEMBER_PROVIDER_REFRESH.as_secs(), 0);
                 assert!(
                     matches!(node.swarm.behaviour().kad.query(&id).unwrap().info(), kad::QueryInfo::AddProvider { key: actual, .. } if actual == &key)
                 );
@@ -37748,7 +38041,7 @@ mod tests {
                 starts += 1;
             }
         }
-        assert_eq!(starts, 96);
+        assert_eq!(starts, 2);
         assert_eq!(
             node.swarm
                 .behaviour_mut()
@@ -37788,13 +38081,107 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn public_address_publication_maintenance_has_one_provider_task() {
+    async fn member_address_duplicate_events_do_not_renew_and_loss_disarms_until_rebound() {
+        use libp2p::kad::store::RecordStore as _;
+
+        for public in [false, true] {
+            let identity = NodeIdentity::generate_ed25519().unwrap();
+            let mut node = if public {
+                pairing_test_node(&identity)
+            } else {
+                signed_address_publication_test_node(&identity)
+            };
+            let key = member_address_key(true, &node.swarm, "lab", None).unwrap();
+            let address: Multiaddr = "/ip4/11.252.0.2/tcp/4001".parse().unwrap();
+            let start = Instant::now();
+            let mut maintenance = KademliaMaintenance::new(start);
+            node.swarm.add_external_address(address.clone());
+            drive_kademlia_address_publication(
+                true,
+                &mut node.swarm,
+                &mut maintenance,
+                "lab",
+                None,
+                &identity,
+                start,
+            );
+            let first = maintenance.address_publication.unwrap().0;
+            assert!(maintenance.owns_query(first));
+            if let MemberAddressKey::Signed(key) = &key {
+                let record = node.swarm.behaviour_mut().kad.store_mut().get(key).unwrap();
+                assert_eq!(
+                    record.expires,
+                    Some(start + Duration::from_secs(KADEMLIA_PEER_ADDRESS_RECORD_TTL))
+                );
+            }
+            let refresh = maintenance.address_publication_refresh;
+            let duplicate = start + KADEMLIA_MAINTENANCE_POLL_INTERVAL;
+            request_kademlia_address_publication(&mut maintenance, &node.discovery);
+            drive_kademlia_address_publication(
+                true,
+                &mut node.swarm,
+                &mut maintenance,
+                "lab",
+                None,
+                &identity,
+                duplicate,
+            );
+            assert_eq!(maintenance.address_publication.unwrap().0, first);
+            assert_eq!(maintenance.address_publication_refresh, refresh);
+
+            node.swarm.remove_external_address(&address);
+            request_kademlia_address_publication(&mut maintenance, &node.discovery);
+            drive_kademlia_address_publication(
+                true,
+                &mut node.swarm,
+                &mut maintenance,
+                "lab",
+                None,
+                &identity,
+                duplicate,
+            );
+            assert!(!maintenance.owns_query(first));
+            assert!(!node.swarm.behaviour().kad.query_is_retained(&first));
+            assert!(!maintenance.finish_query(first));
+            assert_eq!(maintenance.member_publication_deadline(), None);
+            let store = node.swarm.behaviour_mut().kad.store_mut();
+            match key {
+                MemberAddressKey::Signed(key) => assert!(store.get(&key).is_none()),
+                MemberAddressKey::Provider(key) => assert!(store.providers(&key).is_empty()),
+            }
+
+            let after_expiry = start + Duration::from_secs(3 * 24 * 60 * 60);
+            drive_kademlia_address_publication(
+                true,
+                &mut node.swarm,
+                &mut maintenance,
+                "lab",
+                None,
+                &identity,
+                after_expiry,
+            );
+            assert_eq!(maintenance.member_publication_deadline(), None);
+            node.swarm.add_external_address(address);
+            request_kademlia_address_publication(&mut maintenance, &node.discovery);
+            drive_kademlia_address_publication(
+                true,
+                &mut node.swarm,
+                &mut maintenance,
+                "lab",
+                None,
+                &identity,
+                after_expiry,
+            );
+            assert_ne!(maintenance.address_publication.unwrap().0, first);
+        }
+    }
+
+    #[tokio::test]
+    async fn kademlia_refresh_does_not_write_member_advertisements() {
         let identity = NodeIdentity::generate_ed25519().unwrap();
         let mut node = pairing_test_node(&identity);
         node.swarm
             .add_external_address("/ip4/11.252.0.2/tcp/4001".parse().unwrap());
-        let key = crate::runtime::p2p::kademlia_rendezvous_key("lab", None);
-        let forwarder = Forwarder::from_config(&config_with_peer(&identity, peer_id())).unwrap();
         let auto_relay = AutoRelayState::new(AutoRelayConfig {
             max_candidates: 0,
             ..AutoRelayConfig::default()
@@ -37802,38 +38189,21 @@ mod tests {
         let backoff = PublicDiscoveryBackoff::default();
         let metrics = RuntimeMetrics::default();
         let mut cursor = 0;
-        for enabled in [true, false] {
-            let context = KademliaRefreshContext {
-                advertise_key: &key,
-                lookup_keys: &[],
-                membership_record_advertise_key: None,
-                membership_record_lookup_keys: &[],
-                network_name: "lab",
-                membership_tag: None,
-                forwarder: &forwarder,
-                identity: &identity,
-                advertise_provider: enabled,
-                auto_relay: &auto_relay,
-                public_discovery_backoff: &backoff,
-                routing_peer_count: KADEMLIA_BOOTSTRAP_MIN_ROUTING_PEERS,
-                public_discovery_quiet: false,
-                metrics: &metrics,
-            };
-            let started = refresh_kademlia_rendezvous(&mut node.swarm, &context, &mut cursor);
-            if enabled {
-                let (id, task) = started.unwrap();
-                assert_eq!(task, "advertise_provider");
-                assert_eq!(cursor, 0, "exactly one task in this rotation");
-                assert!(node.swarm.behaviour_mut().kad.cancel_query(&id));
-            } else {
-                assert!(started.is_none());
-            }
-        }
+        let context = KademliaRefreshContext {
+            lookup_keys: &[],
+            membership_record_lookup_keys: &[],
+            auto_relay: &auto_relay,
+            public_discovery_backoff: &backoff,
+            routing_peer_count: KADEMLIA_BOOTSTRAP_MIN_ROUTING_PEERS,
+            public_discovery_quiet: false,
+            metrics: &metrics,
+        };
+        assert!(refresh_kademlia_rendezvous(&mut node.swarm, &context, &mut cursor).is_none());
         assert_eq!(
             metrics
                 .snapshot(crate::queue::QueueStats::default())
                 .kademlia_provider_advertisements,
-            1
+            0
         );
     }
 
@@ -37934,7 +38304,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn kademlia_refresh_records_lookup_advertisement_and_bootstrap_result() {
+    async fn kademlia_refresh_records_lookup_and_bootstrap_result() {
         exercise_kademlia_refresh_admission(false).await;
     }
 
@@ -37955,19 +38325,12 @@ mod tests {
         node.swarm.behaviour_mut().kad =
             kad::Behaviour::with_config(local, kad::store::MemoryStore::new(local), kad_config);
         let held = node.swarm.behaviour_mut().kad.get_closest_peers(peer_id());
-        let key = kad::RecordKey::new(&b"membership-saturation");
+        let key = crate::runtime::p2p::kademlia_membership_records_key("lab", None);
         let metrics = RuntimeMetrics::default();
-        assert!(
-            publish_kademlia_membership_records(
-                &mut node.swarm,
-                &key,
-                "lab",
-                None,
-                &forwarder,
-                &metrics,
-            )
-            .is_none()
-        );
+        let start = Instant::now();
+        let mut publication = MembershipHintPublication::default();
+        publication.drive(&mut node.swarm, "lab", None, &forwarder, &metrics, start);
+        assert!(publication.query.is_none());
         assert!(node.swarm.behaviour().kad.query_is_retained(&held));
         assert_eq!(node.swarm.behaviour().kad.query_pool_usage().rejected, 1);
         assert!(
@@ -37979,15 +38342,10 @@ mod tests {
                 .is_none()
         );
         assert!(node.swarm.behaviour_mut().kad.cancel_query(&held));
-        let query = publish_kademlia_membership_records(
-            &mut node.swarm,
-            &key,
-            "lab",
-            None,
-            &forwarder,
-            &metrics,
-        )
-        .unwrap();
+        let next = start + KADEMLIA_MAINTENANCE_POLL_INTERVAL;
+        assert_eq!(publication.due, Some(next));
+        publication.drive(&mut node.swarm, "lab", None, &forwarder, &metrics, next);
+        let query = publication.query.unwrap().0;
         assert!(node.swarm.behaviour().kad.query_is_retained(&query));
         assert!(
             node.swarm
@@ -37998,6 +38356,123 @@ mod tests {
                 .is_some()
         );
         assert_eq!(node.swarm.behaviour().kad.query_pool_usage().retained, 1);
+        assert_eq!(
+            publication.due,
+            Some(next + KADEMLIA_MEMBERSHIP_HINT_REFRESH)
+        );
+        publication.withdraw(&mut node.swarm);
+        assert!(!node.swarm.behaviour().kad.query_is_retained(&query));
+        assert!(
+            node.swarm
+                .behaviour_mut()
+                .kad
+                .store_mut()
+                .get(&key)
+                .is_none()
+        );
+        assert_eq!(publication.due, None);
+    }
+
+    #[tokio::test]
+    async fn member_scope_change_retires_old_address_and_hint_before_new_publication() {
+        use libp2p::kad::store::RecordStore as _;
+
+        let (mut config, identity, _, _, _, response) =
+            code_pairing_runtime_fixture_at(None, current_unix_seconds_lossy() - 20);
+        config.network.member_records = response.payload.member_records;
+        let forwarder = Forwarder::from_config(&config).unwrap();
+        let mut node = signed_address_publication_test_node(&identity);
+        node.swarm
+            .add_external_address("/ip4/192.168.1.2/tcp/4001".parse().unwrap());
+        let start = Instant::now();
+        let metrics = RuntimeMetrics::default();
+        let mut maintenance = KademliaMaintenance::new(start);
+
+        for scope in [Some("old"), Some("current")] {
+            maintenance.reconcile_member_publications(
+                &mut node.swarm,
+                "lab",
+                scope,
+                true,
+                true,
+                &forwarder,
+                &metrics,
+                start,
+            );
+            drive_kademlia_address_publication(
+                true,
+                &mut node.swarm,
+                &mut maintenance,
+                "lab",
+                scope,
+                &identity,
+                start,
+            );
+            if scope == Some("old") {
+                continue;
+            }
+            let store = node.swarm.behaviour_mut().kad.store_mut();
+            let address_key = |tag| {
+                crate::runtime::p2p::kademlia_peer_addresses_key("lab", tag, node.local_peer_id)
+            };
+            let hint_key = |tag| crate::runtime::p2p::kademlia_membership_records_key("lab", tag);
+            assert!(store.get(&address_key(Some("old"))).is_none());
+            assert!(store.get(&hint_key(Some("old"))).is_none());
+            assert!(store.get(&address_key(scope)).is_some());
+            assert!(store.get(&hint_key(scope)).is_some());
+        }
+        assert_eq!(node.swarm.behaviour().kad.query_pool_usage().retained, 2);
+        maintenance.reconcile_member_publications(
+            &mut node.swarm,
+            "lab",
+            Some("current"),
+            false,
+            true,
+            &forwarder,
+            &metrics,
+            start,
+        );
+        assert_eq!(node.swarm.behaviour().kad.query_pool_usage().retained, 0);
+        assert_eq!(maintenance.member_publication_deadline(), None);
+    }
+
+    #[test]
+    fn pairing_provider_success_without_any_peer_is_not_delivery() {
+        let result = Ok(kad::AddProviderOk {
+            key: kad::RecordKey::new(&b"pairing"),
+        });
+        assert!(!provider_publication_reached_peer(
+            &result,
+            &kad::QueryStats::empty()
+        ));
+        assert_eq!(
+            provider_publication_failure_reason(&result),
+            "no_peers_reached"
+        );
+    }
+
+    #[test]
+    fn failed_member_publication_returns_to_lease_cadence_after_three_retries() {
+        let now = Instant::now();
+        for refresh in [
+            KADEMLIA_PEER_ADDRESS_RECORD_REFRESH,
+            KADEMLIA_MEMBER_PROVIDER_REFRESH,
+            KADEMLIA_MEMBERSHIP_HINT_REFRESH,
+        ] {
+            let mut backoff = Duration::ZERO;
+            for delay in [
+                KADEMLIA_MEMBER_PUBLICATION_RETRY,
+                KADEMLIA_MEMBER_PUBLICATION_RETRY * 2,
+                KADEMLIA_MEMBER_PUBLICATION_RETRY * 4,
+                refresh,
+                refresh,
+            ] {
+                assert_eq!(
+                    member_publication_retry_at(now, &mut backoff, refresh),
+                    now + delay,
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -38035,8 +38510,6 @@ mod tests {
         let metrics = RuntimeMetrics::default();
         let key = node.kademlia_rendezvous_key.clone().expect("kademlia key");
         let keys = vec![key.clone()];
-        let forwarder = Forwarder::from_config(&config_with_peer(&node.identity, peer_id()))
-            .expect("forwarder");
 
         let mut auto_relay = AutoRelayState::default();
         auto_relay.record_reachability(AutoNatReachability::Private);
@@ -38055,15 +38528,8 @@ mod tests {
         let mut started_tasks = Vec::new();
         for _ in 0..6 {
             let context = KademliaRefreshContext {
-                advertise_key: &key,
                 lookup_keys: &keys,
-                membership_record_advertise_key: node.kademlia_membership_records_key.as_ref(),
                 membership_record_lookup_keys: &[],
-                network_name: &node.network_name,
-                membership_tag: node.membership_tag.as_deref(),
-                forwarder: &forwarder,
-                identity: &node.identity,
-                advertise_provider: true,
                 auto_relay: &auto_relay,
                 public_discovery_backoff: &public_discovery_backoff,
                 routing_peer_count: 0,
@@ -38098,12 +38564,12 @@ mod tests {
         assert_eq!(started_tasks[0], "discover_relay");
 
         let snapshot = metrics.snapshot(crate::queue::QueueStats::default());
-        assert!((1..=2).contains(&snapshot.kademlia_provider_lookups));
-        assert!((1..=2).contains(&snapshot.kademlia_provider_advertisements));
+        assert!(snapshot.kademlia_provider_lookups > 0);
+        assert_eq!(snapshot.kademlia_provider_advertisements, 0);
         assert_eq!(snapshot.kademlia_provider_advertisement_failures, 0);
-        assert!((1..=2).contains(&snapshot.auto_relay_discovery_queries));
+        assert!(snapshot.auto_relay_discovery_queries > 0);
         assert_eq!(snapshot.kademlia_bootstrap_refreshes, 0);
-        assert_eq!(snapshot.kademlia_bootstrap_failures, 1);
+        assert!(snapshot.kademlia_bootstrap_failures > 0);
     }
 
     #[tokio::test]
@@ -38137,8 +38603,7 @@ mod tests {
         let metrics = RuntimeMetrics::default();
         let key = node.kademlia_rendezvous_key.clone().expect("kademlia key");
         let keys = vec![key.clone()];
-        let forwarder = Forwarder::from_config(&config_with_peer(&node.identity, peer_id()))
-            .expect("forwarder");
+
         let mut auto_relay = AutoRelayState::default();
         auto_relay.record_reachability(AutoNatReachability::Private);
         let public_discovery_backoff = PublicDiscoveryBackoff::default();
@@ -38147,15 +38612,8 @@ mod tests {
         let started = refresh_kademlia_rendezvous(
             &mut node.swarm,
             &KademliaRefreshContext {
-                advertise_key: &key,
                 lookup_keys: &keys,
-                membership_record_advertise_key: node.kademlia_membership_records_key.as_ref(),
                 membership_record_lookup_keys: &[],
-                network_name: &node.network_name,
-                membership_tag: node.membership_tag.as_deref(),
-                forwarder: &forwarder,
-                identity: &node.identity,
-                advertise_provider: true,
                 auto_relay: &auto_relay,
                 public_discovery_backoff: &public_discovery_backoff,
                 routing_peer_count: 0,
@@ -38205,8 +38663,7 @@ mod tests {
         let metrics = RuntimeMetrics::default();
         let key = node.kademlia_rendezvous_key.clone().expect("kademlia key");
         let keys = vec![key.clone()];
-        let forwarder = Forwarder::from_config(&config_with_peer(&node.identity, peer_id()))
-            .expect("forwarder");
+
         let auto_relay = AutoRelayState::new(AutoRelayConfig {
             max_candidates: 0,
             ..AutoRelayConfig::default()
@@ -38221,15 +38678,8 @@ mod tests {
         let started = refresh_kademlia_rendezvous(
             &mut node.swarm,
             &KademliaRefreshContext {
-                advertise_key: &key,
                 lookup_keys: &keys,
-                membership_record_advertise_key: node.kademlia_membership_records_key.as_ref(),
                 membership_record_lookup_keys: &[],
-                network_name: &node.network_name,
-                membership_tag: node.membership_tag.as_deref(),
-                forwarder: &forwarder,
-                identity: &node.identity,
-                advertise_provider: true,
                 auto_relay: &auto_relay,
                 public_discovery_backoff: &public_discovery_backoff,
                 routing_peer_count: 0,
@@ -38241,7 +38691,7 @@ mod tests {
         assert!(started.is_some());
 
         let snapshot = metrics.snapshot(crate::queue::QueueStats::default());
-        assert_eq!(snapshot.kademlia_provider_advertisements, 1);
+        assert_eq!(snapshot.kademlia_provider_advertisements, 0);
         assert_eq!(snapshot.kademlia_bootstrap_refreshes, 0);
         assert_eq!(snapshot.kademlia_bootstrap_failures, 0);
     }
@@ -38277,8 +38727,6 @@ mod tests {
         let metrics = RuntimeMetrics::default();
         let key = node.kademlia_rendezvous_key.clone().expect("kademlia key");
         let keys = vec![key.clone()];
-        let forwarder = Forwarder::from_config(&config_with_peer(&node.identity, peer_id()))
-            .expect("forwarder");
 
         assert!(!node.startup.kademlia.rendezvous_advertise_started);
         assert!(!node.startup.kademlia.rendezvous_lookup_started);
@@ -38293,15 +38741,8 @@ mod tests {
         let started = refresh_kademlia_rendezvous(
             &mut node.swarm,
             &KademliaRefreshContext {
-                advertise_key: &key,
                 lookup_keys: &keys,
-                membership_record_advertise_key: node.kademlia_membership_records_key.as_ref(),
                 membership_record_lookup_keys: &[],
-                network_name: &node.network_name,
-                membership_tag: node.membership_tag.as_deref(),
-                forwarder: &forwarder,
-                identity: &node.identity,
-                advertise_provider: false,
                 auto_relay: &auto_relay,
                 public_discovery_backoff: &public_discovery_backoff,
                 routing_peer_count: 0,
@@ -38367,25 +38808,20 @@ mod tests {
             ]
         );
 
-        let auto_relay = AutoRelayState::default();
-        let forwarder = Forwarder::from_config(&config_with_peer(&node.identity, peer_id()))
-            .expect("forwarder");
+        let auto_relay = AutoRelayState::new(AutoRelayConfig {
+            max_candidates: 0,
+            ..AutoRelayConfig::default()
+        });
+
         let public_discovery_backoff = PublicDiscoveryBackoff::default();
         let mut task_cursor = 0;
 
-        for _ in 0..6 {
+        for _ in &keys {
             let Some((query, _)) = refresh_kademlia_rendezvous(
                 &mut node.swarm,
                 &KademliaRefreshContext {
-                    advertise_key: &current_key,
                     lookup_keys: &keys,
-                    membership_record_advertise_key: node.kademlia_membership_records_key.as_ref(),
                     membership_record_lookup_keys: &[],
-                    network_name: &node.network_name,
-                    membership_tag: node.membership_tag.as_deref(),
-                    forwarder: &forwarder,
-                    identity: &node.identity,
-                    advertise_provider: true,
                     auto_relay: &auto_relay,
                     public_discovery_backoff: &public_discovery_backoff,
                     routing_peer_count: 0,
@@ -38403,7 +38839,7 @@ mod tests {
 
         let snapshot = metrics.snapshot(crate::queue::QueueStats::default());
         assert_eq!(snapshot.kademlia_provider_lookups, 3);
-        assert_eq!(snapshot.kademlia_provider_advertisements, 1);
+        assert_eq!(snapshot.kademlia_provider_advertisements, 0);
     }
 
     #[test]
@@ -55179,7 +55615,7 @@ mod tests {
             &[],
         );
 
-        assert!(withdrawal.changed());
+        assert!(withdrawal.udp_removed && withdrawal.quic_removed);
         assert!(capabilities.packet_endpoint_candidates.is_empty());
         assert!(
             capabilities

@@ -128,14 +128,34 @@ and negotiation retries off the shared probe tick without dropping either job.
 
 ### 11. Renew public directory records only while needed
 
-- [ ] Review Kademlia replication and republication separately from public
+- [x] Review Kademlia replication and republication separately from public
   lookups. For each record type, identify who owns it, who needs to find it, and when it expires.
-- [ ] For a still-needed local advertisement, schedule renewal before expiry.
+- [x] For a still-needed local advertisement, schedule renewal before expiry.
   Replace stale addresses when they change; do not renew obsolete records.
-- [ ] Cancel an invitation's renewal as soon as pairing closes or expires.
+- [x] Cancel an invitation's renewal as soon as pairing closes or expires.
   Do not assume that stopping local publication deletes copies already cached by other peers.
-- [ ] Verify that a member with no application traffic can still be found by a
+- [x] Verify that a member with no application traffic can still be found by a
   fresh lookup across a renewal, and that a closed invitation is never republished.
+
+Native renewal owners:
+
+| Record | Renew while | Deadline |
+| --- | --- | --- |
+| Signed address on a private DHT | The member has at least one eligible address in the current scope. | Re-sign after 15 minutes. The signed record expires after 30 minutes. |
+| Public member provider | Publication is enabled and the member advertises a usable address or relay entrance. | Renew after 12 hours. Address changes replace the local advertisement sooner. |
+| Membership hint | Publication is enabled and the current scope has records to advertise. | Renew after 22 hours. A changed bundle replaces the previous one. |
+| Pairing provider (v1 and v2) | The invitation is open. | Allow two early refreshes while routes settle, then refresh every 30 seconds until closure. |
+
+An explicitly configured private DHT server still replicates records for other
+peers. Client renewal and lookup scheduling are separate. A remote cache may
+retain a withdrawn record until its own expiry.
+
+The [native renewal tests](../../src/runtime/runner/record_renewal_live_tests.rs)
+use real loopback DHT exchanges and simulated renewal times. A fresh reader
+finds the replacement signed address and renewed public provider.
+
+Cancel and expiry both withdraw the two invitation keys. This is not
+public-network or device qualification.
 
 ### 12. Wake the browser foreground loop on events
 

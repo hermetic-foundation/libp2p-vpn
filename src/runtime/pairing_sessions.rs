@@ -48,7 +48,8 @@ const PERSISTED_PAIRING_STATE_VERSION: u8 = 1;
 const CODE_PAIRING_RETRY_BASE: Duration = Duration::from_secs(1);
 const CODE_PAIRING_RETRY_MAX: Duration = Duration::from_secs(30);
 const CODE_PAIRING_RETRY_JITTER_MAX_MILLIS: u64 = 1_000;
-const MAX_CODE_PAIRING_PROVIDER_ATTEMPTS: u16 = 128;
+const MAX_RECORDED_CODE_PAIRING_PROVIDER_ATTEMPTS: u16 = 128;
+const CODE_PAIRING_PROVIDER_REFRESH: Duration = Duration::from_secs(30);
 
 mod checkpoint_retirement;
 
@@ -247,18 +248,23 @@ struct OpenOperation {
     opened_at: Instant,
     expires_at_unix_seconds: u64,
     expires_in_seconds: u64,
-    provider_attempts: u16,
-    provider_query: Option<kad::QueryId>,
-    next_provider_attempt_at: Option<Instant>,
-    provider_advertised: bool,
-    v2_provider_attempts: u16,
-    v2_provider_query: Option<kad::QueryId>,
-    v2_next_provider_attempt_at: Option<Instant>,
-    v2_provider_advertised: bool,
+    provider_expires_at: Instant,
+    provider: OpenProviderPublication,
+    v2_provider: OpenProviderPublication,
     inbound_handshakes: u16,
     selected_transport: Option<PairingTransport>,
     completed: Option<PairingResponse>,
     terminal: Option<TerminalStatus>,
+}
+
+#[derive(Default)]
+struct OpenProviderPublication {
+    attempts: u16,
+    query: Option<kad::QueryId>,
+    next_attempt_at: Option<Instant>,
+    registered: bool,
+    consecutive_failures: u16,
+    startup_refreshes: u8,
 }
 
 struct JoinOperation {
@@ -594,14 +600,9 @@ impl CodePairingSessions {
             opened_at: now,
             expires_at_unix_seconds,
             expires_in_seconds,
-            provider_attempts: 0,
-            provider_query: None,
-            next_provider_attempt_at: None,
-            provider_advertised: false,
-            v2_provider_attempts: 0,
-            v2_provider_query: None,
-            v2_next_provider_attempt_at: None,
-            v2_provider_advertised: false,
+            provider_expires_at: now + Duration::from_secs(expires_in_seconds + 1),
+            provider: OpenProviderPublication::default(),
+            v2_provider: OpenProviderPublication::default(),
             inbound_handshakes: 0,
             selected_transport: None,
             completed: None,
@@ -813,8 +814,9 @@ impl CodePairingSessions {
                 lan_candidates,
                 handshake_attempts: operation.inbound_handshakes,
                 public_provider_attempts: operation
-                    .provider_attempts
-                    .saturating_add(operation.v2_provider_attempts),
+                    .provider
+                    .attempts
+                    .saturating_add(operation.v2_provider.attempts),
                 selected_transport: operation.selected_transport,
                 ..PairingSessionDiagnostics::default()
             });
@@ -966,21 +968,9 @@ impl CodePairingSessions {
             .ok_or(CodePairingSessionError::NotFound)?;
         operation.code.take();
         operation.completed = Some(response);
-        let stop_providing_locator = (operation.provider_advertised
-            || operation.provider_query.is_some())
-        .then(|| operation.locator.clone());
-        let stop_providing_v2_locator = (operation.v2_provider_advertised
-            || operation.v2_provider_query.is_some())
-        .then(|| operation.v2_locator.clone());
-        operation.provider_query = None;
-        operation.provider_advertised = false;
-        operation.v2_provider_query = None;
-        operation.v2_provider_advertised = false;
+        let actions = operation.withdraw_providers();
         self.clear_transient_handshakes(operation_id);
-        Ok(PairingExpiryActions {
-            stop_providing_locator,
-            stop_providing_v2_locator,
-        })
+        Ok(actions)
     }
 
     pub fn response_for_existing_submission(
@@ -1165,32 +1155,12 @@ impl CodePairingSessions {
             .open
             .as_mut()
             .expect("operation was validated immediately above");
-        let stop_providing_locator = if operation.completed.is_none()
-            && (operation.provider_advertised || operation.provider_query.is_some())
-        {
-            Some(operation.locator.clone())
-        } else {
-            None
-        };
-        let stop_providing_v2_locator = if operation.completed.is_none()
-            && (operation.v2_provider_advertised || operation.v2_provider_query.is_some())
-        {
-            Some(operation.v2_locator.clone())
-        } else {
-            None
-        };
+        let actions = operation.withdraw_providers();
         operation.code.take();
         operation.completed = Some(enrollment.response.clone());
         operation.terminal = None;
-        operation.provider_query = None;
-        operation.provider_advertised = false;
-        operation.v2_provider_query = None;
-        operation.v2_provider_advertised = false;
         self.clear_transient_handshakes(&enrollment.operation_id);
-        Ok(PairingExpiryActions {
-            stop_providing_locator,
-            stop_providing_v2_locator,
-        })
+        Ok(actions)
     }
 
     fn validate_prepared_join_recovery(
@@ -1877,7 +1847,7 @@ impl CodePairingSessions {
         let resumed_at = now.checked_sub(CODE_PAIRING_LAN_GRACE).unwrap_or(now);
         let open = persisted
             .open
-            .map(|open| open.into_runtime(expected_network_name, now_unix_seconds, resumed_at))
+            .map(|open| open.into_runtime(expected_network_name, now_unix_seconds, now, resumed_at))
             .transpose()?;
         let join = persisted
             .join
@@ -1983,7 +1953,8 @@ impl CodePairingSessions {
         if self.open.as_ref().is_some_and(|operation| {
             operation.terminal.is_none()
                 && operation.completed.is_none()
-                && now_unix_seconds >= self.open_expiry_at(operation)
+                && (now_unix_seconds >= self.open_expiry_at(operation)
+                    || now >= operation.provider_expires_at)
         }) {
             if let Some(ticket) = self.inbound_ticket.as_mut() {
                 ticket.outcome =
@@ -2018,21 +1989,18 @@ impl CodePairingSessions {
         };
         if let Some(open) = self.active_open() {
             consider(wall_at(self.open_expiry_at(open)));
+            consider(Some(open.provider_expires_at));
             let grace = open.opened_at + CODE_PAIRING_LAN_GRACE;
-            if kademlia
-                && open.provider_query.is_none()
-                && open.provider_attempts < MAX_CODE_PAIRING_PROVIDER_ATTEMPTS
+            for publication in kademlia
+                .then_some(&open.provider)
+                .into_iter()
+                .chain([&open.v2_provider])
             {
-                consider(Some(
-                    open.next_provider_attempt_at.unwrap_or(grace).max(grace),
-                ));
-            }
-            if open.v2_provider_query.is_none()
-                && open.v2_provider_attempts < MAX_CODE_PAIRING_PROVIDER_ATTEMPTS
-            {
-                consider(Some(
-                    open.v2_next_provider_attempt_at.unwrap_or(grace).max(grace),
-                ));
+                if publication.query.is_none() {
+                    consider(Some(
+                        publication.next_attempt_at.unwrap_or(grace).max(grace),
+                    ));
+                }
             }
         }
         let join = self.active_join();
@@ -2201,13 +2169,8 @@ impl CodePairingSessions {
     #[must_use]
     pub fn should_start_open_provider(&self, now: Instant) -> Option<&str> {
         let operation = self.active_open()?;
-        let due = operation.provider_query.is_none()
-            && operation.provider_attempts < MAX_CODE_PAIRING_PROVIDER_ATTEMPTS
-            && now.saturating_duration_since(operation.opened_at) >= CODE_PAIRING_LAN_GRACE
-            && operation
-                .next_provider_attempt_at
-                .is_none_or(|next_attempt| now >= next_attempt);
-        due.then_some(operation.locator.as_str())
+        (operation.can_publish(now) && operation.provider.is_due(now))
+            .then_some(operation.locator.as_str())
     }
 
     pub fn mark_open_provider_started(
@@ -2218,32 +2181,21 @@ impl CodePairingSessions {
     ) {
         if let Some(operation) = self.open.as_mut()
             && operation.locator == locator
-            && operation.terminal.is_none()
-            && operation.completed.is_none()
+            && operation.can_publish(now)
         {
-            operation.provider_attempts = operation.provider_attempts.saturating_add(1);
-            operation.provider_query = Some(query_id);
-            operation.next_provider_attempt_at = Some(
-                now + code_pairing_retry_delay(
-                    operation.id.as_bytes(),
-                    operation.provider_attempts,
-                ),
-            );
+            operation.provider.start(query_id);
         }
     }
 
     pub fn defer_open_provider_start(&mut self, locator: &str, now: Instant) {
         if let Some(operation) = self.open.as_mut()
             && operation.locator == locator
-            && operation.terminal.is_none()
-            && operation.completed.is_none()
-            && operation.provider_query.is_none()
+            && operation.can_publish(now)
+            && operation.provider.is_due(now)
         {
-            operation.next_provider_attempt_at = Some(
-                now + code_pairing_retry_delay(
-                    operation.id.as_bytes(),
-                    operation.provider_attempts,
-                ),
+            operation.provider.schedule(
+                now + code_pairing_retry_delay(operation.id.as_bytes(), 1),
+                operation.provider_expires_at,
             );
         }
     }
@@ -2251,17 +2203,13 @@ impl CodePairingSessions {
     pub fn mark_open_provider_start_failed(&mut self, locator: &str, now: Instant) {
         if let Some(operation) = self.open.as_mut()
             && operation.locator == locator
-            && operation.terminal.is_none()
-            && operation.completed.is_none()
+            && operation.can_publish(now)
+            && operation.provider.is_due(now)
         {
-            operation.provider_attempts = operation.provider_attempts.saturating_add(1);
-            operation.provider_query = None;
-            operation.next_provider_attempt_at = Some(
-                now + code_pairing_retry_delay(
-                    operation.id.as_bytes(),
-                    operation.provider_attempts,
-                ),
-            );
+            operation.provider.record_attempt();
+            operation
+                .provider
+                .retry(operation.id.as_bytes(), now, operation.provider_expires_at);
         }
     }
 
@@ -2271,38 +2219,23 @@ impl CodePairingSessions {
         succeeded: bool,
         now: Instant,
     ) -> bool {
-        if let Some(operation) = self
-            .open
-            .as_mut()
-            .filter(|operation| operation.terminal.is_none() && operation.completed.is_none())
-            && operation.provider_query == Some(query_id)
-        {
-            operation.provider_query = None;
-            if succeeded {
-                operation.provider_advertised = true;
-            } else {
-                operation.next_provider_attempt_at = Some(
-                    now + code_pairing_retry_delay(
-                        operation.id.as_bytes(),
-                        operation.provider_attempts,
-                    ),
-                );
-            }
-            return true;
-        }
-        false
+        self.open.as_mut().is_some_and(|operation| {
+            operation.can_publish(now)
+                && operation.provider.finish(
+                    query_id,
+                    succeeded,
+                    operation.id.as_bytes(),
+                    now,
+                    operation.provider_expires_at,
+                )
+        })
     }
 
     #[must_use]
     pub fn should_start_open_provider_v2(&self, now: Instant) -> Option<&str> {
         let operation = self.active_open()?;
-        let due = operation.v2_provider_query.is_none()
-            && operation.v2_provider_attempts < MAX_CODE_PAIRING_PROVIDER_ATTEMPTS
-            && now.saturating_duration_since(operation.opened_at) >= CODE_PAIRING_LAN_GRACE
-            && operation
-                .v2_next_provider_attempt_at
-                .is_none_or(|next_attempt| now >= next_attempt);
-        due.then_some(operation.v2_locator.as_str())
+        (operation.can_publish(now) && operation.v2_provider.is_due(now))
+            .then_some(operation.v2_locator.as_str())
     }
 
     pub fn mark_open_provider_v2_started(
@@ -2313,32 +2246,21 @@ impl CodePairingSessions {
     ) {
         if let Some(operation) = self.open.as_mut()
             && operation.v2_locator == locator
-            && operation.terminal.is_none()
-            && operation.completed.is_none()
+            && operation.can_publish(now)
         {
-            operation.v2_provider_attempts = operation.v2_provider_attempts.saturating_add(1);
-            operation.v2_provider_query = Some(query_id);
-            operation.v2_next_provider_attempt_at = Some(
-                now + code_pairing_retry_delay(
-                    operation.v2_locator.as_bytes(),
-                    operation.v2_provider_attempts,
-                ),
-            );
+            operation.v2_provider.start(query_id);
         }
     }
 
     pub fn defer_open_provider_v2_start(&mut self, locator: &str, now: Instant) {
         if let Some(operation) = self.open.as_mut()
             && operation.v2_locator == locator
-            && operation.terminal.is_none()
-            && operation.completed.is_none()
-            && operation.v2_provider_query.is_none()
+            && operation.can_publish(now)
+            && operation.v2_provider.is_due(now)
         {
-            operation.v2_next_provider_attempt_at = Some(
-                now + code_pairing_retry_delay(
-                    operation.v2_locator.as_bytes(),
-                    operation.v2_provider_attempts,
-                ),
+            operation.v2_provider.schedule(
+                now + code_pairing_retry_delay(operation.v2_locator.as_bytes(), 1),
+                operation.provider_expires_at,
             );
         }
     }
@@ -2346,16 +2268,14 @@ impl CodePairingSessions {
     pub fn mark_open_provider_v2_start_failed(&mut self, locator: &str, now: Instant) {
         if let Some(operation) = self.open.as_mut()
             && operation.v2_locator == locator
-            && operation.terminal.is_none()
-            && operation.completed.is_none()
+            && operation.can_publish(now)
+            && operation.v2_provider.is_due(now)
         {
-            operation.v2_provider_attempts = operation.v2_provider_attempts.saturating_add(1);
-            operation.v2_provider_query = None;
-            operation.v2_next_provider_attempt_at = Some(
-                now + code_pairing_retry_delay(
-                    operation.v2_locator.as_bytes(),
-                    operation.v2_provider_attempts,
-                ),
+            operation.v2_provider.record_attempt();
+            operation.v2_provider.retry(
+                operation.v2_locator.as_bytes(),
+                now,
+                operation.provider_expires_at,
             );
         }
     }
@@ -2366,26 +2286,16 @@ impl CodePairingSessions {
         succeeded: bool,
         now: Instant,
     ) -> bool {
-        if let Some(operation) = self
-            .open
-            .as_mut()
-            .filter(|operation| operation.terminal.is_none() && operation.completed.is_none())
-            && operation.v2_provider_query == Some(query_id)
-        {
-            operation.v2_provider_query = None;
-            if succeeded {
-                operation.v2_provider_advertised = true;
-            } else {
-                operation.v2_next_provider_attempt_at = Some(
-                    now + code_pairing_retry_delay(
-                        operation.v2_locator.as_bytes(),
-                        operation.v2_provider_attempts,
-                    ),
-                );
-            }
-            return true;
-        }
-        false
+        self.open.as_mut().is_some_and(|operation| {
+            operation.can_publish(now)
+                && operation.v2_provider.finish(
+                    query_id,
+                    succeeded,
+                    operation.v2_locator.as_bytes(),
+                    now,
+                    operation.provider_expires_at,
+                )
+        })
     }
 
     #[must_use]
@@ -3186,21 +3096,9 @@ impl CodePairingSessions {
         let operation_id = operation.id.clone();
         operation.code.take();
         operation.terminal = Some(terminal);
-        let stop_providing_locator = (operation.provider_advertised
-            || operation.provider_query.is_some())
-        .then(|| operation.locator.clone());
-        let stop_providing_v2_locator = (operation.v2_provider_advertised
-            || operation.v2_provider_query.is_some())
-        .then(|| operation.v2_locator.clone());
-        operation.provider_query = None;
-        operation.provider_advertised = false;
-        operation.v2_provider_query = None;
-        operation.v2_provider_advertised = false;
+        let actions = operation.withdraw_providers();
         self.clear_transient_handshakes(&operation_id);
-        PairingExpiryActions {
-            stop_providing_locator,
-            stop_providing_v2_locator,
-        }
+        actions
     }
 
     fn deactivate_join(&mut self, terminal: TerminalStatus) {
@@ -3323,12 +3221,94 @@ impl CodePairingSessions {
 }
 
 impl OpenOperation {
+    fn can_publish(&self, now: Instant) -> bool {
+        self.terminal.is_none()
+            && self.completed.is_none()
+            && now < self.provider_expires_at
+            && now.saturating_duration_since(self.opened_at) >= CODE_PAIRING_LAN_GRACE
+    }
+
+    fn withdraw_providers(&mut self) -> PairingExpiryActions {
+        PairingExpiryActions {
+            stop_providing_locator: self.provider.withdraw().then(|| self.locator.clone()),
+            stop_providing_v2_locator: self.v2_provider.withdraw().then(|| self.v2_locator.clone()),
+        }
+    }
+
     fn discovery_stage(&self) -> PairingDiscoveryStage {
-        if self.provider_attempts > 0 || self.v2_provider_attempts > 0 {
+        if self.provider.attempts > 0 || self.v2_provider.attempts > 0 {
             PairingDiscoveryStage::Public
         } else {
             PairingDiscoveryStage::Lan
         }
+    }
+}
+
+impl OpenProviderPublication {
+    fn is_due(&self, now: Instant) -> bool {
+        self.query.is_none() && self.next_attempt_at.is_none_or(|deadline| now >= deadline)
+    }
+
+    fn record_attempt(&mut self) {
+        // Persisted diagnostics are capped, but must not stop an active invitation's renewal.
+        self.attempts = (self.attempts + 1).min(MAX_RECORDED_CODE_PAIRING_PROVIDER_ATTEMPTS);
+    }
+
+    fn start(&mut self, query: kad::QueryId) {
+        if self.query.is_none() {
+            self.record_attempt();
+            self.query = Some(query);
+            self.next_attempt_at = None;
+            // Kademlia stores the local provider before it sends the announcement.
+            self.registered = true;
+        }
+    }
+
+    fn schedule(&mut self, deadline: Instant, expires_at: Instant) {
+        self.next_attempt_at = Some(deadline.min(expires_at));
+    }
+
+    fn retry(&mut self, seed: &[u8], now: Instant, expires_at: Instant) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.schedule(
+            now + code_pairing_retry_delay(seed, self.consecutive_failures),
+            expires_at,
+        );
+    }
+
+    fn finish(
+        &mut self,
+        query: kad::QueryId,
+        succeeded: bool,
+        seed: &[u8],
+        now: Instant,
+        expires_at: Instant,
+    ) -> bool {
+        if self.query != Some(query) {
+            return false;
+        }
+        self.query = None;
+        if succeeded {
+            self.consecutive_failures = 0;
+            // Early successes can precede bootstrap convergence or a usable relay reservation.
+            // Periodic refresh then tracks DHT topology and the current published addresses.
+            let delay = match self.startup_refreshes {
+                0 => Duration::from_secs(2),
+                1 => Duration::from_secs(4),
+                _ => CODE_PAIRING_PROVIDER_REFRESH,
+            };
+            self.startup_refreshes = (self.startup_refreshes + 1).min(2);
+            self.schedule(now + delay, expires_at);
+        } else {
+            self.retry(seed, now, expires_at);
+        }
+        true
+    }
+
+    fn withdraw(&mut self) -> bool {
+        self.query = None;
+        self.next_attempt_at = None;
+        std::mem::take(&mut self.registered)
     }
 }
 
@@ -3909,8 +3889,8 @@ impl PersistedOpenOperation {
             v2_locator: (!operation.v2_locator.is_empty()).then(|| operation.v2_locator.clone()),
             expires_at_unix_seconds: operation.expires_at_unix_seconds,
             expires_in_seconds: operation.expires_in_seconds,
-            provider_attempts: operation.provider_attempts,
-            v2_provider_attempts: operation.v2_provider_attempts,
+            provider_attempts: operation.provider.attempts,
+            v2_provider_attempts: operation.v2_provider.attempts,
             inbound_handshakes: operation.inbound_handshakes,
             selected_transport: operation.selected_transport,
             completed: operation.completed.clone(),
@@ -3922,12 +3902,13 @@ impl PersistedOpenOperation {
         self,
         network_name: &str,
         now_unix_seconds: u64,
+        now: Instant,
         resumed_at: Instant,
     ) -> Result<OpenOperation, CodePairingSessionError> {
         validate_pairing_operation_id(&self.id)?;
         validate_expiry(self.expires_in_seconds)?;
-        if self.provider_attempts > MAX_CODE_PAIRING_PROVIDER_ATTEMPTS
-            || self.v2_provider_attempts > MAX_CODE_PAIRING_PROVIDER_ATTEMPTS
+        if self.provider_attempts > MAX_RECORDED_CODE_PAIRING_PROVIDER_ATTEMPTS
+            || self.v2_provider_attempts > MAX_RECORDED_CODE_PAIRING_PROVIDER_ATTEMPTS
         {
             return Err(CodePairingSessionError::InvalidPersistedState(
                 "inviter operation has too many provider attempts".to_owned(),
@@ -3953,6 +3934,11 @@ impl PersistedOpenOperation {
             ));
         }
         let v2_locator = self.v2_locator.or(derived_v2_locator).unwrap_or_default();
+        // Unix-second expiry is inclusive. A restart must not renew the invite lifetime.
+        let remaining_seconds = self
+            .expires_at_unix_seconds
+            .saturating_sub(now_unix_seconds)
+            .min(self.expires_in_seconds);
         let mut operation = OpenOperation {
             id: self.id,
             code,
@@ -3961,14 +3947,15 @@ impl PersistedOpenOperation {
             opened_at: resumed_at,
             expires_at_unix_seconds: self.expires_at_unix_seconds,
             expires_in_seconds: self.expires_in_seconds,
-            provider_attempts: self.provider_attempts,
-            provider_query: None,
-            next_provider_attempt_at: None,
-            provider_advertised: false,
-            v2_provider_attempts: self.v2_provider_attempts,
-            v2_provider_query: None,
-            v2_next_provider_attempt_at: None,
-            v2_provider_advertised: false,
+            provider_expires_at: now + Duration::from_secs(remaining_seconds + 1),
+            provider: OpenProviderPublication {
+                attempts: self.provider_attempts,
+                ..OpenProviderPublication::default()
+            },
+            v2_provider: OpenProviderPublication {
+                attempts: self.v2_provider_attempts,
+                ..OpenProviderPublication::default()
+            },
             inbound_handshakes: self.inbound_handshakes,
             selected_transport: self.selected_transport,
             completed: self.completed,
@@ -5400,32 +5387,53 @@ mod tests {
     }
 
     #[test]
-    fn successful_provider_publication_repeats_after_backoff() {
+    fn successful_provider_publications_refresh_on_startup_then_at_steady_cadence() {
         let mut sessions = CodePairingSessions::new();
         let now = Instant::now();
-        sessions
-            .open("runners", 600, 1_000, now)
-            .expect("open pairing");
-        let first_attempt = now + CODE_PAIRING_LAN_GRACE;
-        let locator = sessions
-            .should_start_open_provider(first_attempt)
-            .expect("provider locator")
-            .to_owned();
+        sessions.open("runners", 600, 1_000, now).expect("open");
+        let mut due = now + CODE_PAIRING_LAN_GRACE;
         let local_peer = peer(8);
         let mut kademlia =
             kad::Behaviour::new(local_peer, kad::store::MemoryStore::new(local_peer));
-        let query_id = kademlia
-            .start_providing(kad::RecordKey::new(&locator))
-            .expect("provider query");
-        sessions.mark_open_provider_started(&locator, query_id, first_attempt);
 
-        assert!(sessions.finish_open_provider(query_id, true, first_attempt));
-        assert_eq!(sessions.should_start_open_provider(first_attempt), None);
+        for refresh_after in [2, 4, 30, 30] {
+            let v1 = sessions.should_start_open_provider(due).unwrap().to_owned();
+            let v2 = sessions
+                .should_start_open_provider_v2(due)
+                .unwrap()
+                .to_owned();
+            let v1_query = kademlia.start_providing(kad::RecordKey::new(&v1)).unwrap();
+            let v2_query = kademlia.start_providing(kad::RecordKey::new(&v2)).unwrap();
+            sessions.mark_open_provider_started(&v1, v1_query, due);
+            sessions.mark_open_provider_v2_started(&v2, v2_query, due);
+            let completed_at = due + Duration::from_secs(1);
+            assert!(!sessions.finish_open_provider(v2_query, true, completed_at));
+            assert!(!sessions.finish_open_provider_v2(v1_query, true, completed_at));
+            assert!(sessions.finish_open_provider(v1_query, true, completed_at));
+            assert!(sessions.finish_open_provider_v2(v2_query, true, completed_at));
+
+            due = completed_at + Duration::from_secs(refresh_after);
+            let before_due = due - Duration::from_millis(1);
+            assert_eq!(sessions.should_start_open_provider(before_due), None);
+            assert_eq!(sessions.should_start_open_provider_v2(before_due), None);
+        }
+        let v1 = sessions.should_start_open_provider(due).unwrap().to_owned();
+        let v2 = sessions
+            .should_start_open_provider_v2(due)
+            .unwrap()
+            .to_owned();
+        sessions.mark_open_provider_start_failed(&v1, due);
+        sessions.mark_open_provider_v2_start_failed(&v2, due);
+        assert_eq!(sessions.should_start_open_provider(due), None);
+        assert_eq!(sessions.should_start_open_provider_v2(due), None);
+        let retry_bound = due + Duration::from_secs(2);
         assert_eq!(
-            sessions.should_start_open_provider(
-                first_attempt + CODE_PAIRING_RETRY_MAX + Duration::from_secs(1)
-            ),
-            Some(locator.as_str())
+            sessions.should_start_open_provider(retry_bound),
+            Some(v1.as_str())
+        );
+        assert_eq!(
+            sessions.should_start_open_provider_v2(retry_bound),
+            Some(v2.as_str())
         );
     }
 
@@ -5680,7 +5688,7 @@ mod tests {
         let now = Instant::now();
         sessions.open("runners", 600, 1_000, now).unwrap();
         let mut tick = now + CODE_PAIRING_LAN_GRACE;
-        for _ in 0..=MAX_CODE_PAIRING_PROVIDER_ATTEMPTS {
+        for _ in 0..=MAX_RECORDED_CODE_PAIRING_PROVIDER_ATTEMPTS {
             let locator = sessions
                 .should_start_open_provider(tick)
                 .unwrap()
@@ -5694,14 +5702,15 @@ mod tests {
             assert!(sessions.should_start_open_provider(tick).is_none());
             assert!(sessions.should_start_open_provider_v2(tick).is_none());
             let operation = sessions.open.as_ref().unwrap();
-            assert_eq!(operation.provider_attempts, 0);
-            assert_eq!(operation.v2_provider_attempts, 0);
-            assert!(operation.provider_query.is_none());
-            assert!(operation.v2_provider_query.is_none());
+            assert_eq!(operation.provider.attempts, 0);
+            assert_eq!(operation.v2_provider.attempts, 0);
+            assert!(operation.provider.query.is_none());
+            assert!(operation.v2_provider.query.is_none());
             tick = operation
-                .next_provider_attempt_at
+                .provider
+                .next_attempt_at
                 .unwrap()
-                .max(operation.v2_next_provider_attempt_at.unwrap());
+                .max(operation.v2_provider.next_attempt_at.unwrap());
         }
         assert!(tick < now + Duration::from_secs(600));
         assert!(sessions.should_start_open_provider(tick).is_some());
@@ -5725,7 +5734,7 @@ mod tests {
         let query_id = kademlia
             .start_providing(kad::RecordKey::new(&locator))
             .expect("query");
-        sessions.mark_open_provider_started(&locator, query_id, now);
+        sessions.mark_open_provider_started(&locator, query_id, now + CODE_PAIRING_LAN_GRACE);
 
         let actions = sessions.expire(1_011, now + Duration::from_secs(11));
 
@@ -5736,6 +5745,99 @@ mod tests {
         assert_eq!(
             sessions.open_status(&started.operation_id).expect("status"),
             PairingOpenStatus::Expired
+        );
+    }
+
+    #[test]
+    fn closing_open_session_withdraws_both_namespaces_even_after_failed_delivery() {
+        use kad::store::RecordStore;
+
+        for cancel in [false, true] {
+            let mut sessions = CodePairingSessions::new();
+            let now = Instant::now();
+            let started = sessions.open("runners", 10, 1_000, now).unwrap();
+            let attempt_at = now + CODE_PAIRING_LAN_GRACE;
+            let v1 = sessions
+                .should_start_open_provider(attempt_at)
+                .unwrap()
+                .to_owned();
+            let v2 = sessions
+                .should_start_open_provider_v2(attempt_at)
+                .unwrap()
+                .to_owned();
+            let local_peer = peer(8);
+            let mut kademlia =
+                kad::Behaviour::new(local_peer, kad::store::MemoryStore::new(local_peer));
+            let v1_key = kad::RecordKey::new(&v1);
+            let v2_key = kad::RecordKey::new(&v2);
+            let v1_query = kademlia.start_providing(v1_key.clone()).unwrap();
+            let v2_query = kademlia.start_providing(v2_key.clone()).unwrap();
+            sessions.mark_open_provider_started(&v1, v1_query, attempt_at);
+            sessions.mark_open_provider_v2_started(&v2, v2_query, attempt_at);
+            assert!(sessions.finish_open_provider(v1_query, false, attempt_at));
+
+            let expired_at = now + Duration::from_secs(11);
+            let actions = if cancel {
+                sessions.cancel(&started.operation_id).unwrap()
+            } else {
+                assert_eq!(sessions.should_start_open_provider(expired_at), None);
+                assert_eq!(sessions.should_start_open_provider_v2(expired_at), None);
+                assert!(!sessions.finish_open_provider_v2(v2_query, true, expired_at));
+                sessions.expire(1_011, expired_at)
+            };
+            assert_eq!(actions.stop_providing_locator.as_deref(), Some(v1.as_str()));
+            assert_eq!(
+                actions.stop_providing_v2_locator.as_deref(),
+                Some(v2.as_str())
+            );
+            for key in [&v1_key, &v2_key] {
+                assert!(!kademlia.store_mut().providers(key).is_empty());
+                kademlia.stop_providing(key);
+                assert!(kademlia.store_mut().providers(key).is_empty());
+            }
+            assert!(!sessions.finish_open_provider(v1_query, true, attempt_at));
+            assert!(!sessions.finish_open_provider_v2(v2_query, true, attempt_at));
+            let next_tick = if cancel {
+                attempt_at + Duration::from_secs(2)
+            } else {
+                expired_at
+            };
+            assert_eq!(sessions.should_start_open_provider(next_tick), None);
+            assert_eq!(sessions.should_start_open_provider_v2(next_tick), None);
+        }
+    }
+
+    #[test]
+    fn restored_invite_resumes_publication_for_only_its_remaining_lifetime() {
+        let mut sessions = CodePairingSessions::new();
+        let now = Instant::now();
+        sessions.open("runners", 600, 1_000, now).unwrap();
+
+        let restored_at = now + Duration::from_secs(598);
+        let mut restored = CodePairingSessions::restore_persisted(
+            &sessions.encode_persisted("runners").unwrap(),
+            "runners",
+            1_598,
+            restored_at,
+        )
+        .unwrap();
+        let last_valid_second = restored_at + Duration::from_secs(2);
+        let expired_at = restored_at + Duration::from_secs(3);
+        assert!(
+            restored
+                .should_start_open_provider(last_valid_second)
+                .is_some()
+        );
+        assert!(
+            restored
+                .should_start_open_provider_v2(last_valid_second)
+                .is_some()
+        );
+        assert_eq!(restored.should_start_open_provider(expired_at), None);
+        assert_eq!(restored.should_start_open_provider_v2(expired_at), None);
+        assert_eq!(
+            restored.expire(1_601, expired_at),
+            PairingExpiryActions::default()
         );
     }
 

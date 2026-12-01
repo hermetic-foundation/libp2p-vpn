@@ -432,16 +432,16 @@ pub(crate) fn build_node_with_startup_members(
             move |keypair: &Keypair| -> Result<Behaviour, Box<dyn Error + Send + Sync>> {
                 let local_peer_id = keypair.public().to_peer_id();
                 let store = kad::store::MemoryStore::new(local_peer_id);
-                let kad_config = controlled_kademlia_config(kademlia_protocol);
+                let kademlia_server = behaviour_discovery.kademlia
+                    && behaviour_discovery.kademlia_protocol != PUBLIC_IPFS_KADEMLIA_PROTOCOL;
+                let kad_config = runtime_kademlia_config(kademlia_protocol, kademlia_server);
                 let mut kad = kad::Behaviour::with_config(local_peer_id, store, kad_config);
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 if public_pairing_uses_primary_kad {
                     kad.set_outbound_discovery_policy(std::sync::Arc::clone(&physical_routes)
                         as std::sync::Arc<dyn kad::OutboundDiscoveryPolicy>);
                 }
-                if behaviour_discovery.kademlia
-                    && behaviour_discovery.kademlia_protocol != PUBLIC_IPFS_KADEMLIA_PROTOCOL
-                {
+                if kademlia_server {
                     kad.set_mode(Some(kad::Mode::Server));
                 } else {
                     kad.set_mode(Some(kad::Mode::Client));
@@ -458,9 +458,10 @@ pub(crate) fn build_node_with_startup_members(
                     None
                 } else {
                     let store = kad::store::MemoryStore::new(local_peer_id);
-                    let config = controlled_kademlia_config(StreamProtocol::new(
-                        PUBLIC_IPFS_KADEMLIA_PROTOCOL,
-                    ));
+                    let config = runtime_kademlia_config(
+                        StreamProtocol::new(PUBLIC_IPFS_KADEMLIA_PROTOCOL),
+                        false,
+                    );
                     let mut behaviour = kad::Behaviour::with_config(local_peer_id, store, config);
                     behaviour.set_mode(Some(kad::Mode::Client));
                     Some(behaviour)
@@ -732,6 +733,19 @@ fn relay_peer_address_from_reservation(reservation: &Multiaddr) -> Option<(PeerI
     }
 
     relay_peer.map(|peer| (peer, relay_address))
+}
+
+pub(super) fn runtime_kademlia_config(protocol: StreamProtocol, server: bool) -> kad::Config {
+    let mut config = controlled_kademlia_config(protocol);
+    // The runner owns renewal of its own records. A private DHT server still
+    // replicates foreign records to preserve the directory service it provides.
+    config
+        .set_publication_interval(None)
+        .set_provider_publication_interval(None);
+    if !server {
+        config.set_replication_interval(None);
+    }
+    config
 }
 
 pub(super) fn controlled_kademlia_config(protocol: StreamProtocol) -> kad::Config {
@@ -1163,7 +1177,7 @@ mod tests {
                 .kad
                 .background_job_usage()
                 .bounded_jobs,
-            2
+            0
         );
         assert!(!node.swarm.behaviour().mdns.is_enabled());
         assert!(!node.swarm.behaviour().pairing_mdns.is_enabled());
@@ -1202,6 +1216,14 @@ mod tests {
         assert_eq!(node.swarm.behaviour().kad.mode(), kad::Mode::Client);
         assert!(!node.swarm.behaviour().pairing_kad.is_enabled());
         assert!(public_pairing_uses_primary_kad(node.swarm.behaviour()));
+        assert_eq!(
+            node.swarm
+                .behaviour()
+                .kad
+                .background_job_usage()
+                .bounded_jobs,
+            0
+        );
         assert_eq!(
             node.swarm.behaviour().kad.query_pool_usage().capacity,
             Some(32)
@@ -1260,8 +1282,11 @@ mod tests {
             Some(32)
         );
         let behaviour = node.swarm.behaviour_mut();
-        for kad in [&mut behaviour.kad, behaviour.pairing_kad.as_mut().unwrap()] {
-            assert_eq!(kad.background_job_usage().bounded_jobs, 2);
+        for (kad, expected_jobs) in [
+            (&mut behaviour.kad, 1),
+            (behaviour.pairing_kad.as_mut().unwrap(), 0),
+        ] {
+            assert_eq!(kad.background_job_usage().bounded_jobs, expected_jobs);
             assert_eq!(kad.behaviour_queue_usage().event_limit, Some(512));
             assert_eq!(
                 kad.behaviour_queue_usage().byte_limit,
