@@ -1038,7 +1038,8 @@ fn reconcile_quiet_fixture(receiver: &mut EventFixture) -> bool {
             .as_ref()
             .unwrap()
             .client_probes_paused(),
-        paused
+        has_incoming_fixture(receiver),
+        "AutoNAT follows verified incoming reachability, not Kademlia quiet"
     );
     paused
 }
@@ -1444,10 +1445,19 @@ async fn automatic_incoming_anchor_scenario(setup: AnchorSetup) {
         let mut receiver = EventFixture::new(sender.local_peer_id);
         receiver.auto_relay.policy.max_reservations = 1;
         if matches!(setup, AnchorSetup::QuietDiscovery) {
-            receiver.node.swarm.behaviour_mut().autonat = Some(autonat::Behaviour::new(
+            let mut nat = autonat::Behaviour::new(
                 receiver.node.local_peer_id,
-                autonat::Config {boot_delay: Duration::from_secs(3600), ..autonat::Config::default()},
-            )).into();
+                autonat::Config {
+                    boot_delay: Duration::from_millis(20),
+                    retry_interval: Duration::from_millis(20),
+                    ..autonat::Config::default()
+                },
+            );
+            // Keep the test ready to start a real request, not just a no-server check.
+            nat.add_server(relay_peer, Some(tcp.clone()));
+            nat.probe_address("/ip4/127.0.0.1/tcp/9".parse().unwrap());
+            nat.set_client_probes_paused(true);
+            receiver.node.swarm.behaviour_mut().autonat = Some(nat).into();
         }
         let discover = matches!(setup, AnchorSetup::DiscoverTcp | AnchorSetup::DiscoverAfterLoss | AnchorSetup::PrivateRouter);
         let mut routing_bootstrap = None;
@@ -1561,6 +1571,20 @@ async fn automatic_incoming_anchor_scenario(setup: AnchorSetup) {
             assert!(receiver.epochs.is_usable(quic_id), "TCP promotion must not destroy the old connection");
         }
         if matches!(setup, AnchorSetup::QuietDiscovery) {
+            // No member has negotiated an idle pause.
+            assert!(!reconcile_quiet_fixture(&mut receiver));
+            let hold = tokio::time::sleep(Duration::from_millis(100));
+            tokio::pin!(hold);
+            loop {
+                tokio::select! {
+                    _ = &mut hold => break,
+                    _ = relay.swarm.select_next_some() => {},
+                    event = receiver.node.swarm.select_next_some() => {
+                        assert!(!matches!(event, SwarmEvent::Behaviour(BehaviourEvent::Autonat(autonat::Event::OutboundProbe(_)))), "a live incoming relay must suppress even a due probe");
+                        receiver.dispatch(event).await;
+                    },
+                }
+            }
             let peer = PeerId::from_libp2p(sender.local_peer_id);
             let before = receiver.forwarder.application_demand(peer).unwrap();
             assert!(receiver.forwarder.pause_data_path_maintenance(peer, before.version.unwrap()));
@@ -1678,6 +1702,19 @@ async fn automatic_incoming_anchor_scenario(setup: AnchorSetup) {
         assert_anchor_readiness_fences(&mut receiver, relay_peer, owner);
         if matches!(setup, AnchorSetup::QuietDiscovery) {
             assert!(!reconcile_quiet_fixture(&mut receiver), "stale network epoch must resume discovery");
+            loop {
+                tokio::select! {
+                    _ = relay.swarm.select_next_some() => {},
+                    event = receiver.node.swarm.select_next_some() => {
+                        if matches!(event, SwarmEvent::Behaviour(BehaviourEvent::Autonat(
+                            autonat::Event::OutboundProbe(autonat::OutboundProbeEvent::Request { peer, .. })
+                        )) if peer == relay_peer) {
+                            break;
+                        }
+                        receiver.dispatch(event).await;
+                    },
+                }
+            }
         }
     })).await.expect("automatic anchor and fresh inbound control deadline");
 }

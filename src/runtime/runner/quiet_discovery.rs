@@ -368,6 +368,7 @@ pub(super) fn reconcile_with_work(mut context: Context<'_>, work: Option<&WorkCo
         context.discovered,
         context.now,
     );
+    let pause_autonat = incoming && !context.node.startup.relay_server_enabled;
     let behaviour = context.node.swarm.behaviour_mut();
     let mut changed = behaviour
         .kad
@@ -375,8 +376,14 @@ pub(super) fn reconcile_with_work(mut context: Context<'_>, work: Option<&WorkCo
     if let Some(kad) = behaviour.pairing_kad.as_mut() {
         changed |= kad.set_background_jobs_paused(paused && kad.mode() == kad::Mode::Client);
     }
-    if let Some(autonat) = behaviour.autonat.as_mut() {
-        changed |= autonat.set_client_probes_paused(paused);
+    if let Some(autonat) = behaviour.autonat.as_mut()
+        && autonat.set_client_probes_paused(pause_autonat)
+    {
+        log_runtime_event(
+            LogLevel::Info,
+            "autonat_client_probe_policy_changed",
+            &[("periodic_paused", &pause_autonat.to_string())],
+        );
     }
     let cancelled = context.discovered.recovery_queries.cancel_data_queries(
         |peer| {

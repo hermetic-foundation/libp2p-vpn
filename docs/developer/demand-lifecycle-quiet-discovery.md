@@ -6,7 +6,7 @@ The contract was published before native/runtime changes. Shared scheduling
 gates and additive native pause APIs are implemented. Production lifecycle
 advertisement stays disabled; activation and energy acceptance remain open.
 
-## Entry Gates
+## Client DHT Entry Gates
 
 | Gate | Requirement |
 | --- | --- |
@@ -27,7 +27,7 @@ advertisement stays disabled; activation and energy acceptance remain open.
 
 | Owner | Quiet Treatment |
 | --- | --- |
-| AutoNAT client | Pause starts from the existing probe timer, not the complete behaviour |
+| AutoNAT client | Disarm the timer for an ordinary client with a verified incoming relay, independent of member activity and lifecycle negotiation |
 | AutoNAT serving | Continue inbound requests, dial-backs, replies, failures, and terminal events |
 | Existing AutoNAT work | Drain normally; retain original request IDs, work fences, confidence, and throttle history |
 | AutoNAT addresses | Retain observations and normal scheduling state; do not enqueue a timer debt per skipped tick |
@@ -40,6 +40,10 @@ advertisement stays disabled; activation and energy acceptance remain open.
 Pause setters are additive native APIs, defaulting to unpaused. They retain no
 second request registry or periodic timer. Resume wakes the existing poller;
 existing per-poll and shared query budgets still apply.
+
+A configured relay server retains direct reachability checks. A client with
+no usable reservation keeps its bounded rechecks and incoming relay recovery.
+Observed addresses stay candidates until a probe verifies them.
 
 ## Per-Peer Recovery
 
