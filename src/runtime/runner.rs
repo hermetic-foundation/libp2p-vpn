@@ -9637,32 +9637,20 @@ fn handle_redial_tick(
                 &[("cancelled_queries", &cancelled.to_string())],
             );
         }
-    } else if should_query_configured_peer_recovery_discovery(&node.discovery) {
-        let configured_peers = forwarder
-            .configured_transport_peers()
-            .filter(|peer| {
-                !quiet_discovery::data_suppressed(
-                    &node.swarm,
-                    connection_epochs,
-                    forwarder,
-                    discovered_peer_addresses,
-                    *peer,
-                )
-            })
-            .collect::<Vec<_>>();
-        query_configured_peer_recovery_discovery(
-            &mut node.swarm,
-            &node.network_name,
-            node.membership_tag.as_deref(),
-            configured_peers,
-            paths,
-            kademlia_maintenance,
-            discovered_peer_addresses,
-            metrics,
-        );
     }
-    let discovered_addresses = discovered_peer_addresses.redial_candidates_at(Instant::now());
     let now = Instant::now();
+    let mut discovered_addresses = discovered_peer_addresses.redial_candidates_at(now);
+    for relay in relay_readiness.ready_relays() {
+        discovered_addresses.extend(relay_ready_configured_peer_targets(
+            *node.swarm.local_peer_id(),
+            relay,
+            forwarder.configured_transport_peers(),
+            &available_relay_addresses(relay_readiness, &node.relay_peer_addresses, relay),
+            &node.configured_peer_addresses,
+            discovered_peer_addresses,
+            |peer| redial_connection_state(paths, *peer, node.swarm.is_connected(peer)),
+        ));
+    }
     let bootstrap_addresses = if public_discovery_quiet {
         Vec::new()
     } else {
@@ -9672,6 +9660,7 @@ fn handle_redial_tick(
             .cloned()
             .collect::<Vec<_>>()
     };
+    let mut peers_with_known_work = HashSet::new();
     redial_known_addresses(
         &mut node.swarm,
         connection_epochs,
@@ -9685,20 +9674,31 @@ fn handle_redial_tick(
         public_discovery_quiet,
         metrics,
         |relay| relay_readiness.relay_ready(relay),
+        &mut peers_with_known_work,
     );
-    for relay in relay_readiness.ready_relays() {
-        dial_relay_ready_configured_peers(
+    if !public_discovery_quiet && should_query_configured_peer_recovery_discovery(&node.discovery) {
+        let configured_peers = forwarder
+            .configured_transport_peers()
+            .filter(|peer| {
+                !peers_with_known_work.contains(peer)
+                    && !quiet_discovery::data_suppressed(
+                        &node.swarm,
+                        connection_epochs,
+                        forwarder,
+                        discovered_peer_addresses,
+                        *peer,
+                    )
+            })
+            .collect::<Vec<_>>();
+        query_configured_peer_recovery_discovery(
             &mut node.swarm,
-            connection_epochs,
-            forwarder,
-            relay_readiness,
-            &node.relay_peer_addresses,
-            &node.configured_peer_addresses,
-            discovered_peer_addresses,
+            &node.network_name,
+            node.membership_tag.as_deref(),
+            configured_peers,
             paths,
-            public_discovery_quiet,
+            kademlia_maintenance,
+            discovered_peer_addresses,
             metrics,
-            relay,
         );
     }
 }
@@ -9756,7 +9756,7 @@ fn query_configured_peer_recovery_discovery_for_peer(
             &[("count", &expired.to_string())],
         );
     }
-    if !recovery_state.should_query_recovery_discovery_at(peer, now) {
+    if swarm.is_dialing(&peer) || !recovery_state.should_query_recovery_discovery_at(peer, now) {
         return false;
     }
     let preempted = kademlia_maintenance.cancel_queries(&mut swarm.behaviour_mut().kad);
@@ -10903,6 +10903,7 @@ fn redial_known_addresses(
     lan_first_for_all: bool,
     metrics: &RuntimeMetrics,
     relay_ready: impl FnMut(Libp2pPeerId) -> bool,
+    peers_with_known_work: &mut HashSet<Libp2pPeerId>,
 ) {
     let local_peer = *swarm.local_peer_id();
     let local_networks = local_interface_networks("");
@@ -10972,6 +10973,9 @@ fn redial_known_addresses(
         );
         if ready_addresses.is_empty() {
             continue;
+        }
+        if overlay_peers.contains(&peer) {
+            peers_with_known_work.insert(peer);
         }
         metrics.record_redial_attempt();
         let condition = if overlay_peers.contains(&peer) {
@@ -12378,16 +12382,8 @@ fn dial_relay_ready_configured_peers(
     if !relay_readiness.relay_ready(relay) {
         return;
     }
-    let mut available_relay_addresses = relay_addresses.to_vec();
-    for address in relay_readiness.ready_relay_addresses(relay) {
-        if !available_relay_addresses.contains(&address) {
-            available_relay_addresses.push(address);
-        }
-    }
-    sort_relay_addresses_by_local_reachability(
-        &mut available_relay_addresses,
-        &local_interface_networks(""),
-    );
+    let available_relay_addresses =
+        available_relay_addresses(relay_readiness, relay_addresses, relay);
 
     let targets = relay_ready_configured_peer_targets(
         *swarm.local_peer_id(),
@@ -12470,6 +12466,25 @@ fn dial_relay_ready_configured_peers(
             );
         }
     }
+}
+
+fn available_relay_addresses(
+    readiness: &RelayReadiness,
+    configured: &[(Libp2pPeerId, Multiaddr)],
+    relay: Libp2pPeerId,
+) -> Vec<(Libp2pPeerId, Multiaddr)> {
+    let mut addresses: Vec<_> = configured
+        .iter()
+        .filter(|(peer, _)| *peer == relay)
+        .cloned()
+        .collect();
+    for address in readiness.ready_relay_addresses(relay) {
+        if !addresses.contains(&address) {
+            addresses.push(address);
+        }
+    }
+    sort_relay_addresses_by_local_reachability(&mut addresses, &local_interface_networks(""));
+    addresses
 }
 
 fn relay_ready_configured_peer_targets(
@@ -13496,7 +13511,7 @@ impl DiscoveredPeerAddresses {
     fn admit_recovery_addresses(
         &mut self,
         peer: Libp2pPeerId,
-        addresses: Vec<Multiaddr>,
+        mut addresses: Vec<Multiaddr>,
         local_networks: &[LocalInterfaceNetwork],
         now: Instant,
     ) -> Vec<Multiaddr> {
@@ -13507,6 +13522,15 @@ impl DiscoveredPeerAddresses {
         } else {
             usize::MAX
         };
+        if let Some(prefer_relay) = self
+            .member_rounds
+            .get(&peer)
+            .and_then(|round| round.prefer_relay_next())
+        {
+            addresses.sort_by_key(|address| {
+                relayed_address_relay_peer(address).is_some() != prefer_relay
+            });
+        }
         addresses
             .into_iter()
             .filter(|address| {
@@ -40361,6 +40385,97 @@ mod tests {
     #[tokio::test]
     async fn targeted_recovery_discovery_retries_after_query_capacity_is_released() {
         exercise_targeted_recovery_admission(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn recovery_tries_known_routes_before_starting_targeted_discovery() {
+        let identity = NodeIdentity::generate_ed25519().unwrap();
+        let peer = peer_id();
+        let forwarder = Forwarder::from_config(&config_with_peer(&identity, peer)).unwrap();
+        let mut node = membership_sync_test_node(identity);
+        node.discovery.kademlia = true;
+        let mut listeners = Vec::new();
+        for _ in 0..2 {
+            let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let address = format!(
+                "/ip4/127.0.0.1/tcp/{}",
+                listener.local_addr().unwrap().port()
+            )
+            .parse()
+            .unwrap();
+            node.configured_peer_addresses.push((peer, address));
+            listeners.push(listener);
+        }
+        let metrics = RuntimeMetrics::default();
+        let mut recovery = DiscoveredPeerAddresses::default();
+        let mut maintenance = KademliaMaintenance::new(Instant::now());
+        recovery.add_authorized_member_rounds(&forwarder, Instant::now(), None);
+        let mut epochs = ConnectionEpochs::default();
+        let mut readiness = RelayReadiness::default();
+        let mut relay_retries = ConfiguredRelayReservationRetries::default();
+        let mut run_tick = |node: &mut P2pNode, recovery: &mut DiscoveredPeerAddresses| {
+            handle_redial_tick(
+                node,
+                &mut epochs,
+                &forwarder,
+                &mut maintenance,
+                recovery,
+                &PathSet::default(),
+                &mut readiness,
+                &mut relay_retries,
+                &PublicDiscoveryBackoff::default(),
+                false,
+                &metrics,
+            );
+        };
+        for listener in listeners {
+            run_tick(&mut node, &mut recovery);
+            assert!(node.swarm.is_dialing(&peer));
+            assert!(recovery.recovery_queries.query_ids().is_empty());
+            run_tick(&mut node, &mut recovery);
+            assert!(recovery.recovery_queries.query_ids().is_empty());
+            drop(listener);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if matches!(
+                        node.swarm.select_next_some().await,
+                        SwarmEvent::OutgoingConnectionError { peer_id: Some(target), .. }
+                            if target == peer
+                    ) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("closed TCP listener should fail the known dial");
+        }
+        run_tick(&mut node, &mut recovery);
+        assert_eq!(recovery.recovery_queries.query_ids().len(), 1);
+    }
+
+    #[test]
+    fn recovery_gives_an_alternate_route_class_a_turn() {
+        let now = Instant::now();
+        let peer = peer_id();
+        let relay = peer_id();
+        let first: Multiaddr = "/ip4/192.0.2.1/tcp/4001".parse().unwrap();
+        let second: Multiaddr = "/ip4/192.0.2.2/tcp/4001".parse().unwrap();
+        let circuit: Multiaddr = format!("/ip4/192.0.2.3/tcp/4001/p2p/{relay}/p2p-circuit")
+            .parse()
+            .unwrap();
+        let mut recovery = DiscoveredPeerAddresses::default();
+        recovery
+            .member_rounds
+            .insert(peer, peer_recovery::PeerRecovery::start(now));
+        let candidates = [first.clone(), second.clone(), circuit.clone()];
+        for expected in [first, circuit, second] {
+            assert_eq!(
+                recovery.admit_recovery_addresses(peer, candidates.to_vec(), &[], now),
+                vec![expected]
+            );
+        }
     }
 
     async fn exercise_targeted_recovery_admission(saturate: bool, public_dht: bool) {

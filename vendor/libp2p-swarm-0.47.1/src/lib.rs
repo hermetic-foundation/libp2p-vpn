@@ -670,6 +670,11 @@ where
         self.pool.is_connected(*peer_id)
     }
 
+    /// Checks whether an outbound connection to this peer is being established.
+    pub fn is_dialing(&self, peer_id: &PeerId) -> bool {
+        self.pool.is_dialing(*peer_id)
+    }
+
     /// Returns the currently connected peers.
     pub fn connected_peers(&self) -> impl Iterator<Item = &PeerId> {
         self.pool.iter_connected()

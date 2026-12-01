@@ -277,6 +277,16 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
             && round.required_demand.is_some_and(|demand| !demand.pending_at(now)))
     }
 
+    pub(super) fn prefer_relay_next(&self) -> Option<bool> {
+        let Self::Searching(round) = self else {
+            return None;
+        };
+        round
+            .attempted
+            .last()
+            .map(|(class, _, _)| !matches!(class, RouteClass::Relay(_)))
+    }
+
     pub(super) fn can_dial(&self, now: Instant, class: RouteClass<R>, candidate: &C) -> bool {
         let Self::Searching(round) = self else {
             return false;
