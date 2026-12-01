@@ -122,6 +122,17 @@ and negotiation retries off the shared probe tick without dropping either job.
 - [ ] Verify that an idle connection sends no scheduled Identify request after
   the initial exchange. Test both a pushed change and an on-demand refresh with a peer that never pushes.
 
+### 11. Renew public directory records only while needed
+
+- [ ] Review Kademlia replication and republication separately from public
+  lookups. For each record type, identify who owns it, who needs to find it, and when it expires.
+- [ ] For a still-needed local advertisement, schedule renewal before expiry.
+  Replace stale addresses when they change; do not renew obsolete records.
+- [ ] Cancel an invitation's renewal as soon as pairing closes or expires.
+  Do not assume that stopping local publication deletes copies already cached by other peers.
+- [ ] Verify that a member with no application traffic can still be found by a
+  fresh lookup across a renewal, and that a closed invitation is never republished.
+
 ## Next poll under review
 
 **Android service status:** The [VPN service](https://github.com/hermetic-foundation/p2p-vpn/blob/41e18123526d6681ee727abad23b897486903b52/android/app/src/main/java/org/hermeticfoundation/p2pvpn/P2pVpnService.java#L726-L801)
@@ -140,5 +151,4 @@ These are review candidates, not decisions to delete them.
 | --- | --- |
 | LAN discovery (mDNS, ten-second configured query interval) | Can item 2 drive outgoing queries while the listener stays available to answer? |
 | Native libp2p QUIC idle keepalive (five-second default) and libp2p ping (60 seconds) | Which open connections need either mechanism for reachability, and which use both unnecessarily? |
-| Kademlia record replication and republication | Which records must stay discoverable before expiry? These library jobs are distinct from item 3's lookup scheduler. |
 | Browser foreground polling and optional metrics reporting | Is there a consumer for an update? Separate visible or explicitly requested monitoring from unattended idle work. |
