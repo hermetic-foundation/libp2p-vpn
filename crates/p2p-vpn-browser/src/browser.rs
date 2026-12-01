@@ -242,6 +242,8 @@ pub struct BrowserVpn {
     #[cfg(feature = "relay-client")]
     relay_reservation: Option<relay_listener::RelayReservation>,
     #[cfg(feature = "relay-client")]
+    reservation_ping: Option<Binding>,
+    #[cfg(feature = "relay-client")]
     additional_inbound: AdditionalInboundMember,
     #[cfg(feature = "relay-client")]
     checkpoint_joiner: Option<issuer::CheckpointJoiner>,
@@ -338,7 +340,7 @@ impl BrowserVpn {
                     identify::Config::new("/p2p-vpn/0.1.0".into(), keys.public())
                         .with_periodic_requests(false),
                 ),
-                ping: ping::Behaviour::default(),
+                ping: ping::Behaviour::new(ping::Config::new().with_outbound_enabled(false)),
             },
             keys.public().to_peer_id(),
             libp2p::swarm::Config::with_wasm_executor()
@@ -351,6 +353,8 @@ impl BrowserVpn {
             swarm,
             #[cfg(feature = "relay-client")]
             relay_reservation: None,
+            #[cfg(feature = "relay-client")]
+            reservation_ping: None,
             #[cfg(feature = "relay-client")]
             additional_inbound,
             #[cfg(feature = "relay-client")]

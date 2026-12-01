@@ -191,6 +191,7 @@ impl BrowserVpn {
         let Some(reservation) = self.relay_reservation.take() else {
             return false;
         };
+        self.reconcile_reservation_ping();
         self.additional_inbound.set(None);
         self.checkpoint_joiner = None;
         self.swarm.remove_listener(reservation.listener);
@@ -443,6 +444,26 @@ impl BrowserVpn {
             .is_some_and(|(reservation, _)| reservation.publication_addresses.contains(address))
     }
 
+    fn reconcile_reservation_ping(&mut self) {
+        let next = self
+            .confirmed_reservation()
+            .map(|(reservation, connection)| Binding {
+                peer: reservation.relay,
+                connection,
+            });
+        if next == self.reservation_ping {
+            return;
+        }
+        let ping = &mut self.swarm.behaviour_mut().ping;
+        if let Some(Binding { peer, connection }) = self.reservation_ping {
+            ping.set_outbound(peer, connection, false);
+        }
+        if let Some(Binding { peer, connection }) = next {
+            ping.set_outbound(peer, connection, true);
+        }
+        self.reservation_ping = next;
+    }
+
     pub(super) fn observe_relay_listener(
         &mut self,
         event: &SwarmEvent<BehaviourEvent>,
@@ -498,6 +519,7 @@ impl BrowserVpn {
             }
             _ => {}
         }
+        self.reconcile_reservation_ping();
         Ok(())
     }
 
