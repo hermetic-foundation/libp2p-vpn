@@ -104,6 +104,15 @@ and negotiation retries off the shared probe tick without dropping either job.
 - [ ] Verify that advancing an idle clock causes no redial scan or member dial.
   Then test last-path loss, inbound reachability after relay expiry, and a timely preferred-path return.
 
+### 9. Run AutoNAT probes when incoming reachability depends on the result
+
+- [ ] Keep AutoNAT available to verify a new public address before relying on it.
+  Skip periodic outbound probes while a usable incoming relay exists and no decision needs a direct address.
+- [ ] If direct access is the only incoming path, keep a bounded recheck or
+  establish a usable relay first. A previously verified address can silently stop working.
+- [ ] Verify both cases: relay-backed idle produces no outbound AutoNAT probes
+  and still accepts connections; silent loss of direct-only access triggers recovery without local traffic.
+
 ## Next poll under review
 
 **Android service status:** The [VPN service](https://github.com/hermetic-foundation/p2p-vpn/blob/41e18123526d6681ee727abad23b897486903b52/android/app/src/main/java/org/hermeticfoundation/p2pvpn/P2pVpnService.java#L726-L801)
@@ -122,6 +131,6 @@ These are review candidates, not decisions to delete them.
 | --- | --- |
 | LAN discovery (mDNS, ten-second configured query interval) | Can item 2 drive outgoing queries while the listener stays available to answer? |
 | Native libp2p QUIC idle keepalive (five-second default) and libp2p ping (60 seconds) | Which open connections need either mechanism for reachability, and which use both unnecessarily? |
-| AutoNAT reachability checks and Identify refresh | When is a fresh public reachability or address observation actually needed? |
+| Identify refresh | When does an existing connection need updated peer addresses or protocol information? |
 | Kademlia record replication and republication | Which records must stay discoverable before expiry? These library jobs are distinct from item 3's lookup scheduler. |
 | Browser foreground polling and optional metrics reporting | Is there a consumer for an update? Separate visible or explicitly requested monitoring from unattended idle work. |
