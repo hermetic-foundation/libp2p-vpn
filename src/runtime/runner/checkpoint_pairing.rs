@@ -235,6 +235,7 @@ pub(super) fn accept_joiner(
         wall_now,
     )?;
     if let Some(owner) = checkpoints.runtime.as_mut() {
+        owner.request_progress();
         *context.local_capabilities =
             refreshed_local_capabilities(context.local_capabilities, context.forwarder);
         owner.decorate_capabilities(context.local_capabilities)?;

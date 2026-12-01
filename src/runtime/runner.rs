@@ -2295,8 +2295,6 @@ where
     let mut infrastructure_handoff_schedule = InfrastructureHandoffSchedule::default();
     let mut endpoint_dns_updates = packet_endpoint_dns_updates();
     let mut tun_reader_open = true;
-    let mut checkpoint_tick = tokio::time::interval(Duration::from_secs(1));
-    checkpoint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut checkpoint_revocation_disconnect = None;
     let mut checkpoint_mutation_rate_limiter = GlobalRateLimiter::new(64, Instant::now());
     if checkpoint_runtime.is_some() {
@@ -2560,14 +2558,31 @@ where
                     })
             }))
             .min();
+        let checkpoint_deadline = checkpoint_runtime.as_ref().and_then(|owner| {
+            let now = Instant::now();
+            let wall_now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default();
+            owner
+                .next_work_at(now, wall_now)
+                .into_iter()
+                .chain(
+                    forwarder
+                        .checkpoint_membership_transition()
+                        .and_then(|expiry| {
+                            now.checked_add(Duration::from_secs(expiry).saturating_sub(wall_now))
+                        }),
+                )
+                .min()
+        });
         tokio::select! {
             biased;
 
-            () = infrastructure_handoff_deadline_due(control_delivery_deadline) => {
+            () = wait_for_deadline(control_delivery_deadline) => {
                 runtime_data_priority.record_other();
                 control_delivery_due = true;
             }
-            () = infrastructure_handoff_deadline_due(path_probe_deadline) => {
+            () = wait_for_deadline(path_probe_deadline) => {
                 runtime_data_priority.record_other();
                 for peer in expire_unconfirmed_path_probes(
                     &mut node.swarm,
@@ -2592,7 +2607,7 @@ where
                 #[cfg(feature = "battery-diagnostics")]
                 metrics.record_diagnostic_probe_pause(path_probe_tracker.diagnostic_pause.active(Instant::now()));
             }
-            () = infrastructure_handoff_deadline_due(negotiation_deadline) => {
+            () = wait_for_deadline(negotiation_deadline) => {
                 runtime_data_priority.record_other();
                 control_delivery_due = true;
                 let due = packet_plane_negotiator.take_due_retries(Instant::now());
@@ -2616,7 +2631,7 @@ where
                 }
             }
 
-            () = infrastructure_handoff_deadline_due(infrastructure_handoff_deadline),
+            () = wait_for_deadline(infrastructure_handoff_deadline),
                 if infrastructure_handoff_deadline.is_some() => {
                 runtime_data_priority.record_other();
                 infrastructure_handoff_schedule.due = true;
@@ -2703,16 +2718,20 @@ where
                 continue;
             }
 
-            _ = checkpoint_tick.tick(), if checkpoint_runtime.is_some() => {
+            _ = wait_for_deadline(checkpoint_deadline) => {
                 control_delivery_due = true;
                 let checkpoint = checkpoint_runtime.as_mut().expect("checkpoint owner exists");
                 let store = membership_state_store.as_ref().expect("checkpoint authority is durable");
-                retry_checkpoint_tun_routes(checkpoint, &forwarder, &mut tun_runtime, route_controller.as_mut());
-                checkpoint.drive_sync(&mut node.swarm, &peer_capabilities, Instant::now())?;
-                checkpoint.drive_mutations(&mut node.swarm, Instant::now())?;
+                let now = Instant::now();
+                let wall_now = current_unix_seconds_lossy();
+                if checkpoint.route_retry_due(now) {
+                    retry_checkpoint_tun_routes(checkpoint, &forwarder, &mut tun_runtime, route_controller.as_mut());
+                }
+                checkpoint.drive_sync(&mut node.swarm, &peer_capabilities, now)?;
+                checkpoint.drive_mutations(&mut node.swarm, now)?;
                 membership.replace_checkpoint_sync_peers(checkpoint)?;
                 if let Some(peer) = checkpoint_revocation_disconnect
-                    && !checkpoint.owns_removed_recipient(peer, Instant::now())
+                    && !checkpoint.owns_removed_recipient(peer, now)
                 {
                     checkpoint_revocation_disconnect = None;
                     if !forwarder.is_configured_transport_peer(peer) {
@@ -2720,25 +2739,34 @@ where
                     }
                 }
                 let selection = checkpoint.finish_due(
-                    store, &mut forwarder, Instant::now(), current_unix_seconds_lossy(),
+                    store, &mut forwarder, now, wall_now,
                 )?;
                 let pruned = checkpoint.prune_expired(
-                    &node.identity, store, &mut forwarder, current_unix_seconds_lossy(),
+                    &node.identity, store, &mut forwarder, wall_now,
                 )?;
-                let renamed = checkpoint.reconcile_local_hostname(&node.identity, store, &mut forwarder, current_unix_seconds_lossy())?;
-                let finalized = match checkpoint_pairing::finalize_joiner(
-                    checkpoint, &mut code_pairing_sessions, pairing_state_store.as_ref(),
-                    &mut forwarder, &mut membership, &mut tun_runtime, route_controller.as_mut(),
-                    &node.identity, current_unix_seconds_lossy(),
-                ) {
-                    Ok(finalized) => finalized,
-                    Err(error) => {
-                        log_runtime_event(LogLevel::Warn, "checkpoint_pairing_finalization_pending",
-                            &[("reason", &format!("{error:?}")), ("action", "retry_automatically")]);
-                        false
-                    }
+                let projection_changed = if forwarder.checkpoint_membership_transition()
+                    .is_some_and(|expiry| expiry <= wall_now)
+                {
+                    forwarder.refresh_membership_records(wall_now)?.1
+                } else {
+                    false
                 };
-                if selection.is_some() || pruned || renamed || finalized {
+                let renamed = checkpoint.reconcile_local_hostname(&node.identity, store, &mut forwarder, wall_now)?;
+                let mut finalized = false;
+                if checkpoint.pairing_finalization_due(now) {
+                    let result = checkpoint_pairing::finalize_joiner(
+                        checkpoint, &mut code_pairing_sessions, pairing_state_store.as_ref(),
+                        &mut forwarder, &mut membership, &mut tun_runtime, route_controller.as_mut(),
+                        &node.identity, wall_now,
+                    );
+                    checkpoint.record_pairing_finalization(result.is_err(), now);
+                    match result {
+                        Ok(done) => finalized = done,
+                        Err(error) => log_runtime_event(LogLevel::Warn, "checkpoint_pairing_finalization_pending",
+                            &[("reason", &format!("{error:?}")), ("action", "retry_automatically")]),
+                    }
+                }
+                if selection.is_some() || pruned || projection_changed || renamed || finalized {
                     membership.replace_from_forwarder(&forwarder)?;
                     membership.replace_checkpoint_sync_peers(checkpoint)?;
                     retry_checkpoint_tun_routes(checkpoint, &forwarder, &mut tun_runtime, route_controller.as_mut());
@@ -3258,7 +3286,7 @@ where
                     let count = expired_replay_sessions.to_string();
                     log_runtime_event(LogLevel::Info, "replay_sessions_expired", &[("count", &count)]);
                 }
-                if prune_expired_membership_records(
+                if checkpoint_runtime.is_none() && prune_expired_membership_records(
                     &mut forwarder,
                     &mut membership,
                     &mut local_capabilities,
@@ -4030,7 +4058,6 @@ where
                         )
                     {
                         membership.replace_checkpoint_sync_peers(checkpoint)?;
-                        checkpoint.drive_sync(&mut node.swarm, &peer_capabilities, Instant::now())?;
                         if !forwarder.is_configured_transport_peer(*peer) {
                             // Matching checkpoint scope grants control-only resync, not packet promotion.
                             checkpoint_pairing::finish_control_only_response(
@@ -4494,7 +4521,7 @@ impl InfrastructureHandoffSchedule {
     }
 }
 
-async fn infrastructure_handoff_deadline_due(deadline: Option<Instant>) {
+pub(super) async fn wait_for_deadline(deadline: Option<Instant>) {
     if let Some(deadline) = deadline {
         tokio::time::sleep_until(deadline.into()).await;
     } else {
@@ -21087,6 +21114,11 @@ fn promote_authenticated_overlay_connection(
     );
     if !context.connection_epochs.is_usable(connection_id) {
         return;
+    }
+    if let Some(pairing) = &mut context.checkpoint_pairing
+        && let Some(owner) = pairing.runtime.as_mut()
+    {
+        owner.hostname_connection_available(peer, connection_id, Instant::now());
     }
 
     let endpoint = context

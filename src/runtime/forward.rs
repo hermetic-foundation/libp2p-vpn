@@ -1121,6 +1121,11 @@ impl Forwarder {
             .map(|checkpoint| &checkpoint.anchor)
     }
 
+    pub(crate) fn checkpoint_membership_transition(&self) -> Option<u64> {
+        self.checkpoint.as_ref()?;
+        self.membership_refresh_window.next_transition
+    }
+
     fn refresh_checkpoint_projection(&mut self, now: u64) -> Result<(), ForwardError> {
         if self.membership_refresh_window.contains(now) {
             return Ok(());
@@ -2712,8 +2717,10 @@ mod tests {
         forwarder
             .replay_windows
             .insert((b_overlay, 1), ReplayWindow::new(Instant::now()));
+        assert_eq!(forwarder.checkpoint_membership_transition(), Some(1_100));
         assert!(!forwarder.refresh_membership_records(1_099).unwrap().1);
         assert!(forwarder.refresh_membership_records(1_100).unwrap().1);
+        assert_eq!(forwarder.checkpoint_membership_transition(), Some(1_200));
         assert!(!forwarder.is_configured_transport_peer(b_peer));
         assert!(forwarder.is_configured_transport_peer(c_peer));
         assert!(
@@ -2738,6 +2745,7 @@ mod tests {
                 .any(|peer| peer.id == b.peer_id)
         );
         assert!(forwarder.refresh_membership_records(1_200).unwrap().1);
+        assert_eq!(forwarder.checkpoint_membership_transition(), None);
         assert!(forwarder.authorized_routes().is_empty());
         assert_eq!(
             forwarder.checkpoint_sync_state(),

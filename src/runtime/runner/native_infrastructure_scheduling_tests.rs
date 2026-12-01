@@ -91,12 +91,9 @@ async fn idle_handoff_has_no_deadline_or_periodic_wake() {
             .is_none()
     );
     assert!(
-        tokio::time::timeout(
-            Duration::from_millis(80),
-            infrastructure_handoff_deadline_due(None),
-        )
-        .await
-        .is_err()
+        tokio::time::timeout(Duration::from_millis(80), wait_for_deadline(None),)
+            .await
+            .is_err()
     );
 }
 
@@ -247,21 +244,15 @@ async fn stale_infrastructure_schedules_settle_then_connect_deadline_without_red
     let settle = schedule.next_deadline(&node.swarm, start).unwrap();
     assert_eq!(settle, start + Duration::from_secs(1));
     assert!(
-        tokio::time::timeout(
-            Duration::from_millis(80),
-            infrastructure_handoff_deadline_due(Some(settle)),
-        )
-        .await
-        .is_err(),
+        tokio::time::timeout(Duration::from_millis(80), wait_for_deadline(Some(settle)),)
+            .await
+            .is_err(),
         "route events must not bypass settling"
     );
     assert_eq!(schedule.next_deadline(&node.swarm, start), Some(settle));
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        infrastructure_handoff_deadline_due(Some(settle)),
-    )
-    .await
-    .expect("settle wake must not wait for redial");
+    tokio::time::timeout(Duration::from_secs(2), wait_for_deadline(Some(settle)))
+        .await
+        .expect("settle wake must not wait for redial");
     drive(
         &mut node,
         &mut epochs,

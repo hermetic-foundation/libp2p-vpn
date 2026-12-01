@@ -53,7 +53,7 @@ The minimal JSON and native Nix configuration surfaces do not change.
 | Verification | Install only verified monotonic hostname claims; preserve authority rank and incarnation checks |
 | Deduplication | Repeated identical hints and completed/no-op transfers cannot restart catch-up forever |
 | Failure | Bound attempts/deadlines and keep native request ownership until terminal delivery |
-| Legacy | Missing hints retain the existing periodic/connection catch-up behavior |
+| Legacy | A newly usable connection with a matching checkpoint descriptor can fetch once without a hint. Hostname-only changes may wait for a reconnect or another genuine sync. |
 
 - Keep a failed hint dirty across at most three 15-second transfer rounds within one original 45-second window.
 - Consume a hint only after a verified complete offer, including a valid no-op; bind completion to the inventory captured by that native transfer.

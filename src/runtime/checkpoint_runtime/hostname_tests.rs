@@ -85,6 +85,14 @@ async fn reconnect_hostname_nodes(
     local: &mut super::super::super::p2p::P2pNode,
     remote: &mut super::super::super::p2p::P2pNode,
 ) -> ConnectionId {
+    reconnect_after(local, remote, || {}).await
+}
+
+async fn reconnect_after(
+    local: &mut super::super::super::p2p::P2pNode,
+    remote: &mut super::super::super::p2p::P2pNode,
+    while_offline: impl FnOnce(),
+) -> ConnectionId {
     use futures::StreamExt as _;
     use libp2p::swarm::{SwarmEvent, dial_opts::DialOpts};
 
@@ -108,6 +116,7 @@ async fn reconnect_hostname_nodes(
                 }
             }
         }
+        while_offline();
         let address = remote.swarm.listeners().next().unwrap().clone();
         local
             .swarm
@@ -1197,38 +1206,181 @@ async fn hostname_round_expiry_keeps_native_ids_inert_until_exact_terminal_event
 }
 
 #[tokio::test]
-async fn hinted_idle_peers_skip_general_rounds_but_missing_hints_keep_legacy_fetches() {
+async fn unchanged_members_leave_no_checkpoint_poll_and_legacy_reconnect_fetches_once() {
     let fixture = Fixture::new("hostname-legacy-scheduling");
     let (mut runtime, mut forwarder) = fixture.participating();
-    let (mut node, remote, _) = connected_mutation_nodes(&fixture).await;
+    let (mut node, mut remote, [initial, _]) = connected_mutation_nodes(&fixture).await;
     let now = Instant::now();
     let peer = remote.local_peer_id;
     let mut capabilities = ControlCapabilities::local("lab", None, 1280)
         .with_checkpoint(&fixture.state)
         .unwrap();
     assert!(runtime.observe_capabilities(peer, &capabilities, None, &[], now));
-    runtime.begin_resync(now).unwrap();
+    runtime.hostname_connection_available(peer, initial, now);
     runtime
         .drive_sync(&mut node.swarm, &PeerCapabilities::default(), now)
         .unwrap();
     assert!(runtime.requests.is_empty());
-    runtime
-        .finish_due(
-            &fixture.store,
-            &mut forwarder,
-            now + RESYNC_WINDOW,
-            WALL_NOW,
-        )
-        .unwrap();
-
     let later = now + Duration::from_secs(120);
+    let wall = Duration::from_secs(WALL_NOW);
+    assert!(runtime.pending.is_none());
+    runtime.drive_sync(&mut node.swarm, &PeerCapabilities::default(), later).unwrap();
+    assert_eq!(runtime.next_work_at(later, wall), None);
+
     capabilities.checkpoint_hostname_inventory = None;
+    let connection = reconnect_hostname_nodes(&mut node, &mut remote).await;
+    runtime.hostname_connection_available(peer, connection, later);
     assert!(runtime.observe_capabilities(peer, &capabilities, None, &[], later));
     runtime
         .drive_sync(&mut node.swarm, &PeerCapabilities::default(), later)
         .unwrap();
     assert!(runtime.pending.as_ref().unwrap().hostname_rank.is_none());
     assert_eq!(runtime.requests.len(), 1);
+
+    let finish = later + RESYNC_WINDOW;
+    runtime.drive_sync(&mut node.swarm, &PeerCapabilities::default(), finish).unwrap();
+    runtime.finish_due(&fixture.store, &mut forwarder, finish, WALL_NOW).unwrap();
+    let request_id = *runtime.requests.keys().next().unwrap();
+    runtime.discard_wire_event(request_response::Event::OutboundFailure {
+        peer, connection_id: connection, request_id,
+        error: request_response::OutboundFailure::Timeout,
+    }, finish);
+    let idle = finish + Duration::from_secs(180);
+    runtime.hostname_connection_available(peer, connection, idle);
+    assert!(runtime.observe_capabilities(peer, &capabilities, None, &[], idle));
+    runtime.drive_sync(&mut node.swarm, &PeerCapabilities::default(), idle).unwrap();
+    assert!(runtime.pending.is_none());
+    assert!(runtime.requests.is_empty());
+    let after_candidate_expiry = idle + RESYNC_WINDOW;
+    runtime.drive_sync(&mut node.swarm, &PeerCapabilities::default(), after_candidate_expiry).unwrap();
+    assert_eq!(runtime.next_work_at(after_candidate_expiry, wall), None);
+}
+
+#[tokio::test]
+async fn returning_member_catches_up_on_authenticated_update_after_missing_revocation() {
+    use super::super::super::p2p::BehaviourEvent;
+    use futures::StreamExt as _;
+    use libp2p::swarm::SwarmEvent;
+
+    let fixture = Fixture::new("offline-revocation");
+    let (mut returning, mut forwarder) = fixture.participating();
+    let (mut survivor, mut survivor_forwarder, survivor_store) = surviving_owner(&fixture);
+    let (mut local, mut remote, _) = connected_mutation_nodes(&fixture).await;
+    let peer = remote.local_peer_id;
+    let old_roster = returning.state().snapshot().payload.clone();
+    let connection = reconnect_after(&mut local, &mut remote, || {
+        survivor.apply_change(
+            MembershipChange::RemoveMember(fixture.local.peer_id.clone()),
+            &fixture.member, &survivor_store, &mut survivor_forwarder, WALL_NOW,
+        ).unwrap();
+    }).await;
+    let now = Instant::now();
+    let wall = Duration::from_secs(WALL_NOW);
+    let hostname_deadline = now + Duration::from_secs(1);
+    returning.begin_resync_until(now, hostname_deadline, Some(old_roster.rank().unwrap())).unwrap();
+    returning.hostname_connection_available(peer, connection, now);
+    assert_eq!(returning.state().snapshot().payload, old_roster);
+    let capabilities = ControlCapabilities::local("lab", None, 1280)
+        .with_checkpoint(survivor.state()).unwrap();
+    assert!(returning.observe_capabilities(peer, &capabilities, None, &[], now));
+    assert_eq!(returning.next_work_at(now, wall), Some(now));
+    returning.drive_sync(&mut local.swarm, &PeerCapabilities::default(), now).unwrap();
+    assert!(returning.requests.is_empty());
+    returning.finish_due(&fixture.store, &mut forwarder, hostname_deadline, WALL_NOW)
+        .unwrap().unwrap();
+    assert_eq!(returning.next_work_at(hostname_deadline, wall), Some(hostname_deadline));
+    returning.drive_sync(&mut local.swarm, &PeerCapabilities::default(), hostname_deadline).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while returning.offers_accepted == 0 {
+            tokio::select! {
+                event = local.swarm.select_next_some() => {
+                    if let SwarmEvent::Behaviour(BehaviourEvent::Checkpoint(event)) = event {
+                        returning.handle_wire_event(&mut local.swarm, event, &fixture.local, Instant::now(), WALL_NOW);
+                    }
+                }
+                event = remote.swarm.select_next_some() => {
+                    if let SwarmEvent::Behaviour(BehaviourEvent::Checkpoint(event)) = event {
+                        survivor.handle_wire_event(&mut remote.swarm, event, &fixture.member, Instant::now(), WALL_NOW);
+                    }
+                }
+            }
+        }
+    }).await.expect("reconnect must fetch the new snapshot without a poll");
+    let deadline = hostname_deadline + RESYNC_WINDOW;
+    let selection = returning.finish_due(&fixture.store, &mut forwarder, deadline, WALL_NOW)
+        .unwrap().unwrap();
+    assert!(selection.observed_remote_offer);
+    assert_eq!(selection.sync_state, MembershipSyncState::Excluded);
+    assert!(!forwarder.is_configured_transport_peer(peer));
+    assert!(fixture.restored().0.state().snapshot().payload.member(&fixture.local.peer_id).is_none());
+}
+
+#[tokio::test]
+async fn pending_enrollment_retries_a_failed_fetch_on_the_same_connection() {
+    let fixture = Fixture::new("enrollment-deadline-retry");
+    let (offer, response, selected) = checkpoint_pairing(&fixture);
+    fs::remove_file(fixture.path()).unwrap();
+    let mut joiner = CheckpointRuntime::stage_pairing_enrollment(
+        &fixture.config, &fixture.local, &offer, &response, &fixture.store, WALL_NOW,
+    ).unwrap();
+    let mut forwarder = Forwarder::from_checkpoint_config(
+        &fixture.config, joiner.state(), joiner.anchor(), WALL_NOW,
+    ).unwrap();
+    let (mut node, remote, [connection, _]) = connected_mutation_nodes(&fixture).await;
+    let now = Instant::now();
+    let wall = Duration::from_secs(WALL_NOW);
+    let peers = PeerCapabilities::default();
+    let peer = remote.local_peer_id;
+    joiner.hostname_connection_available(peer, connection, now);
+    let capabilities = ControlCapabilities::local("lab", None, 1280)
+        .with_checkpoint(&selected).unwrap();
+    assert!(joiner.observe_capabilities(peer, &capabilities, None, &[], now));
+    joiner.drive_sync(&mut node.swarm, &peers, now).unwrap();
+    let request_id = *joiner.requests.keys().next().unwrap();
+    joiner.discard_wire_event(request_response::Event::OutboundFailure {
+        peer, connection_id: connection, request_id,
+        error: request_response::OutboundFailure::Timeout,
+    }, now);
+    let expired = now + RESYNC_WINDOW;
+    joiner.drive_sync(&mut node.swarm, &peers, expired).unwrap();
+    assert!(joiner.finish_due(&fixture.store, &mut forwarder, expired, WALL_NOW)
+        .unwrap().is_none());
+    assert!(!forwarder.is_configured_transport_peer(peer));
+    let retry = joiner.next_work_at(expired, wall).expect("pending enrollment must wake");
+    assert_eq!(retry, expired + CHECKPOINT_RETRY_BACKOFF);
+    joiner.drive_sync(&mut node.swarm, &peers, retry).unwrap();
+    assert_eq!(joiner.requests.len(), 1);
+    let challenge = joiner.challenge().unwrap().clone();
+    let proof = selected.make_offer_at(challenge, &fixture.member, WALL_NOW).unwrap();
+    joiner.collect_offer(&proof, peer, retry).unwrap();
+    joiner.finish_due(&fixture.store, &mut forwarder, retry + RESYNC_WINDOW, WALL_NOW)
+        .unwrap().unwrap();
+    assert!(forwarder.is_configured_transport_peer(peer));
+}
+
+#[tokio::test]
+async fn connected_member_persists_revocation_on_receipt_without_waiting_for_a_tick() {
+    let fixture = Fixture::new("connected-revocation");
+    let (mut receiver, mut forwarder, store) = surviving_owner(&fixture);
+    let (mut sender, mut node, _) = connected_mutation_nodes(&fixture).await;
+    let request = CheckpointMutationRequest::new(fixture.state.sign_mutation_at(
+        &fixture.local,
+        MembershipChange::RemoveMember(fixture.member.peer_id.clone()),
+        WALL_NOW,
+    ).unwrap()).unwrap();
+    let peer = sender.local_peer_id;
+    assert!(forwarder.is_configured_transport_peer(peer));
+    let event = receive_mutation_request(&mut sender, &mut node, request).await;
+    assert!(receiver.handle_mutation_event(
+        &mut node.swarm, event, &store, &mut forwarder, Instant::now(), WALL_NOW,
+    ));
+    assert_eq!(receiver.state().sync_state(), MembershipSyncState::Excluded);
+    assert!(!forwarder.is_configured_transport_peer(peer));
+    let Some(PersistedAuthority::Checkpoint(loaded)) = store.load_authority(
+        "lab", &fixture.member.peer_id, Some(fixture.credentials.anchor()), None,
+    ).unwrap() else { panic!("revocation must be durable") };
+    assert!(loaded.retained.snapshot.payload.member(&fixture.member.peer_id).is_none());
 }
 
 #[tokio::test]

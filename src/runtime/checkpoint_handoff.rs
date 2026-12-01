@@ -105,6 +105,24 @@ impl MutationHandoff {
         self.deadline
     }
 
+    pub(crate) fn next_deadline(&self, native_slot_available: bool) -> Instant {
+        let can_send = native_slot_available
+            && self
+                .recipients
+                .values()
+                .filter(|delivery| matches!(delivery.state, DeliveryState::InFlight(_)))
+                .count()
+                < MAX_IN_FLIGHT;
+        self.recipients
+            .values()
+            .filter_map(|delivery| match delivery.state {
+                DeliveryState::Ready(at) if can_send => Some(at),
+                DeliveryState::InFlight(at) => Some(at),
+                _ => None,
+            })
+            .fold(self.deadline, Instant::min)
+    }
+
     pub(crate) fn acknowledges(&self, boundary: CheckpointBoundary) -> bool {
         boundary == self.expected
     }

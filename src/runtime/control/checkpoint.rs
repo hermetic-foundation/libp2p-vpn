@@ -683,6 +683,15 @@ impl CheckpointSync {
         self.retired.retain(|_, deadline| now < *deadline);
     }
 
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.publishers
+            .values()
+            .map(|session| session.deadline)
+            .chain(self.assemblers.values().map(|session| session.deadline))
+            .chain(self.retired.values().copied())
+            .min()
+    }
+
     #[must_use]
     pub fn stats(&self) -> CheckpointSyncStats {
         CheckpointSyncStats {

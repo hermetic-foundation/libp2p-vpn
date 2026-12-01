@@ -98,9 +98,14 @@ Matching advertisements permit catch-up only. Candidates are capped at 32 and
 expire after 15 seconds; the authenticated offer must pass core validation before
 it can authorize any peer. Public IPFS peers are not blindly queried for rosters.
 
-Periodic connected-peer refresh runs no more frequently than once per minute
-unless a higher advertised rank prompts catch-up. A capability advertisement
-does not establish global freshness.
+Startup, a new usable connection, or a material capability update can trigger
+bounded catch-up. An unchanged connection does not trigger periodic refresh.
+A capability advertisement does not establish global freshness.
+
+The runner wakes for checkpoint events and pending deadlines, not a recurring
+checkpoint tick. Packet admission and routes refresh at actual member expiry,
+including local expiry. Route cleanup and protected pairing completion schedule
+a retry only on failure.
 
 An incoming exact-base command advances the live refresh baseline only after
 durable installation. Higher offers, compatible names, the challenge, and the

@@ -52,6 +52,8 @@ use super::{
 pub(crate) const RESYNC_WINDOW: Duration = Duration::from_secs(15);
 const HOSTNAME_RETRY_WINDOW: Duration = Duration::from_secs(45);
 const MAX_HOSTNAME_RESYNC_ROUNDS: u8 = 3;
+const ENROLLMENT_FETCH_RETRIES: u8 = 2;
+const CHECKPOINT_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 struct PendingResync {
@@ -90,6 +92,7 @@ struct HostnameObservation {
     dirty_until: Option<Instant>,
     rounds_started: u8,
     last_connection: Option<ConnectionId>,
+    legacy_fetch_pending: bool,
 }
 
 impl HostnameObservation {
@@ -110,17 +113,45 @@ struct PendingMutationResponse {
     deadline: Instant,
 }
 
+struct CheckpointExpiry {
+    next_member: u64,
+    local: Option<u64>,
+}
+
+impl CheckpointExpiry {
+    fn from_state(state: &CooperativeMembershipState) -> Option<Self> {
+        let snapshot = &state.snapshot().payload;
+        let local = snapshot.member(state.local_peer())?.expires_at_unix_seconds;
+        let next_member = snapshot
+            .members
+            .iter()
+            .filter_map(|member| member.expires_at_unix_seconds)
+            .filter(|expiry| local.is_none_or(|local| *expiry < local))
+            .min()?;
+        Some(Self { next_member, local })
+    }
+
+    fn deadline(&self, now: Instant, wall_now: Duration) -> Option<Instant> {
+        if self.local.is_some_and(|local| local <= wall_now.as_secs()) {
+            return None;
+        }
+        now.checked_add(Duration::from_secs(self.next_member).saturating_sub(wall_now))
+    }
+}
+
 pub(crate) struct CheckpointRuntime {
     network_name: String,
     credentials: CheckpointCredentials,
     state: CooperativeMembershipState,
+    expiry: Option<CheckpointExpiry>,
     pending: Option<PendingResync>,
     last_selection: Option<BranchSelection>,
     transfer: CheckpointSync,
     requests: HashMap<request_response::OutboundRequestId, PendingCheckpointRequest>,
     responses: HashMap<request_response::InboundRequestId, (PeerId, SnapshotChallenge)>,
     attempted: HashSet<PeerId>,
-    next_resync: Instant,
+    progress_requested: bool,
+    sync_requested: bool,
     offers_accepted: u64,
     transfer_failures: u64,
     candidates: HashMap<PeerId, CheckpointCandidate>,
@@ -134,8 +165,11 @@ pub(crate) struct CheckpointRuntime {
     mutation_requests: HashMap<request_response::OutboundRequestId, Option<PeerId>>,
     mutation_responses: HashMap<request_response::InboundRequestId, PendingMutationResponse>,
     last_handoff: HandoffReport,
-    route_cleanup_pending: bool,
+    route_retry_at: Option<Instant>,
+    pairing_retry_at: Option<Instant>,
     enrollment_floor: Option<SnapshotRank>,
+    enrollment_retry_at: Option<Instant>,
+    enrollment_retries_left: u8,
     // Reconstructed from the protected pairing transaction before any resync can install grants.
     pairing_activation_blocked: bool,
 }
@@ -202,6 +236,9 @@ impl CheckpointRuntime {
         if blocked && !self.pairing_activation_blocked {
             self.last_selection = None;
             self.abort_page_requests(Instant::now());
+        }
+        if blocked != self.pairing_activation_blocked {
+            self.request_sync();
         }
         self.pairing_activation_blocked = blocked;
         Ok(())
@@ -465,6 +502,7 @@ impl CheckpointRuntime {
         Ok(Self {
             network_name,
             credentials,
+            expiry: CheckpointExpiry::from_state(&state),
             state,
             pending: None,
             last_selection: None,
@@ -472,7 +510,8 @@ impl CheckpointRuntime {
             requests: HashMap::new(),
             responses: HashMap::new(),
             attempted: HashSet::new(),
-            next_resync: Instant::now(),
+            progress_requested: true,
+            sync_requested: true,
             offers_accepted: 0,
             transfer_failures: 0,
             candidates: HashMap::new(),
@@ -482,8 +521,11 @@ impl CheckpointRuntime {
             mutation_requests: HashMap::new(),
             mutation_responses: HashMap::new(),
             last_handoff: HandoffReport::default(),
-            route_cleanup_pending: false,
+            route_retry_at: None,
+            pairing_retry_at: None,
             enrollment_floor,
+            enrollment_retry_at: None,
+            enrollment_retries_left: ENROLLMENT_FETCH_RETRIES,
             pairing_activation_blocked: false,
         })
     }
@@ -558,7 +600,7 @@ impl CheckpointRuntime {
         }
         lines.push(format!(
             "checkpoint_route_cleanup_pending {}",
-            usize::from(self.route_cleanup_pending)
+            usize::from(self.route_retry_at.is_some())
         ));
         let buffers = self.transfer.stats();
         let state = if self.pending.is_some() {
@@ -620,7 +662,9 @@ impl CheckpointRuntime {
     /// Catch-up gates a restored node. A live node keeps its already installed
     /// packet authority until the selected replacement is durable.
     pub(crate) fn begin_resync(&mut self, now: Instant) -> Result<(), RunnerError> {
-        self.begin_resync_until(now, now + RESYNC_WINDOW, None)
+        self.begin_resync_until(now, now + RESYNC_WINDOW, None)?;
+        self.request_progress();
+        Ok(())
     }
 
     fn begin_resync_until(
@@ -664,8 +708,72 @@ impl CheckpointRuntime {
         Ok(())
     }
 
+    pub(crate) fn request_progress(&mut self) {
+        self.progress_requested = true;
+    }
+
+    fn request_sync(&mut self) {
+        self.sync_requested = true;
+        self.request_progress();
+    }
+
     pub(crate) fn record_route_cleanup(&mut self, pending: bool) -> bool {
-        std::mem::replace(&mut self.route_cleanup_pending, pending) != pending
+        let was_pending = self.route_retry_at.is_some();
+        self.route_retry_at = pending.then(|| Instant::now() + CHECKPOINT_RETRY_BACKOFF);
+        was_pending != pending
+    }
+
+    pub(crate) fn route_retry_due(&self, now: Instant) -> bool {
+        self.route_retry_at.is_some_and(|at| now >= at)
+    }
+
+    pub(crate) fn pairing_finalization_due(&self, now: Instant) -> bool {
+        self.pairing_retry_at.is_none_or(|at| now >= at)
+    }
+
+    pub(crate) fn record_pairing_finalization(&mut self, retry: bool, now: Instant) {
+        self.pairing_retry_at = retry.then(|| now + CHECKPOINT_RETRY_BACKOFF);
+    }
+
+    pub(crate) fn next_work_at(&self, now: Instant, wall_now: Duration) -> Option<Instant> {
+        if self.progress_requested {
+            return Some(now);
+        }
+        let may_prune = self.pending.is_none()
+            && self.handoff.is_none()
+            && self.state.sync_state() == MembershipSyncState::Participating;
+        let expiry = self
+            .expiry
+            .as_ref()
+            .filter(|_| may_prune)
+            .and_then(|expiry| expiry.deadline(now, wall_now));
+        self.pending
+            .as_ref()
+            .map(|pending| pending.deadline)
+            .into_iter()
+            .chain(
+                self.requests
+                    .values()
+                    .filter(|owner| !owner.cancellation.is_aborted())
+                    .map(|owner| owner.deadline),
+            )
+            .chain(self.transfer.next_deadline())
+            .chain(self.candidates.values().map(|candidate| candidate.deadline))
+            .chain(
+                self.mutation_responses
+                    .values()
+                    .map(|response| response.deadline),
+            )
+            .chain(
+                self.handoff.as_ref().map(|handoff| {
+                    handoff.next_deadline(self.mutation_requests.len() < MAX_IN_FLIGHT)
+                }),
+            )
+            .chain(self.route_retry_at)
+            .chain(self.pairing_retry_at)
+            .chain(self.enrollment_retry_at)
+            .chain(expiry)
+            .min()
     }
 
     /// Matching advertisements permit bounded catch-up only, never packet access.
@@ -733,6 +841,7 @@ impl CheckpointRuntime {
                             .then_some(now + HOSTNAME_RETRY_WINDOW),
                         rounds_started: 0,
                         last_connection: None,
+                        legacy_fetch_pending: false,
                     });
             observation.hint_present = true;
             if observation.inventory != Some(inventory) {
@@ -747,6 +856,12 @@ impl CheckpointRuntime {
                         .unwrap_or(now + HOSTNAME_RETRY_WINDOW),
                 );
             }
+        }
+        if self.candidates.get(&peer).is_none_or(|candidate| {
+            candidate.descriptor != *descriptor
+                || candidate.hostname_inventory != capabilities.checkpoint_hostname_inventory
+        }) {
+            self.request_sync();
         }
         self.candidates.insert(
             peer,
@@ -767,11 +882,6 @@ impl CheckpointRuntime {
         now: Instant,
     ) {
         self.cleanup_hostname_observations(now);
-        if self.pairing_activation_blocked
-            || self.state.sync_state() != MembershipSyncState::Participating
-        {
-            return;
-        }
         let snapshot = &self.state.snapshot().payload;
         let Ok(rank) = snapshot.rank() else {
             return;
@@ -790,6 +900,7 @@ impl CheckpointRuntime {
                 dirty_until: None,
                 rounds_started: 0,
                 last_connection: None,
+                legacy_fetch_pending: false,
             });
         // Swarm IDs increase and are never reused. A high-water mark also rejects
         // a delayed duplicate from an older connection, without a connection ledger.
@@ -800,10 +911,16 @@ impl CheckpointRuntime {
             return;
         }
         observation.last_connection = Some(connection);
-        if observation.hint_present && !observation.consumed {
+        observation.legacy_fetch_pending = true;
+        if !self.pairing_activation_blocked
+            && self.state.sync_state() == MembershipSyncState::Participating
+            && observation.hint_present
+            && !observation.consumed
+        {
             observation.dirty_until = Some(now + HOSTNAME_RETRY_WINDOW);
             observation.rounds_started = 0;
         }
+        self.request_sync();
     }
 
     fn cleanup_hostname_observations(&mut self, now: Instant) {
@@ -898,6 +1015,16 @@ impl CheckpointRuntime {
             })
     }
 
+    fn legacy_fetch_due(&self, peer: PeerId, peers: &PeerCapabilities) -> bool {
+        self.hostname_observations
+            .get(&peer)
+            .is_some_and(|observation| observation.legacy_fetch_pending)
+            && !self.peer_has_hostname_hint(peer, peers)
+            && self
+                .peer_descriptor(peer, peers)
+                .is_some_and(|descriptor| descriptor.validate_for(self.anchor()).is_ok())
+    }
+
     pub(crate) fn sync_candidates(&self, now: Instant) -> impl Iterator<Item = PeerId> + '_ {
         self.candidates
             .iter()
@@ -937,9 +1064,10 @@ impl CheckpointRuntime {
         peers: &PeerCapabilities,
         now: Instant,
     ) -> Result<(), RunnerError> {
+        self.progress_requested = false;
         self.transfer.cleanup(now);
         for owner in self.requests.values() {
-            if now >= owner.deadline {
+            if now >= owner.deadline && !owner.cancellation.is_aborted() {
                 owner.cancellation.abort();
                 self.transfer
                     .cancel(owner.peer, &owner.request.challenge, now);
@@ -979,7 +1107,7 @@ impl CheckpointRuntime {
         });
         let legacy_connected = connected
             .iter()
-            .any(|peer| !self.peer_has_hostname_hint(*peer, peers));
+            .any(|peer| self.legacy_fetch_due(*peer, peers));
         let hostname_deadline = connected
             .iter()
             .filter_map(|peer| {
@@ -990,12 +1118,22 @@ impl CheckpointRuntime {
             .min()
             .map(|deadline| deadline.min(now + RESYNC_WINDOW));
         if self.pending.is_none() {
-            if self.state.sync_state() == MembershipSyncState::ResyncRequired
-                || (!connected.is_empty()
-                    && (higher_advertisement
-                        || (legacy_connected && now >= self.next_resync)
-                        || (self.pairing_activation_blocked && !self.pairing_remote_ready())))
+            let sync_requested = std::mem::take(&mut self.sync_requested);
+            let retry = self.enrollment_retry_at.is_some_and(|at| now >= at);
+            if retry {
+                self.enrollment_retry_at = None;
+                self.enrollment_retries_left -= 1;
+            }
+            if (retry && !connected.is_empty())
+                || (sync_requested
+                    && (self.state.sync_state() == MembershipSyncState::ResyncRequired
+                        || higher_advertisement
+                        || legacy_connected
+                        || (!connected.is_empty()
+                            && self.pairing_activation_blocked
+                            && !self.pairing_remote_ready())))
             {
+                self.enrollment_retry_at = None;
                 self.begin_resync_until(
                     now,
                     hostname_deadline.unwrap_or(now + RESYNC_WINDOW),
@@ -1038,7 +1176,6 @@ impl CheckpointRuntime {
             }
             if live_refresh
                 && !hostname_dirty
-                && self.peer_has_hostname_hint(peer, peers)
                 && self.peer_descriptor(peer, peers).is_none_or(|descriptor| {
                     self.state
                         .snapshot()
@@ -1046,6 +1183,7 @@ impl CheckpointRuntime {
                         .rank()
                         .is_ok_and(|rank| descriptor.rank() <= rank)
                 })
+                && !self.legacy_fetch_due(peer, peers)
             {
                 continue;
             }
@@ -1076,6 +1214,7 @@ impl CheckpointRuntime {
             self.attempted.insert(peer);
             let mut hostname_inventory = None;
             if let Some(observation) = self.hostname_observations.get_mut(&peer) {
+                observation.legacy_fetch_pending = false;
                 if observation.hint_present {
                     hostname_inventory = observation.inventory;
                 }
@@ -1122,6 +1261,7 @@ impl CheckpointRuntime {
         now: Instant,
         wall_now: u64,
     ) {
+        self.request_progress();
         match event {
             request_response::Event::Message {
                 peer,
@@ -1296,6 +1436,7 @@ impl CheckpointRuntime {
 
     fn retire_outbound(&mut self, request_id: request_response::OutboundRequestId, now: Instant) {
         if let Some(owner) = self.requests.remove(&request_id) {
+            self.request_progress();
             self.transfer_failures = self.transfer_failures.saturating_add(1);
             owner.cancellation.abort();
             self.transfer
@@ -1316,7 +1457,6 @@ impl CheckpointRuntime {
         // are inert until the exact native terminal event releases their slot.
         self.abort_page_requests(now);
         self.attempted.clear();
-        self.next_resync = now + Duration::from_mins(1);
     }
 
     pub(crate) fn collect_offer(
@@ -1372,8 +1512,14 @@ impl CheckpointRuntime {
             && (!selection.observed_remote_offer
                 || candidate.snapshot().payload.rank().map_err(core_error)? < floor)
         {
+            if self.enrollment_retries_left > 0 && !self.attempted.is_empty() {
+                self.enrollment_retry_at = Some(now + CHECKPOINT_RETRY_BACKOFF);
+            }
             self.pending = None;
             self.retire_resync(now);
+            if self.sync_requested {
+                self.request_progress();
+            }
             return Ok(None);
         }
         self.persist_then_install(candidate, store, forwarder, wall_now)?;
@@ -1565,6 +1711,7 @@ impl CheckpointRuntime {
         now: Instant,
         wall_now: u64,
     ) -> bool {
+        self.request_progress();
         self.cleanup_mutation_responses(now);
         self.finish_handoff_if_due(now);
         match event {
@@ -1687,6 +1834,7 @@ impl CheckpointRuntime {
         now: Instant,
     ) {
         self.cleanup_mutation_responses(now);
+        self.request_progress();
         match event {
             request_response::Event::Message {
                 message: Message::Response { request_id, .. },
@@ -1945,11 +2093,14 @@ impl CheckpointRuntime {
             self.install_gated(candidate, forwarder, wall_now)?;
             return Err(error.into());
         }
+        self.expiry = CheckpointExpiry::from_state(&candidate);
         self.state = candidate;
+        self.request_progress();
         if authority_changed {
             self.abort_page_requests(Instant::now());
         }
         self.enrollment_floor = None;
+        self.enrollment_retry_at = None;
         if self.handoff.as_ref().is_some_and(|handoff| {
             self.state
                 .snapshot()
@@ -1977,6 +2128,7 @@ impl CheckpointRuntime {
         }) {
             // A qualifying replacement is already visible on disk; retry it, not the seed.
             self.enrollment_floor = None;
+            self.enrollment_retry_at = None;
         }
         self.state = CooperativeMembershipState::restore(
             self.credentials.capability()?,
@@ -1984,8 +2136,10 @@ impl CheckpointRuntime {
             candidate.retained(),
         )
         .map_err(core_error)?;
+        self.expiry = CheckpointExpiry::from_state(&self.state);
         self.pending = None;
         self.retire_resync(Instant::now());
+        self.request_sync();
         self.cancel_handoff();
         let update = forwarder.prepare_checkpoint_update(&self.state, self.anchor(), wall_now)?;
         forwarder.commit_checkpoint_update(update)?;
@@ -5150,10 +5304,12 @@ mod tests {
         local.begin_resync(now).unwrap();
         let peers = PeerCapabilities::default();
         tokio::time::timeout(Duration::from_secs(10), async {
-            let mut tick = tokio::time::interval(Duration::from_millis(10));
             loop {
+                let deadline = local.next_work_at(Instant::now(), Duration::from_secs(WALL_NOW));
                 tokio::select! {
-                    _ = tick.tick() => {local.drive_sync(&mut local_node.swarm, &peers, Instant::now()).unwrap();}
+                    _ = super::super::runner::wait_for_deadline(deadline) => {
+                        local.drive_sync(&mut local_node.swarm, &peers, Instant::now()).unwrap();
+                    }
                     event = local_node.swarm.select_next_some() => {
                         if matches!(event, SwarmEvent::ConnectionEstablished { .. }) {
                             let descriptor = ControlCapabilities::local("lab", None, 1280)
