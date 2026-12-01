@@ -241,7 +241,7 @@ const DISCOVERED_ADDRESS_TTL: Duration = Duration::from_mins(60);
 const DISCOVERED_ADDRESS_FAILURE_BACKOFF_BASE: Duration = Duration::from_secs(10);
 const DISCOVERED_ADDRESS_FAILURE_BACKOFF_MAX: Duration = Duration::from_mins(5);
 const RECOVERY_DIAL_STATE_TTL: Duration = Duration::from_secs(5 * 60 + 10);
-const MIN_QUEUE_EXPIRY_INTERVAL: Duration = Duration::from_millis(10);
+const STATE_EXPIRY_INTERVAL: Duration = Duration::from_secs(3);
 const SERVICE_STATUS_NONCE: u64 = 1;
 const PATH_PROBE_MTU_STEP: u16 = 64;
 const PATH_PROBE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -2130,11 +2130,7 @@ where
         kademlia_membership_records_key.as_ref(),
         &previous_membership_tags,
     );
-    let mut timers = RuntimeTimers::new(
-        metrics_interval,
-        !kademlia_lookup_keys.is_empty(),
-        queue_config,
-    );
+    let mut timers = RuntimeTimers::new(metrics_interval, !kademlia_lookup_keys.is_empty());
     let mut kademlia_maintenance = KademliaMaintenance::new(Instant::now());
     let mut packet_endpoint_candidates = node.packet_endpoint_candidates.clone();
     for listener in packet_plane.snapshot().listeners {
@@ -2810,17 +2806,33 @@ where
                         let members = &queue_runtime.discovered_peer_addresses.member_rounds;
                         let mut wakes_member = false;
                         let mut demand_peer = None;
-                        if let Err(error) = forwarder.enqueue_tun_packet_with_recovery(&mut queues, packet, |peer| {
+                        let expired_before = queues.expired_packet_count();
+                        let enqueue = forwarder.enqueue_tun_packet_with_recovery(&mut queues, packet, |peer| {
                             demand_peer = Some(PeerId::from_libp2p(peer));
-                            wakes_member = members.get(&peer).is_some_and(peer_recovery::PeerRecovery::awaiting_demand);
+                            wakes_member = members.get(&peer).is_some_and(|round| round.awaiting_demand(Instant::now()));
                             wakes_member
-                        }) {
-                            metrics.record_outbound_drop(outbound_drop_reason(&error));
-                            eprintln!("dropping outbound packet: {error:?}");
-                        } else if wakes_member {
-                            queue_runtime.last_blocked_queue_redial = None;
-                            timers.redial.reset_immediately();
+                        });
+                        match enqueue {
+                            Ok(peer) => {
+                                let now = Instant::now();
+                                if let Some(transport) = forwarder.transport_peer_for_overlay(peer)
+                                    && let Some(round) = queue_runtime.discovered_peer_addresses.member_rounds.get_mut(&transport)
+                                    && !round.has_usable_path()
+                                    && let Some(expiry) = queues.latest_packet_expiry(peer, now)
+                                {
+                                    round.observe_queued_demand(now, expiry);
+                                }
+                                if wakes_member {
+                                    queue_runtime.last_blocked_queue_redial = None;
+                                    timers.redial.reset_immediately();
+                                }
+                            }
+                            Err(error) => {
+                                metrics.record_outbound_drop(outbound_drop_reason(&error));
+                                eprintln!("dropping outbound packet: {error:?}");
+                            }
                         }
+                        record_queue_expiry(&queues, expired_before, &metrics);
                         if let Some(peer) = demand_peer
                             && peer_capabilities.get(peer).is_some_and(|caps| caps.supports_datagram_packet_path())
                             && !has_healthy_path_kind(&paths, peer, PathKind::DirectQuicDatagram)
@@ -3054,11 +3066,20 @@ where
                         peer,
                         || admitted_packet_stream(&node.swarm, &forwarder, &paths, &connection_epochs, peer),
                     ).can_send(),
-                    |peer| queues.peer_stats(peer).queued_packets > 0
-                        || queue_runtime.packet_in_flight.has_application_work(peer)
-                        || forwarder.transport_peer_for_overlay(peer).is_some_and(|transport| {
-                            membership_record_syncs.member_control_work(transport, Instant::now())
-                        }),
+                    |peer, now| {
+                        if queue_runtime.packet_in_flight.has_application_work(peer)
+                            || forwarder.transport_peer_for_overlay(peer).is_some_and(|transport| {
+                                membership_record_syncs.member_control_work(transport, now)
+                            })
+                        {
+                            peer_recovery::RecoveryDemand::OtherWork
+                        } else {
+                            queues.latest_packet_expiry(peer, now).map_or(
+                                peer_recovery::RecoveryDemand::None,
+                                peer_recovery::RecoveryDemand::Packet,
+                            )
+                        }
+                    },
                 );
                 let recovery = &mut queue_runtime.discovered_peer_addresses;
                 let cancelled = recovery.recovery_queries.cancel_data_queries(
@@ -3151,7 +3172,7 @@ where
                             packet_plane_quic.as_ref(),
                             peer,
                         ),
-                        |peer| queues.peer_stats(peer).queued_packets > 0
+                        |peer| queues.peer_has_fresh_packet(peer, now)
                             || queue_runtime.packet_in_flight.has_application_work(peer),
                     );
                 if recovery_cooldown {
@@ -3231,8 +3252,7 @@ where
                     }
                 }
             }
-            _ = timers.queue_expiry.tick() => {
-                expire_outbound_queue(&mut queues, &metrics);
+            _ = timers.state_expiry.tick() => {
                 let expired_replay_sessions = forwarder.expire_replay_sessions();
                 if expired_replay_sessions > 0 {
                     let count = expired_replay_sessions.to_string();
@@ -4381,7 +4401,7 @@ struct RuntimeTimers {
     metrics: Option<tokio::time::Interval>,
     redial: tokio::time::Interval,
     kademlia_maintenance: Option<tokio::time::Interval>,
-    queue_expiry: tokio::time::Interval,
+    state_expiry: tokio::time::Interval,
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -5459,11 +5479,7 @@ fn refresh_pairing_relay_dependencies(
 }
 
 impl RuntimeTimers {
-    fn new(
-        metrics_interval: Option<Duration>,
-        kademlia_enabled: bool,
-        queue_config: QueueConfig,
-    ) -> Self {
+    fn new(metrics_interval: Option<Duration>, kademlia_enabled: bool) -> Self {
         // Recovery examines current state; replaying missed ticks only repeats work.
         let recovery_interval = |period| {
             let mut timer = tokio::time::interval(period);
@@ -5475,7 +5491,7 @@ impl RuntimeTimers {
             redial: recovery_interval(REDIAL_INTERVAL),
             kademlia_maintenance: kademlia_enabled
                 .then(|| recovery_interval(KADEMLIA_MAINTENANCE_POLL_INTERVAL)),
-            queue_expiry: recovery_interval(queue_expiry_interval(queue_config.max_packet_age())),
+            state_expiry: recovery_interval(STATE_EXPIRY_INTERVAL),
         }
     }
 
@@ -5484,7 +5500,7 @@ impl RuntimeTimers {
         if let Some(tick) = &mut self.kademlia_maintenance {
             tick.tick().await;
         }
-        self.queue_expiry.tick().await;
+        self.state_expiry.tick().await;
     }
 }
 
@@ -9810,15 +9826,11 @@ fn push_log_value(line: &mut String, value: &str) {
     line.push('"');
 }
 
-fn queue_expiry_interval(max_packet_age: Duration) -> Duration {
-    max_packet_age.clamp(MIN_QUEUE_EXPIRY_INTERVAL, REDIAL_INTERVAL)
-}
-
-fn expire_outbound_queue(queues: &mut PeerQueues, metrics: &RuntimeMetrics) {
-    let expired_before = queues.total_stats().expired_packets;
-    queues.drop_expired(std::time::Instant::now());
-    let expired_after = queues.total_stats().expired_packets;
-    metrics.record_outbound_queue_expired(expired_after.saturating_sub(expired_before));
+fn record_queue_expiry(queues: &PeerQueues, expired_before: u64, metrics: &RuntimeMetrics) {
+    let expired = queues.expired_packet_count().saturating_sub(expired_before);
+    if expired > 0 {
+        metrics.record_outbound_queue_expired(expired);
+    }
 }
 
 fn expire_discovered_peer_addresses(
@@ -12906,7 +12918,7 @@ impl DiscoveredPeerAddresses {
         now: Instant,
         static_routes: Option<&[(Libp2pPeerId, Multiaddr)]>,
         mut usable_path: impl FnMut(PeerId) -> bool,
-        mut application_work: impl FnMut(PeerId) -> bool,
+        mut application_work: impl FnMut(PeerId, Instant) -> peer_recovery::RecoveryDemand,
     ) {
         for peer in forwarder.configured_overlay_peers() {
             let Some(transport) = forwarder.transport_peer_for_overlay(peer) else {
@@ -12919,12 +12931,12 @@ impl DiscoveredPeerAddresses {
                 state.stand_down();
             } else {
                 let usable = usable_path(peer);
-                let demand = application_work(peer);
+                let demand = application_work(peer, now);
                 state.observe(now, usable, demand);
                 if !usable && let Some(routes) = static_routes {
                     state.finish_if_known_routes_exhausted(
                         now,
-                        demand,
+                        demand.pending_at(now),
                         REDIAL_INTERVAL,
                         routes
                             .iter()
@@ -13327,7 +13339,7 @@ impl DiscoveredPeerAddresses {
                 // cannot suppress recovery while application work or a live path
                 // makes the offline exception inapplicable.
                 self.recovery_queries.should_query_data(peer, now)
-                    || (self.offline.has_work_or_path(peer)
+                    || (self.offline.has_work_or_path(peer, now)
                         && self.recovery_queries.should_query(peer, now))
             } else {
                 self.recovery_queries.should_query(peer, now)
@@ -13817,7 +13829,7 @@ async fn drain_outbound_queue_with_probes(
             &[("requests", &expired_in_flight.to_string())],
         );
     }
-    expire_outbound_queue(queues, context.metrics);
+    let expired_before = queues.expired_packet_count();
     while let Some(packet) = queues.dequeue_ready_packet(|peer, packet| {
         let decision = context.admitted_transport(swarm, forwarder, peer);
         packet_in_flight_allows(context.packet_in_flight, packet, decision) && decision.can_send()
@@ -13872,43 +13884,43 @@ async fn drain_outbound_queue_with_probes(
             }
         }
     }
-    if queues.total_stats().queued_packets > 0 {
-        let mut blocked_by_window = false;
-        let mut blocked_by_path = false;
-        for peer in queues.queued_peers() {
-            let decision = context.admitted_transport(swarm, forwarder, peer);
-            if decision.can_send()
-                && !queues.peer_has_ready_packet(peer, |packet| {
-                    packet_in_flight_allows(context.packet_in_flight, packet, decision)
-                })
-            {
-                blocked_by_window = true;
-                continue;
-            }
-            blocked_by_path = true;
-            if let Some(probes) = probes.as_deref_mut() {
-                probes.on_recovery_demand(peer, context, Instant::now());
-            }
-            if let PacketTransportDecision::Blocked {
-                reason: PacketTransportBlockReason::LocalQuicDatagramsUnavailable,
-                ..
-            } = decision
-            {
-                context.metrics.record_outbound_quic_datagram_unavailable();
-            }
+    record_queue_expiry(queues, expired_before, context.metrics);
+    let now = Instant::now();
+    let mut blocked_by_window = false;
+    let mut blocked_by_path = false;
+    for peer in queues.peers_with_fresh_packets(now) {
+        let decision = context.admitted_transport(swarm, forwarder, peer);
+        if decision.can_send()
+            && !queues.peer_has_ready_packet(peer, |packet| {
+                packet_in_flight_allows(context.packet_in_flight, packet, decision)
+            })
+        {
+            blocked_by_window = true;
+            continue;
         }
-        if blocked_by_window {
-            context
-                .metrics
-                .record_outbound_queue_blocked_packet_window();
+        blocked_by_path = true;
+        if let Some(probes) = probes.as_deref_mut() {
+            probes.on_recovery_demand(peer, context, now);
         }
-        if blocked_by_path {
-            context
-                .metrics
-                .record_outbound_queue_blocked_no_supported_path();
-            if should_redial_blocked_queue(context.last_blocked_queue_redial, Instant::now()) {
-                dial_blocked_queue_peers(swarm, forwarder, queues, context);
-            }
+        if let PacketTransportDecision::Blocked {
+            reason: PacketTransportBlockReason::LocalQuicDatagramsUnavailable,
+            ..
+        } = decision
+        {
+            context.metrics.record_outbound_quic_datagram_unavailable();
+        }
+    }
+    if blocked_by_window {
+        context
+            .metrics
+            .record_outbound_queue_blocked_packet_window();
+    }
+    if blocked_by_path {
+        context
+            .metrics
+            .record_outbound_queue_blocked_no_supported_path();
+        if should_redial_blocked_queue(context.last_blocked_queue_redial, now) {
+            dial_blocked_queue_peers(swarm, forwarder, queues, context);
         }
     }
 }
@@ -14588,27 +14600,28 @@ fn dial_blocked_queue_peers(
     context: &mut QueueDrainContext<'_>,
 ) {
     let now = Instant::now();
-    let blocked_transport_peers = queues
-        .queued_peers()
-        .filter(|peer| {
-            !context
-                .admitted_transport(swarm, forwarder, *peer)
-                .can_send()
-        })
-        .filter_map(|peer| forwarder.transport_peer_for_overlay(peer))
-        .collect::<HashSet<_>>();
-    if blocked_transport_peers.is_empty() {
-        return;
-    }
-
-    for peer in &blocked_transport_peers {
+    let mut blocked_transport_peers = HashSet::new();
+    for overlay in queues.peers_with_fresh_packets(now) {
+        if context.admitted_transport(swarm, forwarder, overlay).can_send() {
+            continue;
+        }
+        let (Some(peer), Some(expiry)) = (
+            forwarder.transport_peer_for_overlay(overlay),
+            queues.latest_packet_expiry(overlay, now),
+        ) else {
+            continue;
+        };
         if let Some(round) = context
             .discovered_peer_addresses
             .member_rounds
-            .get_mut(peer)
+            .get_mut(&peer)
         {
-            round.observe(now, false, true);
+            round.observe_queued_demand(now, expiry);
         }
+        blocked_transport_peers.insert(peer);
+    }
+    if blocked_transport_peers.is_empty() {
+        return;
     }
     let discovered_addresses = context.discovered_peer_addresses.redial_candidates_at(now);
     redial_selected_addresses(
@@ -29879,13 +29892,13 @@ mod tests {
 
     #[tokio::test]
     async fn recovery_timers_coalesce_missed_deadlines_and_resume() {
-        let mut timers = RuntimeTimers::new(None, true, QueueConfig::default());
+        let mut timers = RuntimeTimers::new(None, true);
         timers.prime().await;
         let mut replayed = Vec::new();
         for (name, timer) in [
             ("redial", &mut timers.redial),
             ("kademlia", timers.kademlia_maintenance.as_mut().unwrap()),
-            ("queue_expiry", &mut timers.queue_expiry),
+            ("state_expiry", &mut timers.state_expiry),
         ] {
             let observed_at = tokio::time::Instant::now();
             let overdue = observed_at - timer.period() * 4 - timer.period() / 2;
@@ -37031,23 +37044,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_expiry_interval_is_bounded_by_ttl_and_redial_interval() {
-        assert_eq!(
-            queue_expiry_interval(Duration::from_millis(1)),
-            MIN_QUEUE_EXPIRY_INTERVAL
-        );
-        assert_eq!(
-            queue_expiry_interval(Duration::from_millis(250)),
-            Duration::from_millis(250)
-        );
-        assert_eq!(
-            queue_expiry_interval(Duration::from_secs(11)),
-            REDIAL_INTERVAL
-        );
-    }
-
-    #[test]
-    fn expire_outbound_queue_records_expired_drops() {
+    fn dequeue_records_expired_drops_in_runtime_metrics() {
         let now = std::time::Instant::now();
         let expired_at = now
             .checked_sub(Duration::from_millis(101))
@@ -37071,7 +37068,9 @@ mod tests {
             .expect("fresh packet");
         let metrics = RuntimeMetrics::default();
 
-        expire_outbound_queue(&mut queues, &metrics);
+        let expired_before = queues.expired_packet_count();
+        assert!(queues.dequeue_ready_packet(|_, _| false).is_none());
+        record_queue_expiry(&queues, expired_before, &metrics);
 
         let snapshot = metrics.snapshot(queues.total_stats());
         assert_eq!(snapshot.outbound_dropped_packets, 1);
@@ -41339,7 +41338,7 @@ mod tests {
             .member_rounds
             .get_mut(&first)
             .unwrap()
-            .observe(idle_at, false, false);
+            .observe(idle_at, false, peer_recovery::RecoveryDemand::None);
 
         config
             .peers
@@ -41350,7 +41349,7 @@ mod tests {
                 .unwrap(),
         );
         recovery.add_authorized_member_rounds(&forwarder, idle_at, None);
-        assert!(recovery.member_rounds[&first].awaiting_demand());
+        assert!(recovery.member_rounds[&first].awaiting_demand(idle_at));
         assert!(recovery.member_rounds[&second].searching_at(idle_at));
 
         config.peers.remove(0);
@@ -41384,7 +41383,7 @@ mod tests {
                 .member_rounds
                 .get_mut(&peer)
                 .unwrap()
-                .observe(time, usable, false);
+                .observe(time, usable, peer_recovery::RecoveryDemand::None);
         };
         observe(now + Duration::from_secs(1), true);
         observe(now + Duration::from_secs(21), false);
@@ -41434,12 +41433,12 @@ mod tests {
                 .unwrap()
                 .observe(expired, false, demand);
         };
-        observe(&mut recovery, false);
+        observe(&mut recovery, peer_recovery::RecoveryDemand::None);
         assert!(!recovery.should_query_recovery_discovery_at(peer, expired));
         assert!(!recovery.should_attempt_recovery_dial_at(peer, &first, expired));
         assert!(recovery.should_attempt_recovery_dial_at(infrastructure, &first, expired));
 
-        observe(&mut recovery, true);
+        observe(&mut recovery, peer_recovery::RecoveryDemand::OtherWork);
         assert!(recovery.should_query_recovery_discovery_at(peer, expired));
         assert!(recovery.should_attempt_recovery_dial_at(peer, &first, expired));
     }
@@ -45068,7 +45067,7 @@ mod tests {
             node.kademlia_rendezvous_key.as_ref(),
             &[],
         );
-        let timers = RuntimeTimers::new(None, !lookup_keys.is_empty(), config.queue);
+        let timers = RuntimeTimers::new(None, !lookup_keys.is_empty());
         assert!(timers.kademlia_maintenance.is_none());
 
         let local = *node.swarm.local_peer_id();

@@ -1,5 +1,7 @@
 use std::time::{Duration, Instant};
 
+use crate::queue::PacketExpiry;
+
 const SEARCH_TIME: Duration = Duration::from_secs(75);
 const STABILITY_TIME: Duration = Duration::from_secs(90);
 const ACTIVE_BACKOFF: Duration = Duration::from_secs(5);
@@ -30,6 +32,24 @@ pub(super) struct RecoveryRound<C> {
     usable_since: Option<Instant>,
     attempted: Vec<(RouteClass, C, Instant)>,
     lookups: u8,
+    required_demand: Option<RecoveryDemand>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RecoveryDemand {
+    None,
+    Packet(PacketExpiry),
+    OtherWork,
+}
+
+impl RecoveryDemand {
+    pub(super) fn pending_at(self, now: Instant) -> bool {
+        match self {
+            Self::None => false,
+            Self::Packet(expiry) => expiry.is_fresh_at(now),
+            Self::OtherWork => true,
+        }
+    }
 }
 
 impl<C: Eq> PeerRecovery<C> {
@@ -88,19 +108,30 @@ impl<C: Eq> PeerRecovery<C> {
     }
 
     pub(super) fn start_with_discovery_after(now: Instant, discovery_after: Instant) -> Self {
+        Self::start_round(now.max(discovery_after), None)
+    }
+
+    fn start_round(start: Instant, required_demand: Option<RecoveryDemand>) -> Self {
         Self::Searching(RecoveryRound {
-            deadline: now.max(discovery_after) + SEARCH_TIME,
+            deadline: start + SEARCH_TIME,
             usable_since: None,
             attempted: Vec::new(),
             lookups: 0,
+            required_demand,
         })
     }
 
-    pub(super) fn observe(&mut self, now: Instant, usable: bool, demand: bool) {
+    pub(super) fn observe(&mut self, now: Instant, usable: bool, demand: RecoveryDemand) {
+        if !usable && self.required_demand_expired(now) {
+            self.finish(now, false);
+        }
         match self {
             Self::Ready if !usable => *self = Self::start(now),
             Self::Ready => {}
             Self::Searching(round) => {
+                if round.required_demand.is_some() {
+                    round.required_demand = Some(demand);
+                }
                 if usable {
                     let since = *round.usable_since.get_or_insert(now);
                     if now.saturating_duration_since(since) >= STABILITY_TIME {
@@ -108,8 +139,12 @@ impl<C: Eq> PeerRecovery<C> {
                     }
                 } else {
                     round.usable_since = None;
-                    if now >= round.deadline {
-                        self.finish(now, demand);
+                    if now >= round.deadline
+                        || round
+                            .required_demand
+                            .is_some_and(|work| !work.pending_at(now))
+                    {
+                        self.finish(now, demand.pending_at(now));
                     }
                 }
             }
@@ -124,13 +159,25 @@ impl<C: Eq> PeerRecovery<C> {
                     }
                 } else {
                     *usable_since = None;
-                    if !demand {
+                    if !demand.pending_at(now) {
                         *demand_retry_at = None;
                     } else if demand_retry_at.is_none_or(|retry_at| now >= retry_at) {
-                        *self = Self::start(now);
+                        *self = Self::start_round(now, Some(demand));
                     }
                 }
             }
+        }
+    }
+
+    pub(super) fn observe_queued_demand(&mut self, now: Instant, expiry: PacketExpiry) {
+        if !matches!(
+            self,
+            Self::Searching(RecoveryRound {
+                required_demand: Some(RecoveryDemand::OtherWork),
+                ..
+            })
+        ) {
+            self.observe(now, false, RecoveryDemand::Packet(expiry));
         }
     }
 
@@ -176,7 +223,9 @@ impl<C: Eq> PeerRecovery<C> {
     }
 
     pub(super) fn searching_at(&self, now: Instant) -> bool {
-        matches!(self, Self::Searching(round) if now < round.deadline && round.usable_since.is_none())
+        matches!(self, Self::Searching(round) if now < round.deadline
+            && round.usable_since.is_none()
+            && round.required_demand.is_none_or(|work| work.pending_at(now)))
     }
 
     pub(super) fn has_usable_path(&self) -> bool {
@@ -187,14 +236,19 @@ impl<C: Eq> PeerRecovery<C> {
         }
     }
 
-    pub(super) fn awaiting_demand(&self) -> bool {
+    pub(super) fn awaiting_demand(&self, now: Instant) -> bool {
         matches!(
             self,
             Self::Waiting {
                 usable_since: None,
                 demand_retry_at: None
             }
-        )
+        ) || self.required_demand_expired(now)
+    }
+
+    fn required_demand_expired(&self, now: Instant) -> bool {
+        matches!(self, Self::Searching(round) if round.usable_since.is_none()
+            && round.required_demand.is_some_and(|demand| !demand.pending_at(now)))
     }
 
     pub(super) fn can_dial(&self, now: Instant, class: RouteClass, candidate: &C) -> bool {
@@ -246,7 +300,12 @@ impl<C: Eq> PeerRecovery<C> {
 
     pub(super) fn lookup_deadline(&self, now: Instant) -> Option<Instant> {
         if let Self::Searching(round) = self {
-            Some(round.deadline.min(now + LOOKUP_SLOT_TIME))
+            let slot = round.deadline.min(now + LOOKUP_SLOT_TIME);
+            if let Some(RecoveryDemand::Packet(PacketExpiry::At(expiry))) = round.required_demand {
+                Some(slot.min(expiry))
+            } else {
+                Some(slot)
+            }
         } else {
             None
         }
@@ -267,6 +326,51 @@ impl<C: Eq> PeerRecovery<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expired_packet_stops_queue_only_recovery_even_before_next_event() {
+        let now = Instant::now();
+        let expiry = now + Duration::from_secs(2);
+        let after_expiry = expiry + Duration::from_nanos(1);
+        let mut peer = PeerRecovery::Ready;
+        assert!(peer.path_lost(now));
+        peer.finish(now, false);
+
+        peer.observe_queued_demand(now, PacketExpiry::At(expiry));
+        assert_eq!(peer.lookup_deadline(now), Some(expiry));
+        assert!(peer.record_dial(now, RouteClass::Relay, "previous relay"));
+        assert!(peer.can_dial(expiry, RouteClass::Direct, &"known"));
+        assert!(peer.can_lookup(expiry));
+        assert!(!peer.can_dial(after_expiry, RouteClass::Direct, &"known"));
+        assert!(!peer.can_lookup(after_expiry));
+
+        assert!(peer.awaiting_demand(after_expiry));
+        peer.observe_queued_demand(
+            after_expiry,
+            PacketExpiry::At(after_expiry + Duration::from_secs(2)),
+        );
+        assert!(peer.can_dial(after_expiry, RouteClass::Relay, &"previous relay"));
+    }
+
+    #[test]
+    fn overlapping_queued_demand_extends_the_window_without_resetting_attempts() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        let first_expiry = now + Duration::from_secs(2);
+        let second_expiry = later + Duration::from_secs(2);
+        let mut peer = PeerRecovery::Ready;
+        assert!(peer.path_lost(now));
+        peer.finish(now, false);
+
+        peer.observe_queued_demand(now, PacketExpiry::At(first_expiry));
+        assert!(peer.record_dial(now, RouteClass::Direct, "known"));
+        peer.observe_queued_demand(later, PacketExpiry::At(second_expiry));
+
+        let after_first = first_expiry + Duration::from_nanos(1);
+        assert!(peer.can_lookup(after_first));
+        assert!(!peer.can_dial(after_first, RouteClass::Direct, &"known"));
+        assert!(!peer.can_lookup(second_expiry + Duration::from_nanos(1)));
+    }
 
     #[test]
     fn failed_candidates_do_not_spend_other_route_classes() {
@@ -290,19 +394,19 @@ mod tests {
         assert!(peer.record_dial(start, RouteClass::Relay, "first"));
         assert!(peer.record_lookup(start));
         let up = start + Duration::from_secs(20);
-        peer.observe(up, true, false);
+        peer.observe(up, true, RecoveryDemand::None);
         assert!(!peer.can_dial(up, RouteClass::Direct, &"other"));
         let down = up + Duration::from_secs(23);
-        peer.observe(down, false, false);
+        peer.observe(down, false, RecoveryDemand::None);
         assert!(!peer.can_dial(down, RouteClass::Relay, &"first"));
         assert!(peer.record_dial(down, RouteClass::Relay, "second"));
         assert!(peer.record_lookup(down));
         assert!(!peer.record_lookup(down));
         let expired = start + SEARCH_TIME;
-        peer.observe(expired, false, false);
-        peer.observe(expired + ACTIVE_BACKOFF, false, false);
+        peer.observe(expired, false, RecoveryDemand::None);
+        peer.observe(expired + ACTIVE_BACKOFF, false, RecoveryDemand::None);
         assert!(!peer.can_dial(expired, RouteClass::Direct, &"other"));
-        peer.observe(expired + ACTIVE_BACKOFF, false, true);
+        peer.observe(expired + ACTIVE_BACKOFF, false, RecoveryDemand::OtherWork);
         assert!(peer.can_dial(expired + ACTIVE_BACKOFF, RouteClass::Direct, &"other"));
     }
 
@@ -312,13 +416,13 @@ mod tests {
         let mut peer = PeerRecovery::start(start);
         assert!(peer.record_dial(start, RouteClass::Direct, "first"));
         let up = start + SEARCH_TIME - Duration::from_secs(1);
-        peer.observe(up, true, false);
-        peer.observe(start + SEARCH_TIME, true, false);
+        peer.observe(up, true, RecoveryDemand::None);
+        peer.observe(start + SEARCH_TIME, true, RecoveryDemand::None);
         assert!(!peer.searching_at(start + SEARCH_TIME));
         let stable_at = up + STABILITY_TIME;
-        peer.observe(stable_at, true, false);
+        peer.observe(stable_at, true, RecoveryDemand::None);
         assert_eq!(peer, PeerRecovery::Ready);
-        peer.observe(stable_at, false, false);
+        peer.observe(stable_at, false, RecoveryDemand::None);
         assert!(peer.can_dial(stable_at, RouteClass::Direct, &"first"));
     }
 
@@ -328,11 +432,11 @@ mod tests {
         let mut peer = PeerRecovery::<()>::start(now);
         peer.finish(now, false);
         let incoming = now + Duration::from_secs(10);
-        peer.observe(incoming, true, false);
+        peer.observe(incoming, true, RecoveryDemand::None);
         let closed = incoming + Duration::from_secs(23);
-        peer.observe(closed, false, false);
+        peer.observe(closed, false, RecoveryDemand::None);
         assert!(!peer.searching_at(closed));
-        peer.observe(closed, false, true);
+        peer.observe(closed, false, RecoveryDemand::OtherWork);
         assert!(peer.searching_at(closed));
     }
 
@@ -341,10 +445,10 @@ mod tests {
         let now = Instant::now();
         let mut peer = PeerRecovery::<()>::start(now);
         peer.finish(now, true);
-        peer.observe(now, false, true);
+        peer.observe(now, false, RecoveryDemand::OtherWork);
         assert!(!peer.searching_at(now));
         let retry = now + ACTIVE_BACKOFF;
-        peer.observe(retry, false, true);
+        peer.observe(retry, false, RecoveryDemand::OtherWork);
         assert!(peer.searching_at(retry));
     }
 
@@ -361,9 +465,9 @@ mod tests {
     fn a_replacement_lost_after_the_search_deadline_enters_fallback() {
         let now = Instant::now();
         let mut peer = PeerRecovery::<()>::start(now);
-        peer.observe(now + Duration::from_secs(1), true, false);
-        peer.observe(now + SEARCH_TIME, false, false);
-        assert!(peer.awaiting_demand());
+        peer.observe(now + Duration::from_secs(1), true, RecoveryDemand::None);
+        peer.observe(now + SEARCH_TIME, false, RecoveryDemand::None);
+        assert!(peer.awaiting_demand(now + SEARCH_TIME));
     }
 
     #[test]
@@ -376,7 +480,11 @@ mod tests {
         assert!(peer.searching_at(now + timeout));
         peer.finish_if_known_routes_exhausted(now + timeout, true, timeout, ["relay"]);
         assert!(!peer.searching_at(now + timeout));
-        peer.observe(now + timeout + ACTIVE_BACKOFF, false, true);
+        peer.observe(
+            now + timeout + ACTIVE_BACKOFF,
+            false,
+            RecoveryDemand::OtherWork,
+        );
         assert!(peer.can_dial(now + timeout + ACTIVE_BACKOFF, RouteClass::Relay, &"relay"));
     }
 
@@ -388,7 +496,7 @@ mod tests {
         assert!(!peer.searching_at(now));
         peer.path_changed(now);
         assert!(peer.searching_at(now));
-        peer.observe(now, true, false);
+        peer.observe(now, true, RecoveryDemand::None);
         peer.path_changed(now);
         assert!(!peer.searching_at(now));
     }

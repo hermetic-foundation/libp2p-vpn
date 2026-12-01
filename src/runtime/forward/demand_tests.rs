@@ -227,6 +227,36 @@ fn only_first_negotiated_wake_packet_gets_fixed_recovery_retention() {
 }
 
 #[test]
+fn stale_queue_entries_do_not_hide_the_first_packet_of_recovery() {
+    let (config, remote, mut forwarder) = fixture();
+    let peer = PeerId::from_libp2p(remote);
+    let local = config.local_peer_id().unwrap();
+    let mut queues = PeerQueues::with_packet_ttl(4, 4096, Duration::from_secs(3));
+    queues
+        .enqueue(Packet::new_at(
+            peer,
+            1,
+            vec![0],
+            Instant::now() - Duration::from_secs(10),
+        ))
+        .unwrap();
+
+    forwarder
+        .enqueue_tun_packet_with_recovery(
+            &mut queues,
+            packet4(builtin_ipv4(local), builtin_ipv4(peer)),
+            |transport| transport == remote,
+        )
+        .unwrap();
+    let fresh = queues.dequeue().unwrap();
+    assert!(!fresh.is_expired(
+        fresh.enqueued_at() + Duration::from_secs(4),
+        Duration::from_secs(3),
+    ));
+    assert_eq!(queues.total_stats().expired_packets, 1);
+}
+
+#[test]
 fn idle_preparation_and_legacy_admission_keep_ordinary_packet_age() {
     let (config, remote, mut forwarder) = fixture();
     let peer = PeerId::from_libp2p(remote);

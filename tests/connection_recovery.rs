@@ -37,6 +37,8 @@ mod lifecycle;
 #[cfg(target_os = "linux")]
 #[path = "support/mixed_version_recovery.rs"]
 mod mixed_version;
+#[path = "support/queue_expiry_on_access.rs"]
+mod queue_expiry_on_access;
 #[path = "support/physical_network_hint.rs"]
 mod physical_hint;
 #[path = "support/connection_recovery_quic.rs"]

@@ -138,7 +138,7 @@ impl ApplicationRecoverySnapshot {
                 discovered
                     .member_rounds
                     .values()
-                    .filter(|round| round.awaiting_demand())
+                    .filter(|round| round.awaiting_demand(now))
                     .count() as u64,
             ),
             (

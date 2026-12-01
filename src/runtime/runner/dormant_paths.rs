@@ -16,7 +16,7 @@ pub(super) fn retire_datagrams(mut context: DatagramRetirementContext<'_>) -> us
     let mut retired = 0;
     for peer in context.forwarder.configured_overlay_peers() {
         if !context.forwarder.data_path_is_dormant(peer)
-            || context.queues.peer_stats(peer).queued_packets > 0
+            || context.queues.peer_has_fresh_packet(peer, Instant::now())
             || context.in_flight.has_application_work(peer)
         {
             continue;
@@ -80,7 +80,7 @@ fn can_retire_stream(
     let overlay = PeerId::from_libp2p(peer);
     context.forwarder.is_configured_transport_peer(peer)
         && context.forwarder.data_path_is_dormant(overlay)
-        && context.queues.peer_stats(overlay).queued_packets == 0
+        && !context.queues.peer_has_fresh_packet(overlay, context.now)
         && !context.in_flight.has_application_work(overlay)
         && !context.node.swarm.behaviour().has_pending_peer_work(peer)
         && context

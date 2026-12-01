@@ -602,11 +602,13 @@ async fn spent_budget_never_suppresses_ordinary_admission_without_all_offline_ga
                 );
             }
             "queued" => {
+                t.queues = PeerQueues::with_packet_ttl(4, 4096, Duration::from_secs(120));
                 t.queues
-                    .enqueue(crate::queue::Packet::new(
+                    .enqueue(crate::queue::Packet::new_at(
                         PeerId::from_libp2p(peer),
                         1,
                         vec![1],
+                        t.f.now,
                     ))
                     .unwrap();
                 t.reconcile();
@@ -664,7 +666,7 @@ async fn missing_ticket_work_supported_path_and_connected_legacy_are_conservativ
     assert!(!t.suppressed(peer));
     t.reconcile();
     assert!(t.suppressed(peer));
-    let packet = crate::queue::Packet::new(overlay, 1, vec![1]);
+    let packet = crate::queue::Packet::new_at(overlay, 1, vec![1], t.f.now);
     t.queues.enqueue(packet).unwrap();
     t.reconcile();
     assert!(!t.suppressed(peer));

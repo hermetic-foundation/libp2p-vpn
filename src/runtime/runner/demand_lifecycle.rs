@@ -287,7 +287,7 @@ impl RuntimeInputs<'_> {
         let (wire, native_work) = node.swarm.behaviour_mut().split_lifecycle_work();
         let application_work = |peer| {
             let peer = PeerId::from_libp2p(peer);
-            self.queues.peer_stats(peer).queued_packets > 0
+            self.queues.peer_has_fresh_packet(peer, Instant::now())
                 || self.in_flight.has_application_work(peer)
         };
         let readiness = |peer| Readiness {

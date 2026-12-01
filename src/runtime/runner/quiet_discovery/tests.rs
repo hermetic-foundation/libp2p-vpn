@@ -4,6 +4,21 @@ use crate::runtime::runner::tests::{config_with_peer, membership_sync_test_node}
 mod automatic_dial_effects;
 mod offline_budget;
 
+#[test]
+fn queue_only_work_expires_between_an_event_snapshot_and_admission() {
+    let now = Instant::now();
+    let peer = Libp2pPeerId::random();
+    let expiry = now + Duration::from_secs(1);
+    let mut gate = OfflineGate::default();
+    gate.queued_until.insert(peer, crate::queue::PacketExpiry::At(expiry));
+
+    assert!(gate.has_work_or_path(peer, expiry));
+    assert!(!gate.has_work_or_path(peer, expiry + Duration::from_nanos(1)));
+
+    gate.busy.insert(peer);
+    assert!(gate.has_work_or_path(peer, expiry + Duration::from_nanos(1)));
+}
+
 struct Fixture {
     node: P2pNode,
     forwarder: Forwarder,

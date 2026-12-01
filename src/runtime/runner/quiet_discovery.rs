@@ -32,6 +32,7 @@ pub(super) struct OfflineGate {
     underlay: u64,
     anchors: Vec<(Libp2pPeerId, ConnectionId)>,
     busy: HashSet<Libp2pPeerId>,
+    queued_until: HashMap<Libp2pPeerId, crate::queue::PacketExpiry>,
 }
 
 impl OfflineGate {
@@ -39,8 +40,9 @@ impl OfflineGate {
         self.enabled && !self.anchors.is_empty()
     }
 
-    pub(super) fn has_work_or_path(&self, peer: Libp2pPeerId) -> bool {
+    pub(super) fn has_work_or_path(&self, peer: Libp2pPeerId, now: Instant) -> bool {
         self.busy.contains(&peer)
+            || self.queued_until.get(&peer).is_some_and(|expiry| expiry.is_fresh_at(now))
     }
 }
 
@@ -84,6 +86,7 @@ fn refresh_offline_gate(context: &mut Context<'_>, incoming: bool, work: Option<
     gate.underlay = context.epochs.current;
     gate.anchors.clear();
     gate.busy.clear();
+    gate.queued_until.clear();
     if !enabled {
         context.discovered.offline = gate;
         return;
@@ -139,7 +142,6 @@ fn refresh_offline_gate(context: &mut Context<'_>, incoming: bool, work: Option<
         let has_path = gate.busy.remove(&peer);
         let overlay = PeerId::from_libp2p(peer);
         if context.node.swarm.is_connected(&peer)
-            || work.queues.peer_stats(overlay).queued_packets > 0
             || work.in_flight.has_application_work(overlay)
             || (has_path
                 && peer_has_healthy_supported_path(
@@ -147,6 +149,8 @@ fn refresh_offline_gate(context: &mut Context<'_>, incoming: bool, work: Option<
                 ))
         {
             gate.busy.insert(peer);
+        } else if let Some(expiry) = work.queues.latest_packet_expiry(overlay, context.now) {
+            gate.queued_until.insert(peer, expiry);
         }
     }
     context.discovered.offline = gate;
@@ -233,7 +237,7 @@ pub(super) fn offline_dials_suppressed(
         && gate.underlay == epochs.current
         && forwarder.is_configured_transport_peer(peer)
         && !swarm.is_connected(&peer)
-        && !gate.busy.contains(&peer)
+        && !gate.has_work_or_path(peer, now)
         && gate.anchors.iter().any(|(relay, id)| {
             epochs.is_usable(*id)
                 && epochs.established.contains_key(id)

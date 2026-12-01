@@ -120,12 +120,15 @@ impl Packet {
 
     #[must_use]
     pub fn is_expired(&self, now: Instant, max_age: Duration) -> bool {
-        let max_age = if self.first_wake {
+        now.saturating_duration_since(self.enqueued_at) > self.effective_ttl(max_age)
+    }
+
+    fn effective_ttl(&self, max_age: Duration) -> Duration {
+        if self.first_wake {
             max_age.max(FIRST_WAKE_PACKET_RETENTION)
         } else {
             max_age
-        };
-        now.saturating_duration_since(self.enqueued_at) > max_age
+        }
     }
 }
 
@@ -199,6 +202,10 @@ impl PeerQueue {
     }
 
     pub fn enqueue(&mut self, packet: Packet) -> Result<(), EnqueueError> {
+        self.enqueue_at(packet, Instant::now())
+    }
+
+    fn enqueue_at(&mut self, packet: Packet, now: Instant) -> Result<(), EnqueueError> {
         let packet_bytes = packet.len();
 
         if packet_bytes > self.max_bytes {
@@ -209,11 +216,12 @@ impl PeerQueue {
             });
         }
 
-        if self.packets.len() >= self.max_packets
-            || self.stats.queued_bytes.saturating_add(packet_bytes) > self.max_bytes
-        {
-            self.record_drop(packet_bytes);
-            return Err(EnqueueError::QueueFull { packet_bytes });
+        if !self.has_capacity_for(packet_bytes) {
+            self.drop_expired(now);
+            if !self.has_capacity_for(packet_bytes) {
+                self.record_drop(packet_bytes);
+                return Err(EnqueueError::QueueFull { packet_bytes });
+            }
         }
 
         self.stats.queued_packets += 1;
@@ -223,17 +231,33 @@ impl PeerQueue {
     }
 
     pub fn dequeue(&mut self) -> Option<Packet> {
-        let packet = self.packets.pop_front()?;
-        self.stats.queued_packets -= 1;
-        self.stats.queued_bytes -= packet.len();
-        Some(packet)
+        self.dequeue_ready(|_| true)
     }
 
-    pub fn dequeue_ready(&mut self, mut is_ready: impl FnMut(&Packet) -> bool) -> Option<Packet> {
-        let index = self.packets.iter().position(&mut is_ready)?;
+    pub fn dequeue_ready(&mut self, is_ready: impl FnMut(&Packet) -> bool) -> Option<Packet> {
+        self.dequeue_ready_at(Instant::now(), is_ready)
+    }
+
+    fn dequeue_ready_at(
+        &mut self,
+        now: Instant,
+        mut is_ready: impl FnMut(&Packet) -> bool,
+    ) -> Option<Packet> {
+        let mut expired_before = 0;
+        let index = self.packets.iter().position(|packet| {
+            if packet.is_expired(now, self.max_packet_age) {
+                expired_before += 1;
+                false
+            } else {
+                is_ready(packet)
+            }
+        });
+        if expired_before > 0 {
+            self.drop_expired(now);
+        }
         let packet = self
             .packets
-            .remove(index)
+            .remove(index? - expired_before)
             .expect("packet index came from this queue");
         self.stats.queued_packets -= 1;
         self.stats.queued_bytes -= packet.len();
@@ -272,6 +296,16 @@ impl PeerQueue {
         }
     }
 
+    fn has_capacity_for(&self, bytes: usize) -> bool {
+        self.packets.len() < self.max_packets && bytes <= self.max_bytes - self.stats.queued_bytes
+    }
+
+    fn fresh_packets(&self, now: Instant) -> impl Iterator<Item = &Packet> {
+        self.packets
+            .iter()
+            .filter(move |packet| !packet.is_expired(now, self.max_packet_age))
+    }
+
     fn record_drop(&mut self, packet_bytes: usize) {
         self.stats.dropped_packets += 1;
         self.stats.dropped_bytes += u64::try_from(packet_bytes).unwrap_or(u64::MAX);
@@ -289,6 +323,21 @@ impl PeerQueue {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) enum PacketExpiry {
+    At(Instant),
+    BeyondClockRange,
+}
+
+impl PacketExpiry {
+    pub(crate) fn is_fresh_at(self, now: Instant) -> bool {
+        match self {
+            Self::At(deadline) => now <= deadline,
+            Self::BeyondClockRange => true,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PeerQueues {
     max_packets_per_peer: usize,
@@ -297,6 +346,7 @@ pub struct PeerQueues {
     queues: HashMap<PeerId, PeerQueue>,
     ready: VecDeque<PeerId>,
     retired_stats: QueueStats,
+    lifetime_expired_packets: u64,
 }
 
 impl PeerQueues {
@@ -322,33 +372,31 @@ impl PeerQueues {
             queues: HashMap::new(),
             ready: VecDeque::new(),
             retired_stats: QueueStats::default(),
+            lifetime_expired_packets: 0,
         }
     }
 
     pub fn enqueue(&mut self, packet: Packet) -> Result<(), EnqueueError> {
+        self.enqueue_at(packet, Instant::now())
+    }
+
+    fn enqueue_at(&mut self, packet: Packet, now: Instant) -> Result<(), EnqueueError> {
         let peer = packet.peer();
-        let was_empty = self
-            .queues
-            .get(&peer)
-            .is_none_or(|queue| queue.stats().queued_packets == 0);
         let queue = self.queue_mut(peer);
-        queue.enqueue(packet)?;
-        if was_empty {
+        let was_empty = queue.packets.is_empty();
+        let before = queue.stats.expired_packets;
+        let result = queue.enqueue_at(packet, now);
+        let expired = queue.stats.expired_packets - before;
+        self.lifetime_expired_packets += expired;
+        if was_empty && result.is_ok() {
             self.ready.push_back(peer);
         }
 
-        Ok(())
+        result
     }
 
     pub fn dequeue(&mut self) -> Option<Packet> {
-        let peer = self.ready.pop_front()?;
-        let queue = self.queues.get_mut(&peer)?;
-        let packet = queue.dequeue()?;
-        if queue.stats().queued_packets > 0 {
-            self.ready.push_back(peer);
-        }
-
-        Some(packet)
+        self.dequeue_ready(|_| true)
     }
 
     pub fn dequeue_ready(&mut self, mut is_ready: impl FnMut(PeerId) -> bool) -> Option<Packet> {
@@ -357,6 +405,14 @@ impl PeerQueues {
 
     pub fn dequeue_ready_packet(
         &mut self,
+        is_ready: impl FnMut(PeerId, &Packet) -> bool,
+    ) -> Option<Packet> {
+        self.dequeue_ready_packet_at(Instant::now(), is_ready)
+    }
+
+    pub(crate) fn dequeue_ready_packet_at(
+        &mut self,
+        now: Instant,
         mut is_ready: impl FnMut(PeerId, &Packet) -> bool,
     ) -> Option<Packet> {
         let ready_len = self.ready.len();
@@ -365,17 +421,15 @@ impl PeerQueues {
             let Some(queue) = self.queues.get_mut(&peer) else {
                 continue;
             };
-            let Some(packet) = queue.dequeue_ready(|packet| is_ready(peer, packet)) else {
-                if queue.stats().queued_packets > 0 {
-                    self.ready.push_back(peer);
-                }
-                continue;
-            };
-            if queue.stats().queued_packets > 0 {
+            let before = queue.stats.expired_packets;
+            let packet = queue.dequeue_ready_at(now, |packet| is_ready(peer, packet));
+            self.lifetime_expired_packets += queue.stats.expired_packets - before;
+            if !queue.packets.is_empty() {
                 self.ready.push_back(peer);
             }
-
-            return Some(packet);
+            if packet.is_some() {
+                return packet;
+            }
         }
 
         None
@@ -390,8 +444,10 @@ impl PeerQueues {
             let Some(queue) = self.queues.get_mut(&peer) else {
                 continue;
             };
+            let before = queue.stats.expired_packets;
             queue.drop_expired(now);
-            if queue.stats().queued_packets > 0 {
+            self.lifetime_expired_packets += queue.stats.expired_packets - before;
+            if !queue.packets.is_empty() {
                 self.ready.push_back(peer);
             }
         }
@@ -423,18 +479,27 @@ impl PeerQueues {
             })
     }
 
+    pub(crate) const fn expired_packet_count(&self) -> u64 {
+        self.lifetime_expired_packets
+    }
+
     pub(crate) fn retain_peers(&mut self, mut retain: impl FnMut(PeerId) -> bool) -> u64 {
         let mut discarded = 0;
         self.queues.retain(|peer, queue| {
             if retain(*peer) {
                 return true;
             }
-            while let Some(packet) = queue.dequeue() {
-                queue.record_drop(packet.len());
-                discarded += 1;
-            }
-            // Release per-peer storage without resetting lifetime aggregate counters.
-            self.retired_stats = self.retired_stats.add(queue.stats());
+            let stats = queue.stats;
+            let packets = u64::try_from(stats.queued_packets).unwrap_or(u64::MAX);
+            let bytes = u64::try_from(stats.queued_bytes).unwrap_or(u64::MAX);
+            discarded += packets;
+            self.retired_stats = self.retired_stats.add(QueueStats {
+                dropped_packets: stats.dropped_packets + packets,
+                dropped_bytes: stats.dropped_bytes + bytes,
+                expired_packets: stats.expired_packets,
+                expired_bytes: stats.expired_bytes,
+                ..QueueStats::default()
+            });
             false
         });
         self.ready.retain(|peer| self.queues.contains_key(peer));
@@ -444,17 +509,53 @@ impl PeerQueues {
     pub fn queued_peers(&self) -> impl Iterator<Item = PeerId> + '_ {
         self.queues
             .iter()
-            .filter_map(|(peer, queue)| (queue.stats().queued_packets > 0).then_some(*peer))
+            .filter_map(|(peer, queue)| (!queue.packets.is_empty()).then_some(*peer))
+    }
+
+    pub(crate) fn peer_has_fresh_packet(&self, peer: PeerId, now: Instant) -> bool {
+        self.peer_has_ready_packet_at(peer, now, |_| true)
+    }
+
+    pub(crate) fn latest_packet_expiry(&self, peer: PeerId, now: Instant) -> Option<PacketExpiry> {
+        let queue = self.queues.get(&peer)?;
+        queue
+            .fresh_packets(now)
+            .map(|packet| {
+                packet
+                    .enqueued_at()
+                    .checked_add(packet.effective_ttl(queue.max_packet_age))
+                    .map_or(PacketExpiry::BeyondClockRange, PacketExpiry::At)
+            })
+            .max()
+    }
+
+    pub(crate) fn peers_with_fresh_packets(
+        &self,
+        now: Instant,
+    ) -> impl Iterator<Item = PeerId> + '_ {
+        self.ready
+            .iter()
+            .copied()
+            .filter(move |&peer| self.peer_has_fresh_packet(peer, now))
     }
 
     pub fn peer_has_ready_packet(
         &self,
         peer: PeerId,
-        mut is_ready: impl FnMut(&Packet) -> bool,
+        is_ready: impl FnMut(&Packet) -> bool,
+    ) -> bool {
+        self.peer_has_ready_packet_at(peer, Instant::now(), is_ready)
+    }
+
+    pub(crate) fn peer_has_ready_packet_at(
+        &self,
+        peer: PeerId,
+        now: Instant,
+        is_ready: impl FnMut(&Packet) -> bool,
     ) -> bool {
         self.queues
             .get(&peer)
-            .is_some_and(|queue| queue.packets.iter().any(&mut is_ready))
+            .is_some_and(|queue| queue.fresh_packets(now).any(is_ready))
     }
 
     fn queue_mut(&mut self, peer: PeerId) -> &mut PeerQueue {
@@ -636,6 +737,7 @@ mod tests {
         assert_eq!(totals.dropped_bytes, 18);
         assert_eq!(totals.expired_packets, 1);
         assert_eq!(totals.expired_bytes, 3);
+        assert_eq!(queues.expired_packet_count(), 1);
         assert_eq!(queues.retain_peers(|id| id != peer(1)), 0);
         for expected in [4, 5, 6] {
             assert_eq!(queues.dequeue().unwrap().sequence(), expected);
@@ -650,6 +752,220 @@ mod tests {
         assert_eq!(queues.total_stats().dropped_packets, 4);
         assert_eq!(queues.total_stats().dropped_bytes, 23);
         assert_eq!(queues.total_stats().expired_packets, 1);
+        assert_eq!(queues.expired_packet_count(), 1);
+    }
+
+    #[test]
+    fn dequeue_discards_two_expired_packets_before_delivering_fresh_packet() {
+        let enqueued = Instant::now();
+        let ttl = Duration::from_secs(1);
+        let now = enqueued + 2 * ttl;
+        let id = peer(1);
+        let mut queues = PeerQueues::with_packet_ttl(4, 100, ttl);
+        for (sequence, size, at) in [(1, 3, enqueued), (2, 4, enqueued), (3, 5, now)] {
+            queues
+                .enqueue_at(Packet::new_at(id, sequence, vec![0; size], at), at)
+                .unwrap();
+        }
+
+        let packet = queues
+            .dequeue_ready_packet_at(now, |_, packet| {
+                assert_eq!(
+                    packet.sequence(),
+                    3,
+                    "the predicate only sees fresh packets"
+                );
+                packet.requires_ordered_delivery()
+            })
+            .unwrap();
+        assert_eq!(packet.sequence(), 3);
+        assert_eq!(queues.dequeue_ready_packet_at(now, |_, _| true), None);
+        assert_eq!(
+            queues.peer_stats_at(id, now),
+            QueueStats {
+                dropped_packets: 2,
+                dropped_bytes: 7,
+                expired_packets: 2,
+                expired_bytes: 7,
+                ..QueueStats::default()
+            }
+        );
+        assert_eq!(queues.expired_packet_count(), 2);
+    }
+
+    #[test]
+    fn expired_only_peer_does_not_block_the_ready_ring() {
+        let now = Instant::now();
+        let ttl = Duration::from_secs(1);
+        let expired = now.checked_sub(2 * ttl).unwrap();
+        let fresh = now + ttl;
+        let mut queues = PeerQueues::with_packet_ttl(4, 100, ttl);
+        for (id, sequence, at) in [(1, 1, expired), (2, 2, fresh), (2, 3, fresh), (3, 4, fresh)] {
+            queues
+                .enqueue_at(Packet::new_at(peer(id), sequence, vec![0], at), now)
+                .unwrap();
+        }
+
+        assert!(!queues.peer_has_ready_packet(peer(1), |_| true));
+        assert_eq!(queues.dequeue().unwrap().sequence(), 2);
+        assert_eq!(queues.dequeue().unwrap().sequence(), 4);
+        assert_eq!(queues.dequeue().unwrap().sequence(), 3);
+        assert_eq!(queues.dequeue(), None);
+        assert_eq!(queues.expired_packet_count(), 1);
+        assert_eq!(queues.peer_stats_at(peer(1), now).queued_packets, 0);
+    }
+
+    #[test]
+    fn ready_selection_keeps_blocked_fresh_packets_when_compacting_expiry() {
+        let enqueued = Instant::now();
+        let ttl = Duration::from_secs(1);
+        let now = enqueued + 2 * ttl;
+        let id = peer(1);
+        let mut queues = PeerQueues::with_packet_ttl(4, 100, ttl);
+        let mut blocked = Packet::new_at(id, 1, vec![0], enqueued);
+        blocked.retain_for_first_wake();
+        queues.enqueue_at(blocked, enqueued).unwrap();
+        queues
+            .enqueue_at(Packet::new_at(id, 2, vec![0], enqueued), enqueued)
+            .unwrap();
+        queues
+            .enqueue_at(Packet::new_at(id, 3, vec![0], now), now)
+            .unwrap();
+
+        let selected = queues
+            .dequeue_ready_packet_at(now, |_, packet| packet.sequence() != 1)
+            .unwrap();
+        assert_eq!(selected.sequence(), 3);
+        let retained = queues.dequeue_ready_packet_at(now, |_, _| true).unwrap();
+        assert_eq!(retained.sequence(), 1);
+        assert_eq!(queues.expired_packet_count(), 1);
+    }
+
+    #[test]
+    fn enqueue_reclaims_capacity_without_discarding_retained_wake_packet() {
+        let enqueued = Instant::now();
+        let ttl = Duration::from_secs(1);
+        let now = enqueued + 2 * ttl;
+        let id = peer(1);
+        // Test packet-limited and byte-limited admission independently.
+        for (max_packets, max_bytes) in [(2, 100), (4, 6)] {
+            let mut queues = PeerQueues::with_packet_ttl(max_packets, max_bytes, ttl);
+            let mut wake = Packet::new_at(id, 1, vec![0; 2], enqueued);
+            wake.retain_for_first_wake();
+            queues.enqueue_at(wake, enqueued).unwrap();
+            queues
+                .enqueue_at(Packet::new_at(id, 2, vec![0; 3], enqueued), enqueued)
+                .unwrap();
+            queues
+                .enqueue_at(Packet::new_at(peer(2), 3, vec![0], now), now)
+                .unwrap();
+            queues
+                .enqueue_at(Packet::new_at(id, 4, vec![0; 4], now), now)
+                .unwrap();
+            assert_eq!(
+                queues.enqueue_at(Packet::new_at(id, 5, vec![0], now), now),
+                Err(EnqueueError::QueueFull { packet_bytes: 1 })
+            );
+
+            let stats = queues.peer_stats_at(id, now);
+            assert_eq!((stats.queued_packets, stats.queued_bytes), (2, 6));
+            assert_eq!((stats.dropped_packets, stats.dropped_bytes), (2, 4));
+            assert_eq!((stats.expired_packets, stats.expired_bytes), (1, 3));
+            assert_eq!(queues.expired_packet_count(), 1);
+            let sequences = std::iter::from_fn(|| queues.dequeue_ready_packet_at(now, |_, _| true))
+                .map(|packet| packet.sequence())
+                .collect::<Vec<_>>();
+            assert_eq!(sequences, [1, 3, 4]);
+        }
+    }
+
+    #[test]
+    fn freshness_queries_follow_packet_lifetimes_without_mutating_storage() {
+        let enqueued = Instant::now();
+        let ttl = Duration::from_secs(1);
+        let mut queues = PeerQueues::with_packet_ttl(4, 100, ttl);
+        queues
+            .enqueue_at(Packet::new_at(peer(1), 1, vec![0], enqueued), enqueued)
+            .unwrap();
+        let mut wake = Packet::new_at(peer(2), 2, vec![0; 2], enqueued);
+        wake.retain_for_first_wake();
+        queues.enqueue_at(wake, enqueued).unwrap();
+
+        assert!(queues.peer_has_fresh_packet(peer(1), enqueued + ttl));
+        let ordinary_expired = enqueued + ttl + Duration::from_nanos(1);
+        assert!(!queues.peer_has_fresh_packet(peer(1), ordinary_expired));
+        assert_eq!(
+            queues
+                .peers_with_fresh_packets(ordinary_expired)
+                .collect::<Vec<_>>(),
+            [peer(2)]
+        );
+        let wake_deadline = enqueued + FIRST_WAKE_PACKET_RETENTION;
+        assert!(queues.peer_has_fresh_packet(peer(2), wake_deadline));
+        let both_expired = wake_deadline + Duration::from_nanos(1);
+        assert_eq!(queues.peers_with_fresh_packets(both_expired).count(), 0);
+        assert_eq!(queues.queued_peers().count(), 2);
+        assert_eq!(queues.total_stats_at(both_expired).queued_packets, 2);
+        assert_eq!(queues.expired_packet_count(), 0);
+
+        assert_eq!(
+            queues.dequeue_ready_packet_at(both_expired, |_, _| true),
+            None
+        );
+        assert_eq!(queues.total_stats_at(both_expired).queued_packets, 0);
+        assert_eq!(queues.expired_packet_count(), 2);
+        assert_eq!(queues.total_stats_at(both_expired).expired_bytes, 3);
+    }
+
+    #[test]
+    fn latest_packet_expiry_uses_the_latest_inclusive_packet_boundary() {
+        let enqueued = Instant::now();
+        let ttl = Duration::from_secs(1);
+        let later = enqueued + 2 * ttl;
+        let wake_deadline = enqueued + FIRST_WAKE_PACKET_RETENTION;
+        let id = peer(1);
+        let mut queues = PeerQueues::with_packet_ttl(3, 100, ttl);
+        let mut wake = Packet::new_at(id, 1, vec![0], enqueued);
+        wake.retain_for_first_wake();
+        queues.enqueue_at(wake, enqueued).unwrap();
+        queues
+            .enqueue_at(Packet::new_at(id, 2, vec![0], later), later)
+            .unwrap();
+        queues
+            .enqueue_at(Packet::new_at(peer(2), 3, vec![0], later), later)
+            .unwrap();
+
+        assert_eq!(
+            queues.latest_packet_expiry(peer(2), later + ttl),
+            Some(PacketExpiry::At(later + ttl))
+        );
+        assert_eq!(
+            queues.latest_packet_expiry(id, later),
+            Some(PacketExpiry::At(wake_deadline))
+        );
+        assert_eq!(
+            queues.latest_packet_expiry(id, wake_deadline),
+            Some(PacketExpiry::At(wake_deadline))
+        );
+        assert_eq!(
+            queues.latest_packet_expiry(id, wake_deadline + Duration::from_nanos(1)),
+            None
+        );
+    }
+
+    #[test]
+    fn latest_packet_expiry_distinguishes_overflow_from_no_fresh_packet() {
+        let now = Instant::now() + Duration::from_secs(1);
+        let id = peer(1);
+        let mut queues = PeerQueues::with_packet_ttl(1, 100, Duration::MAX);
+        assert_eq!(queues.latest_packet_expiry(id, now), None);
+        queues
+            .enqueue_at(Packet::new_at(id, 1, vec![0], now), now)
+            .unwrap();
+        assert_eq!(
+            queues.latest_packet_expiry(id, now),
+            Some(PacketExpiry::BeyondClockRange)
+        );
     }
 
     #[test]

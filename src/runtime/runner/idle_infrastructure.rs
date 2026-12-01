@@ -90,7 +90,7 @@ fn eligible(context: &RetirementContext<'_>, peer: Libp2pPeerId, id: ConnectionI
 pub(super) fn retire(context: &mut RetirementContext<'_>) -> usize {
     if !context.discovery_quiet
         || context.node.startup.relay_server_enabled
-        || context.queues.total_stats().queued_packets > 0
+        || context.queues.peers_with_fresh_packets(context.now).next().is_some()
         || context.in_flight.stats().packets > 0
         || wire_busy(context.node)
         || !incoming_recovery::has_usable_path(

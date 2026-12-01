@@ -517,6 +517,7 @@ impl Forwarder {
         packet: Vec<u8>,
     ) -> Result<(), ForwardError> {
         self.enqueue_tun_packet_with_recovery(queues, packet, |_| false)
+            .map(|_| ())
     }
 
     pub(crate) fn enqueue_tun_packet_with_recovery(
@@ -524,16 +525,18 @@ impl Forwarder {
         queues: &mut PeerQueues,
         packet: Vec<u8>,
         retain_first: impl FnOnce(Libp2pPeerId) -> bool,
-    ) -> Result<(), ForwardError> {
+    ) -> Result<PeerId, ForwardError> {
         let mut packet = self.prepare_tun_packet(packet)?;
-        if queues.peer_stats(packet.peer()).queued_packets == 0
+        if !queues.peer_has_fresh_packet(packet.peer(), packet.enqueued_at())
             && self
                 .transport_peer_for_overlay(packet.peer())
                 .is_some_and(retain_first)
         {
             packet.retain_for_first_wake();
         }
-        Ok(queues.enqueue(packet)?)
+        let peer = packet.peer();
+        queues.enqueue(packet)?;
+        Ok(peer)
     }
 
     #[cfg(not(target_arch = "wasm32"))]
