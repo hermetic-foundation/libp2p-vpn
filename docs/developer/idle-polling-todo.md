@@ -146,15 +146,16 @@ and negotiation retries off the shared probe tick without dropping either job.
 - [ ] Verify a quiet visible tab has no periodic foreground poll but accepts
   a new connection and its first packet. Check hide, resume, and disconnect while waiting.
 
-## Next poll under review
+### 13. Replace Android connected-status polling with notifications
 
-**Android service status:** The [VPN service](https://github.com/hermetic-foundation/p2p-vpn/blob/41e18123526d6681ee727abad23b897486903b52/android/app/src/main/java/org/hermeticfoundation/p2pvpn/P2pVpnService.java#L726-L801)
-reads status every two seconds while connected. It checks VPN mode and LAN
-permission, detects native runtime failure, and updates peer and diagnostic snapshots.
-
-Review native failure notifications and on-demand status reads before removing the
-poll. Check how permission and lockdown changes are reported. The separate
-30-second blocked-mode check restores service when lockdown no longer blocks it.
+- [ ] Replace the [VPN service's two-second connected poll](https://github.com/hermetic-foundation/p2p-vpn/blob/41e18123526d6681ee727abad23b897486903b52/android/app/src/main/java/org/hermeticfoundation/p2pvpn/P2pVpnService.java#L726-L801)
+  with native state and failure notifications. Read peer and diagnostic snapshots on demand.
+- [ ] Verify LAN permission and VPN lockdown transitions with the service running
+  and the app UI closed. Do not remove a check until its replacement detects the change.
+- [ ] Keep the separate 30-second blocked-mode fallback unless a verified signal
+  restores a requested connection when lockdown clears, without opening the app.
+- [ ] Verify that a healthy idle service makes no periodic status reads and that
+  a native runtime failure still triggers recovery without user interaction.
 
 ## Other timers to review
 
