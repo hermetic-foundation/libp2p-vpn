@@ -39,6 +39,8 @@ mod recovery;
 mod supervisor;
 #[cfg(any(target_os = "android", test))]
 mod transport_snapshot;
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+mod tun_reader;
 
 const BUILTIN_IPV4_NETWORK: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 0);
 const BUILTIN_IPV4_PREFIX: u8 = 16;
@@ -912,7 +914,7 @@ mod android {
         collections::BTreeMap,
         fs::File,
         io,
-        io::{Read as _, Write as _},
+        io::Write as _,
         os::fd::{AsRawFd as _, FromRawFd as _},
         panic::{AssertUnwindSafe, catch_unwind, set_hook},
         ptr,
@@ -938,13 +940,14 @@ mod android {
         pairing_bootstrap::{PairingBootstrapOptions, join_by_code_v2_with_discovery},
         physical_network::{PhysicalNetworkPublisher, PhysicalNetworkSnapshot},
         runner::{RuntimePlatform, ShutdownReason, run_config_until_with_runtime_platform},
-        tun::{PacketRead, PacketWrite, TunRuntimeConfig},
+        tun::{PacketWrite, TunRuntimeConfig},
     };
     use tokio::sync::{oneshot, watch};
 
     use super::{
         recovery::{HEALTHY_RESET_AFTER, RecoveryBackoff, wait_or_shutdown},
         supervisor::{NetworkLease, NetworkPort, NetworkSpec, PacketSwitch, QueueLimits},
+        tun_reader::TunStop,
         *,
     };
 
@@ -1064,7 +1067,7 @@ mod android {
 
     struct RuntimeInstance {
         networks: BTreeMap<String, Arc<RuntimeNetworkSlot>>,
-        tun_stop: Arc<AtomicBool>,
+        tun_stop: Arc<TunStop>,
         tun_error: Arc<Mutex<Option<String>>>,
         packet_switch: Arc<PacketSwitch>,
         supervisor_shutdown: watch::Sender<bool>,
@@ -1262,64 +1265,16 @@ mod android {
         error: Option<String>,
     }
 
-    struct AndroidTunReader {
-        file: File,
-        stop: Arc<AtomicBool>,
-    }
-
     struct AndroidTunWriter {
         file: File,
-        stop: Arc<AtomicBool>,
-    }
-
-    impl PacketRead for AndroidTunReader {
-        fn read_packet(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-            loop {
-                if self.stop.load(Ordering::Acquire) {
-                    return Ok(0);
-                }
-                let mut descriptor = libc::pollfd {
-                    fd: self.file.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // `descriptor` is valid for one element for the duration of this call.
-                let result = unsafe { libc::poll(&mut descriptor, 1, 250) };
-                if result < 0 {
-                    let error = io::Error::last_os_error();
-                    if error.kind() == io::ErrorKind::Interrupted {
-                        continue;
-                    }
-                    return Err(error);
-                }
-                if result == 0 {
-                    continue;
-                }
-                if descriptor.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-                    return Err(io::Error::other(
-                        "Android TUN descriptor became unavailable",
-                    ));
-                }
-                let length = match self.file.read(buffer) {
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                    result => result?,
-                };
-                if length == 0 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "Android TUN descriptor closed",
-                    ));
-                }
-                return Ok(length);
-            }
-        }
+        stop: Arc<TunStop>,
     }
 
     impl PacketWrite for AndroidTunWriter {
         fn write_packet(&mut self, packet: &[u8]) -> io::Result<usize> {
             let started = Instant::now();
             loop {
-                if self.stop.load(Ordering::Acquire) {
+                if self.stop.is_stopped() {
                     return Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "shared Android TUN writer stopped",
@@ -1902,9 +1857,12 @@ mod android {
                 io::Error::last_os_error()
             ));
         }
-        let reader_file = unsafe { File::from_raw_fd(reader_fd) };
+        let mut reader_file = unsafe { File::from_raw_fd(reader_fd) };
         set_nonblocking(&writer_file)?;
-        let tun_stop = Arc::new(AtomicBool::new(false));
+        let tun_stop = Arc::new(
+            TunStop::new()
+                .map_err(|error| format!("failed to create Android TUN stop event: {error}"))?,
+        );
         let tun_error = Arc::new(Mutex::new(None));
         let (supervisor_shutdown, supervisor_shutdown_receiver) = watch::channel(false);
 
@@ -1915,24 +1873,18 @@ mod android {
         let reader_thread = thread::Builder::new()
             .name("p2p-vpn-tun-reader".to_owned())
             .spawn(move || {
-                let mut reader = AndroidTunReader {
-                    file: reader_file,
-                    stop: Arc::clone(&reader_stop),
-                };
                 let mut buffer = vec![0_u8; usize::from(tun_mtu)];
                 loop {
-                    match reader.read_packet(&mut buffer) {
-                        Ok(0) if reader_stop.load(Ordering::Acquire) => return,
-                        Ok(0) => continue,
+                    match reader_stop.read_packet(&mut reader_file, &mut buffer) {
+                        Ok(0) => return,
                         Ok(length) => {
                             let _ = reader_switch.dispatch_packet(&buffer[..length]);
                         }
                         Err(error) => {
-                            if !reader_stop.load(Ordering::Acquire) {
+                            if !reader_stop.is_stopped() {
                                 record_tun_error(&reader_error, "read", &error);
                             }
-                            reader_stop.store(true, Ordering::Release);
-                            reader_switch.close();
+                            stop_tun(&reader_stop, &reader_switch);
                             let _ = reader_shutdown.send(true);
                             return;
                         }
@@ -1952,7 +1904,7 @@ mod android {
                     file: writer_file,
                     stop: Arc::clone(&writer_stop),
                 };
-                while !writer_stop.load(Ordering::Acquire) {
+                while !writer_stop.is_stopped() {
                     let generation = writer_switch.inbound_generation();
                     match writer_switch.write_next(&mut writer) {
                         Ok(Some(_)) => {}
@@ -1961,11 +1913,10 @@ mod android {
                                 .wait_for_inbound_since(generation, Duration::from_millis(250));
                         }
                         Err(error) => {
-                            if !writer_stop.load(Ordering::Acquire) {
+                            if !writer_stop.is_stopped() {
                                 record_tun_error(&writer_error, "write", &error);
                             }
-                            writer_stop.store(true, Ordering::Release);
-                            writer_switch.close();
+                            stop_tun(&writer_stop, &writer_switch);
                             let _ = writer_shutdown.send(true);
                             return;
                         }
@@ -1974,8 +1925,7 @@ mod android {
             }) {
             Ok(thread) => thread,
             Err(error) => {
-                tun_stop.store(true, Ordering::Release);
-                packet_switch.close();
+                stop_tun(&tun_stop, &packet_switch);
                 let _ = reader_thread.join();
                 return Err(format!("failed to start shared TUN writer: {error}"));
             }
@@ -1987,7 +1937,13 @@ mod android {
         let thread = match thread::Builder::new()
             .name("p2p-vpn-runtime-supervisor".to_owned())
             .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_multi_thread()
+                // On unwind, wake the TUN reader before Tokio drops its runtime.
+                let runtime;
+                let tun_on_exit = StopTunOnExit {
+                    stop: &runtime_stop,
+                    packet_switch: &runtime_switch,
+                };
+                runtime = match tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(runtime_worker_count)
                     .enable_all()
                     .build()
@@ -1998,8 +1954,6 @@ mod android {
                         for launch in launches {
                             launch.slot.record_supervisor_failure(error.clone());
                         }
-                        runtime_stop.store(true, Ordering::Release);
-                        runtime_switch.close();
                         return;
                     }
                 };
@@ -2022,14 +1976,12 @@ mod android {
                         }
                     }
                 });
-                runtime_stop.store(true, Ordering::Release);
-                runtime_switch.close();
+                drop(tun_on_exit);
                 runtime.shutdown_timeout(RUNTIME_ABORT_GRACE);
             }) {
             Ok(thread) => thread,
             Err(error) => {
-                tun_stop.store(true, Ordering::Release);
-                packet_switch.close();
+                stop_tun(&tun_stop, &packet_switch);
                 let _ = reader_thread.join();
                 let _ = writer_thread.join();
                 return Err(format!("failed to start runtime thread: {error}"));
@@ -2289,6 +2241,24 @@ mod android {
         }
     }
 
+    fn stop_tun(stop: &TunStop, packet_switch: &PacketSwitch) {
+        if let Err(error) = stop.stop() {
+            log::error!("failed to wake shared Android TUN reader: {error}");
+        }
+        packet_switch.close();
+    }
+
+    struct StopTunOnExit<'a> {
+        stop: &'a TunStop,
+        packet_switch: &'a PacketSwitch,
+    }
+
+    impl Drop for StopTunOnExit<'_> {
+        fn drop(&mut self) {
+            stop_tun(self.stop, self.packet_switch);
+        }
+    }
+
     fn record_runtime_task_result(
         result: Result<(tokio::task::Id, ()), tokio::task::JoinError>,
         slots: &BTreeMap<tokio::task::Id, Arc<RuntimeNetworkSlot>>,
@@ -2316,8 +2286,7 @@ mod android {
         };
 
         let _ = instance.supervisor_shutdown.send(true);
-        instance.tun_stop.store(true, Ordering::Release);
-        instance.packet_switch.close();
+        stop_tun(&instance.tun_stop, &instance.packet_switch);
         let mut join_error = None;
         if let Some(thread) = instance.thread.take() {
             if thread.join().is_err() {
