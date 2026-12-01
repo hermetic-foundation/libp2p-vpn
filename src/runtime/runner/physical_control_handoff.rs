@@ -170,6 +170,17 @@ impl Round {
 }
 
 impl State {
+    pub(super) fn deadlines(&self) -> impl Iterator<Item = Instant> + '_ {
+        self.pending
+            .values()
+            .map(|request| request.deadline)
+            .chain(self.grace.values().copied())
+            .chain(self.rounds.values().filter_map(|round| match round.phase {
+                Phase::Waiting(at) | Phase::Dialing(_, at) | Phase::Draining(_, at) => Some(at),
+                Phase::Validating(..) | Phase::Exhausted => None,
+            }))
+    }
+
     pub(super) fn validated_candidates(
         &self,
     ) -> impl Iterator<Item = (Libp2pPeerId, ConnectionId, RouteEpoch)> + '_ {

@@ -233,7 +233,7 @@ impl OfflineFixture {
     }
 
     fn redial(&mut self, quiet: bool) {
-        handle_redial_tick(
+        advance_recovery_work(
             &mut self.f.node,
             &mut self.epochs,
             &self.f.forwarder,
@@ -419,6 +419,8 @@ async fn four_idle_two_offline_settle_both_gates_without_negotiating_offline_dor
 #[tokio::test]
 async fn all_six_receive_one_native_attempt_and_admitted_data_drains_before_quiet() {
     let mut t = OfflineFixture::new(6).await;
+    t.f.discovered
+        .add_authorized_member_rounds(&t.f.forwarder, t.f.now, None);
     let mut seen = HashSet::new();
     for _ in 0..6 {
         t.redial(false);

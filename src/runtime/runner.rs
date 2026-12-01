@@ -196,6 +196,7 @@ mod incoming_recovery;
 mod peer_recovery;
 mod quiet_discovery;
 mod recovery_snapshot;
+mod redial_schedule;
 use recovery_snapshot::ApplicationRecoverySnapshot;
 mod packet_endpoint_selection;
 mod packet_negotiation_path;
@@ -2297,6 +2298,8 @@ where
     refresh_network_fallback_peers(&node, &forwarder);
     let mut runtime_data_priority = RuntimeDataPriority::default();
     let mut infrastructure_handoff_schedule = InfrastructureHandoffSchedule::default();
+    let mut redial_requested = true;
+    let mut redial_deadline = None;
     let mut endpoint_dns_updates = packet_endpoint_dns_updates();
     let mut tun_reader_open = true;
     let mut last_lan_scope = None;
@@ -2373,6 +2376,7 @@ where
             packet_authorization_revision != Some(forwarder.authorization_revision());
         if authorization_changed {
             control_delivery_due = true;
+            redial_requested = true;
             demand_lifecycle::RuntimeInputs {
                 forwarder: &forwarder,
                 local: &local_capabilities,
@@ -2467,6 +2471,7 @@ where
             }
         }
         if new_lan_route {
+            redial_requested = true;
             queue_runtime
                 .discovered_peer_addresses
                 .resume_idle_rounds_on_lan(&forwarder, Instant::now());
@@ -2509,6 +2514,10 @@ where
         }
         let infrastructure_handoff_deadline =
             infrastructure_handoff_schedule.next_deadline(&node.swarm, Instant::now());
+        let member_lookup_deadline = queue_runtime
+            .discovered_peer_addresses
+            .recovery_queries
+            .next_data_deadline();
         if std::mem::take(&mut control_delivery_due) {
             let now = Instant::now();
             control_delivery::drive(
@@ -2652,10 +2661,7 @@ where
             }
             kademlia_maintenance.member_publication_deadline()
         };
-        let member_lookup_deadline = queue_runtime
-            .discovered_peer_addresses
-            .recovery_queries
-            .next_data_deadline();
+        let next_redial = redial_requested.then(Instant::now).or(redial_deadline);
         tokio::select! {
             biased;
 
@@ -2807,6 +2813,7 @@ where
             () = async { physical_policy.as_mut().expect("physical policy exists").changed().await },
                 if physical_policy.as_ref().is_some_and(super::physical_network::DiscoveryPolicy::is_open) => {
                 runtime_data_priority.record_other();
+                redial_requested = true;
                 continue;
             }
 
@@ -2944,7 +2951,7 @@ where
                                 }
                                 if wakes_member {
                                     queue_runtime.last_blocked_queue_redial = None;
-                                    timers.redial.reset_immediately();
+                                    redial_requested = true;
                                 }
                             }
                             Err(error) => {
@@ -2983,6 +2990,7 @@ where
                             Ok(scoped) => match packet_plane.accept_udp_frame(&scoped).await {
                                 Ok(promoted) => {
                                     if promoted && let Some(peer) = scoped.received.peer {
+                                        redial_requested = true;
                                         record_packet_plane_path_established(&mut paths, &metrics, peer,
                                             PacketDatagramBackend::OwnedUdp,
                                             packet_plane.session_mtu_for(peer).unwrap_or(1280));
@@ -3013,6 +3021,12 @@ where
                         processed_runtime_data = true;
                         match received {
                             Ok(received) => {
+                                if let Some(peer) = received.received.peer.and_then(|peer| forwarder.transport_peer_for_overlay(peer))
+                                    && let Some(round) = queue_runtime.discovered_peer_addresses
+                                        .member_rounds.get(&peer)
+                                {
+                                    redial_requested |= round.searching_at(Instant::now());
+                                }
                                 let mut packet_plane_context = PacketPlaneInboundContext {
                                     forwarder: &mut forwarder,
                                     writer: &mut writer,
@@ -3034,6 +3048,7 @@ where
                                 .await?;
                             }
                             Err(error) => {
+                                redial_requested |= matches!(&error, PacketPlaneQuicError::PeerConnection { .. });
                                 handle_packet_plane_quic_receive_error(
                                     &mut paths,
                                     &metrics,
@@ -3106,7 +3121,9 @@ where
                     );
                 }
             }
-            _ = timers.redial.tick() => {
+            () = wait_for_deadline(next_redial), if next_redial.is_some() => {
+                redial_requested = false;
+                let redial_started = Instant::now();
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 refresh_network_fallback_peers(&node, &forwarder);
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -3116,23 +3133,6 @@ where
                     &queue_runtime.discovered_peer_addresses, &active_connections,
                     &mut paths, &metrics, Instant::now(),
                 );
-                #[cfg(any(target_os = "linux", target_os = "android"))]
-                advance_infrastructure_handoff(&mut physical_infrastructure_handoff::Context {
-                    swarm: &mut node.swarm, epochs: &mut connection_epochs, forwarder: &forwarder,
-                    membership_scope: MembershipValidationScope::from_capabilities(
-                        &local_capabilities,
-                        &previous_membership_tags,
-                    ),
-                    membership: &membership,
-                    routing: &routing_infrastructure_peers, infrastructure: &infrastructure_peers,
-                    auto_relay: &mut auto_relay, readiness: &mut relay_readiness,
-                    configured_listeners: &mut node.configured_relay_reservation_listeners,
-                    retiring_listeners: &mut node.retiring_configured_relay_reservation_listeners,
-                    pairing: &code_pairing_sessions, probes: &membership_probe_connections,
-                    relays: &node.relay_peer_addresses, bootstrap: &node.bootstrap_peer_addresses,
-                    discovered: &queue_runtime.discovered_peer_addresses, connections: &active_connections,
-                    now: Instant::now(),
-                });
                 let local_networks = local_interface_networks(&forwarder.config().interface.name);
                 node.swarm.behaviour_mut().connection_retention.retain_connections(|peer, connection| {
                     code_pairing_sessions.uses_pairing_relay(peer) || should_retain_control_connection(
@@ -3208,7 +3208,7 @@ where
                     Instant::now(),
                 );
                 finish_targeted_recovery_queries(&mut node.swarm.behaviour_mut().kad, cancelled);
-                handle_redial_tick(
+                advance_recovery_work(
                     &mut node,
                     &mut connection_epochs,
                     &forwarder,
@@ -3246,6 +3246,24 @@ where
                     discovery_quiet: public_discovery_quiet,
                     now: Instant::now(),
                 });
+                redial_deadline = redial_schedule::next_deadline(&redial_schedule::Inputs {
+                    node: &node,
+                    forwarder: &forwarder,
+                    discovered: &queue_runtime.discovered_peer_addresses,
+                    maintenance: &kademlia_maintenance,
+                    auto_relay: &auto_relay,
+                    readiness: &relay_readiness,
+                    configured_retries: &configured_relay_reservation_retries,
+                    epochs: &connection_epochs,
+                    connections: &active_connections,
+                    backoff: &public_discovery_backoff,
+                    holdoff: public_discovery_holdoff_until,
+                    syncs: &membership_record_syncs,
+                    snapshots: &peer_capabilities,
+                    local: &local_capabilities,
+                    queues: &queues,
+                    in_flight: &queue_runtime.packet_in_flight,
+                }, Some(redial_started));
             }
             () = async {
                 timers.kademlia_maintenance
@@ -3573,6 +3591,7 @@ where
                         continue;
                     }
                     RuntimeControlRequest::PhysicalNetworkChanged { respond_to } => {
+                        redial_requested = true;
                         let response = handle_runtime_physical_network_change(PhysicalNetworkChangeContext {
                             episodes: &mut physical_network_changes,
                             node: &mut node, forwarder: &forwarder,
@@ -3591,6 +3610,7 @@ where
                         continue;
                     }
                     RuntimeControlRequest::NetworkChanged { respond_to } => {
+                        redial_requested = true;
                         if public_bootstrap_defaults {
                             public_discovery_holdoff_until =
                                 Some(Instant::now() + PUBLIC_DISCOVERY_LAN_FIRST_GRACE);
@@ -4032,6 +4052,7 @@ where
             event = infrastructure_handoff_schedule.next_swarm_event(&mut node.swarm) => {
                 let Some(event) = event else {
                     infrastructure_handoff_schedule.due = true;
+                    redial_requested = true;
                     continue;
                 };
                 infrastructure_handoff_schedule.due |= infrastructure_handoff_event(&event);
@@ -4048,6 +4069,15 @@ where
                                 | BehaviourEvent::Relay(_)
                         )
                 );
+                redial_requested |= redial_schedule::wakes(&event);
+                if let SwarmEvent::Behaviour(
+                    BehaviourEvent::Packet(request_response::Event::Message { peer, .. })
+                    | BehaviourEvent::Control(request_response::Event::Message { peer, .. }),
+                ) = &event {
+                    redial_requested |= queue_runtime.discovered_peer_addresses.member_rounds
+                        .get(peer)
+                        .is_some_and(|round| round.searching_at(Instant::now()));
+                }
                 if let SwarmEvent::Behaviour(BehaviourEvent::Lifecycle(event)) = event {
                     demand_lifecycle::RuntimeInputs {
                             forwarder: &forwarder,
@@ -4678,7 +4708,6 @@ fn expire_kademlia_maintenance_queries(
 
 struct RuntimeTimers {
     metrics: Option<tokio::time::Interval>,
-    redial: tokio::time::Interval,
     kademlia_maintenance: Option<tokio::time::Interval>,
     state_expiry: tokio::time::Interval,
 }
@@ -5770,7 +5799,6 @@ impl RuntimeTimers {
         };
         Self {
             metrics: metrics_interval.map(tokio::time::interval),
-            redial: recovery_interval(REDIAL_INTERVAL),
             kademlia_maintenance: kademlia_enabled
                 .then(|| recovery_interval(KADEMLIA_MAINTENANCE_POLL_INTERVAL)),
             state_expiry: recovery_interval(STATE_EXPIRY_INTERVAL),
@@ -5778,7 +5806,6 @@ impl RuntimeTimers {
     }
 
     async fn prime(&mut self) {
-        self.redial.tick().await;
         if let Some(tick) = &mut self.kademlia_maintenance {
             tick.tick().await;
         }
@@ -8170,7 +8197,7 @@ fn handle_runtime_network_change(
         context.discovered_peer_addresses,
         Instant::now(),
     );
-    handle_redial_tick(
+    advance_recovery_work(
         context.node,
         context.connection_epochs,
         context.forwarder,
@@ -9614,7 +9641,7 @@ fn local_packet_datagram_backend_from_snapshot(
     select_packet_datagram_backend(paths, peer, quic, udp)
 }
 
-fn handle_redial_tick(
+fn advance_recovery_work(
     node: &mut P2pNode,
     connection_epochs: &mut ConnectionEpochs,
     forwarder: &Forwarder,
@@ -9640,6 +9667,8 @@ fn handle_redial_tick(
         kademlia_maintenance,
         Instant::now(),
     );
+    discovered_peer_addresses
+        .expire_recovery_discovery_queries(&mut node.swarm.behaviour_mut().kad, Instant::now());
     expire_discovered_peer_addresses(
         &mut node.swarm,
         discovered_peer_addresses,
@@ -9772,7 +9801,7 @@ fn query_configured_peer_recovery_discovery(
             kademlia_maintenance,
             recovery_state,
             metrics,
-            "periodic",
+            "recovery_work",
         ) {
             recovery_state.last_member_query = Some(peer);
             break;
@@ -15148,7 +15177,10 @@ fn dial_blocked_queue_peers(
     let now = Instant::now();
     let mut blocked_transport_peers = HashSet::new();
     for overlay in queues.peers_with_fresh_packets(now) {
-        if context.admitted_transport(swarm, forwarder, overlay).can_send() {
+        if context
+            .admitted_transport(swarm, forwarder, overlay)
+            .can_send()
+        {
             continue;
         }
         let (Some(peer), Some(expiry)) = (
@@ -30526,7 +30558,6 @@ mod tests {
         timers.prime().await;
         let mut replayed = Vec::new();
         for (name, timer) in [
-            ("redial", &mut timers.redial),
             ("kademlia", timers.kademlia_maintenance.as_mut().unwrap()),
             ("state_expiry", &mut timers.state_expiry),
         ] {
@@ -38637,6 +38668,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scope_changes_republish_owned_membership_without_an_idle_search() {
+        let (mut config, identity, _, _, _, response) =
+            code_pairing_runtime_fixture_at(None, current_unix_seconds_lossy() - 20);
+        config.network.member_records = response.payload.member_records;
+        let forwarder = Forwarder::from_config(&config).unwrap();
+        let mut node = pairing_test_node(&identity);
+        let now = Instant::now();
+        let mut maintenance = KademliaMaintenance::new(now);
+        let metrics = RuntimeMetrics::default();
+        for (offset, scope) in [None, Some("next")].into_iter().enumerate() {
+            let at = now + Duration::from_secs(offset as u64);
+            let key = crate::runtime::p2p::kademlia_membership_records_key("lab", scope);
+            for _ in 0..2 {
+                maintenance.reconcile_member_publications(
+                    &mut node.swarm,
+                    "lab",
+                    scope,
+                    true,
+                    true,
+                    &forwarder,
+                    &metrics,
+                    at,
+                );
+            }
+            let queries: Vec<_> = node.swarm.behaviour().kad.iter_queries().collect();
+            assert_eq!(queries.len(), 1);
+            assert!(
+                matches!(queries[0].info(), kad::QueryInfo::PutRecord { record, .. } if record.key == key)
+            );
+        }
+        assert_eq!(
+            metrics
+                .snapshot(Default::default())
+                .kademlia_membership_record_publications,
+            2
+        );
+    }
+
+    #[tokio::test]
     async fn membership_publication_resumes_after_query_capacity_rejection() {
         use libp2p::kad::store::RecordStore;
         let (mut config, identity, _, _, _, response) =
@@ -40741,7 +40811,7 @@ mod tests {
         let mut readiness = RelayReadiness::default();
         let mut relay_retries = ConfiguredRelayReservationRetries::default();
         let mut run_tick = |node: &mut P2pNode, recovery: &mut DiscoveredPeerAddresses| {
-            handle_redial_tick(
+            advance_recovery_work(
                 node,
                 &mut epochs,
                 &forwarder,
@@ -40962,12 +41032,19 @@ mod tests {
             remote,
             second_started + Duration::from_secs(1) + RECOVERY_DISCOVERY_BACKOFF_BASE,
         ));
-        assert!(recovery_state.should_query_recovery_discovery_at(
-            remote,
-            second_started
-                + Duration::from_secs(1)
-                + RECOVERY_DISCOVERY_BACKOFF_BASE.saturating_mul(2),
-        ));
+        let cooldown_end = second_started
+            + Duration::from_secs(1)
+            + RECOVERY_DISCOVERY_BACKOFF_BASE.saturating_mul(2);
+        assert!(
+            recovery_state
+                .recovery_queries
+                .should_query(remote, cooldown_end)
+        );
+        // The cooldown ends after the original public recovery round has expired.
+        assert_eq!(
+            recovery_state.should_query_recovery_discovery_at(remote, cooldown_end),
+            !public_dht
+        );
 
         let snapshot = metrics.snapshot(crate::queue::QueueStats::default());
         assert_eq!(snapshot.kademlia_provider_lookups, 1);
@@ -42299,11 +42376,11 @@ mod tests {
         let now = Instant::now();
         recovery.add_authorized_member_rounds(&forwarder, now, None);
         let idle_at = now + Duration::from_secs(250);
-        recovery
-            .member_rounds
-            .get_mut(&first)
-            .unwrap()
-            .observe(idle_at, false, peer_recovery::RecoveryDemand::None);
+        recovery.member_rounds.get_mut(&first).unwrap().observe(
+            idle_at,
+            false,
+            peer_recovery::RecoveryDemand::None,
+        );
 
         config
             .peers
@@ -42372,11 +42449,11 @@ mod tests {
         assert_eq!(recovery.member_recovery_candidates_admitted, 1);
 
         let mut observe = |time, usable| {
-            recovery
-                .member_rounds
-                .get_mut(&peer)
-                .unwrap()
-                .observe(time, usable, peer_recovery::RecoveryDemand::None);
+            recovery.member_rounds.get_mut(&peer).unwrap().observe(
+                time,
+                usable,
+                peer_recovery::RecoveryDemand::None,
+            );
         };
         observe(now + Duration::from_secs(1), true);
         observe(now + Duration::from_secs(21), false);
@@ -42510,11 +42587,11 @@ mod tests {
                     recovery.record_recovery_dial_failure_at(peer, address, now);
                 }
             }
-            recovery
-                .member_rounds
-                .get_mut(&peer)
-                .unwrap()
-                .observe(now, true, peer_recovery::RecoveryDemand::None);
+            recovery.member_rounds.get_mut(&peer).unwrap().observe(
+                now,
+                true,
+                peer_recovery::RecoveryDemand::None,
+            );
             assert!(
                 recovery
                     .admit_recovery_addresses(peer, candidates, &local_networks, now)
@@ -46815,7 +46892,7 @@ mod tests {
                 let query = *maintenance.queries.iter().next().unwrap();
                 assert_eq!(node.swarm.behaviour().kad.query_pool_usage().retained, 2);
                 maintenance.started_at = Some(Instant::now() - KADEMLIA_MAINTENANCE_QUERY_TIMEOUT);
-                handle_redial_tick(
+                advance_recovery_work(
                     &mut node,
                     &mut ConnectionEpochs::default(),
                     &forwarder,

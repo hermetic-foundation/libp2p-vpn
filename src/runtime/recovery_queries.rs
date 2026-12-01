@@ -99,6 +99,27 @@ pub(super) struct RecoveryQueriesSnapshot {
 }
 
 impl RecoveryQueries {
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        self.queries
+            .values()
+            .flat_map(|owner| {
+                self.peers
+                    .get(&owner.peer)
+                    .map(|state| state.last_query + QUERY_TIMEOUT)
+                    .into_iter()
+                    .chain(owner.round_deadline)
+                    .chain(owner.control.map(|control| control.expires_at))
+            })
+            .min()
+    }
+
+    pub(super) fn cooldown(&self, peer: PeerId) -> Option<Instant> {
+        self.peers
+            .get(&peer)
+            .filter(|state| state.pending_queries == 0)
+            .map(|state| state.retry_after)
+    }
+
     pub(super) fn snapshot(&self, now: Instant) -> RecoveryQueriesSnapshot {
         let mut snapshot = RecoveryQueriesSnapshot {
             peers_retained: self.peers.len(),

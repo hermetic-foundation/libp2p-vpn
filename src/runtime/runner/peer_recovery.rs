@@ -167,6 +167,32 @@ impl<C: Eq, R: Eq + Hash> RecoveryRound<C, R> {
 }
 
 impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
+    pub(super) fn lan_grace_deadline(&self, now: Instant) -> Option<Instant> {
+        match self {
+            Self::Searching(round) if self.searching_at(now) => {
+                round.lan_query.map(|q| q.grace_until)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        match self {
+            Self::Ready => None,
+            Self::Searching(round) => Some(
+                round
+                    .usable_since
+                    .map_or(round.deadline, |since| since + STABILITY_TIME),
+            ),
+            Self::Waiting {
+                usable_since,
+                demand_retry_at,
+            } => usable_since
+                .map(|since| since + STABILITY_TIME)
+                .or(*demand_retry_at),
+        }
+    }
+
     pub(super) fn path_lost(&mut self, now: Instant) -> bool {
         match self {
             Self::Ready => {
@@ -464,13 +490,13 @@ mod tests {
         let now = Instant::now();
         let expiry = now + Duration::from_secs(2);
         let after_expiry = expiry + Duration::from_nanos(1);
-        let mut peer = PeerRecovery::Ready;
+        let mut peer = PeerRecovery::<_, u8>::Ready;
         assert!(peer.path_lost(now));
         peer.finish(now, false);
 
         peer.observe_queued_demand(now, PacketExpiry::At(expiry));
         assert_eq!(peer.lookup_deadline(now), Some(expiry));
-        assert!(peer.record_dial(now, RouteClass::Relay(1), "previous relay"));
+        assert!(peer.record_dial(now, RouteClass::Relay(1u8), "previous relay"));
         assert!(peer.can_dial(expiry, RouteClass::Direct, &"known"));
         assert!(peer.can_lookup(expiry));
         assert!(!peer.can_dial(after_expiry, RouteClass::Direct, &"known"));
@@ -481,7 +507,7 @@ mod tests {
             after_expiry,
             PacketExpiry::At(after_expiry + Duration::from_secs(2)),
         );
-        assert!(peer.can_dial(after_expiry, RouteClass::Relay(1), &"previous relay"));
+        assert!(peer.can_dial(after_expiry, RouteClass::Relay(1u8), &"previous relay"));
     }
 
     #[test]

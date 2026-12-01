@@ -3,6 +3,18 @@ use super::*;
 
 const INITIAL_GRACE: Duration = Duration::from_secs(60);
 
+pub(super) fn grace_deadlines<'a>(
+    epochs: &'a ConnectionEpochs,
+    connections: &'a HashMap<(Libp2pPeerId, ConnectionId), ConnectedPoint>,
+) -> impl Iterator<Item = Instant> + 'a {
+    connections.keys().filter_map(|(_, id)| {
+        epochs
+            .established
+            .get(id)
+            .map(|opened| *opened + INITIAL_GRACE)
+    })
+}
+
 pub(super) struct RetirementContext<'a> {
     pub node: &'a mut P2pNode,
     pub forwarder: &'a Forwarder,

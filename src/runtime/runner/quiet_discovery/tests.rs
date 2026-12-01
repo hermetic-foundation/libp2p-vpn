@@ -10,7 +10,8 @@ fn queue_only_work_expires_between_an_event_snapshot_and_admission() {
     let peer = Libp2pPeerId::random();
     let expiry = now + Duration::from_secs(1);
     let mut gate = OfflineGate::default();
-    gate.queued_until.insert(peer, crate::queue::PacketExpiry::At(expiry));
+    gate.queued_until
+        .insert(peer, crate::queue::PacketExpiry::At(expiry));
 
     assert!(gate.has_work_or_path(peer, expiry));
     assert!(!gate.has_work_or_path(peer, expiry + Duration::from_nanos(1)));
@@ -255,13 +256,15 @@ async fn quiet_discovery_mixed_peer_recovery_does_not_repair_a_paused_peer() {
     });
     f.forwarder = Forwarder::from_config(&config).unwrap();
     f.pause();
+    f.discovered
+        .add_authorized_member_rounds(&f.forwarder, f.now, None);
     f.node.discovery.kademlia = true;
     let mut epochs = ConnectionEpochs::default();
     let mut maintenance = KademliaMaintenance::new(f.now);
     let mut readiness = RelayReadiness::default();
     let mut retries = ConfiguredRelayReservationRetries::default();
     for round in 0..2 {
-        handle_redial_tick(
+        advance_recovery_work(
             &mut f.node,
             &mut epochs,
             &f.forwarder,

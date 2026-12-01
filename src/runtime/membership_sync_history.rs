@@ -22,6 +22,22 @@ pub(super) struct MembershipSyncHistory {
 }
 
 impl MembershipSyncHistory {
+    pub(super) fn scheduled_retry(&self, peer: PeerId, snapshot: &str) -> Option<Instant> {
+        if self
+            .completed
+            .get(&peer)
+            .is_some_and(|entry| entry.snapshot == snapshot)
+        {
+            return None;
+        }
+        self.retry_after
+            .get(&peer)
+            .copied()
+            .into_iter()
+            .chain(self.overflow_retry_after)
+            .max()
+    }
+
     pub(super) fn allows(&self, peer: PeerId, snapshot: &str, now: Instant) -> bool {
         self.completed
             .get(&peer)

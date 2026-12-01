@@ -862,6 +862,11 @@ async fn paused_peer_connection_events_do_not_create_data_queries_or_failure_coo
             let overlay = PeerId::from_libp2p(peer);
             let mut fixture = EventFixture::new(peer);
             fixture.node.discovery.kademlia = true;
+            fixture.discovered.add_authorized_member_rounds(
+                &fixture.forwarder,
+                Instant::now(),
+                None,
+            );
             let before = fixture.forwarder.application_demand(overlay).unwrap();
             if phase == "dormant" {
                 assert!(
@@ -878,6 +883,7 @@ async fn paused_peer_connection_events_do_not_create_data_queries_or_failure_coo
             }
             let id = ConnectionId::new_unchecked(812);
             let event = if closed {
+                fixture.discovered.member_rounds.insert(peer, peer_recovery::PeerRecovery::Ready);
                 fixture.epochs.record_established(id);
                 SwarmEvent::ConnectionClosed {
                     peer_id: peer,
@@ -903,10 +909,8 @@ async fn paused_peer_connection_events_do_not_create_data_queries_or_failure_coo
             let expected = usize::from(phase == "active" && !closed);
             if phase == "active" && closed {
                 assert!(
-                    fixture
-                        .discovered
-                        .lan_first_recovery_active(peer, Instant::now()),
-                    "active connection loss must retain LAN-first recovery"
+                    fixture.discovered.member_rounds[&peer].needs_lan_query(Instant::now()),
+                    "losing the last ready path must open a LAN-first repair round"
                 );
             }
             assert_eq!(
@@ -2177,6 +2181,9 @@ async fn targeted_provider_recovery_does_not_dial_addresses_from_the_routing_tab
     let peer = Libp2pPeerId::random();
     let relay = Libp2pPeerId::random();
     let mut fixture = EventFixture::new(peer);
+    fixture
+        .discovered
+        .add_authorized_member_rounds(&fixture.forwarder, Instant::now(), None);
     let local = fixture.node.local_peer_id;
     fixture.node.discovery.kademlia = true;
     fixture.node.swarm.behaviour_mut().kad = kad::Behaviour::with_config(

@@ -11,6 +11,14 @@ pub(super) struct IncomingRecovery {
 }
 
 impl IncomingRecovery {
+    pub(super) fn next_deadline(&self, wait_for_candidate: bool) -> Option<Instant> {
+        match self.query {
+            Some((_, started)) => Some(started + KADEMLIA_MAINTENANCE_QUERY_TIMEOUT),
+            None if !wait_for_candidate => Some(self.next_due),
+            None => None,
+        }
+    }
+
     pub(super) fn new(now: Instant) -> Self {
         Self {
             query: None,
