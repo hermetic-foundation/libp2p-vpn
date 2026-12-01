@@ -2302,6 +2302,7 @@ where
     let mut infrastructure_handoff_schedule = InfrastructureHandoffSchedule::default();
     let mut endpoint_dns_updates = packet_endpoint_dns_updates();
     let mut tun_reader_open = true;
+    let mut last_lan_scope = None;
     let mut checkpoint_revocation_disconnect = None;
     let mut checkpoint_mutation_rate_limiter = GlobalRateLimiter::new(64, Instant::now());
     if checkpoint_runtime.is_some() {
@@ -2450,10 +2451,13 @@ where
                 .as_ref()
                 .is_some_and(PacketPlaneQuicRuntime::can_receive);
         let mut processed_runtime_data = false;
-        let mut lan_policy_changed = false;
+        let mut lan_scope_changed = false;
+        let mut new_lan_route = false;
         if let Some(policy) = physical_policy.as_mut() {
             if let Some((generation, sources, closed)) = policy.reconcile(&mut node.swarm) {
-                lan_policy_changed = true;
+                let previous = last_lan_scope.replace((generation, closed));
+                lan_scope_changed = previous != Some((generation, closed));
+                new_lan_route = lan_scope_changed && previous.is_some() && !closed && sources > 0;
                 log_runtime_event(
                     LogLevel::Info,
                     "physical_network_discovery_policy",
@@ -2465,12 +2469,17 @@ where
                 );
             }
         }
-        if authorization_changed || lan_policy_changed {
+        if new_lan_route {
+            queue_runtime
+                .discovered_peer_addresses
+                .resume_idle_rounds_on_lan(&forwarder, Instant::now());
+        }
+        if authorization_changed || lan_scope_changed {
             queue_runtime
                 .discovered_peer_addresses
                 .reconcile_member_lan_queries(&mut node.swarm, &forwarder, Instant::now());
         }
-        if lan_policy_changed {
+        if new_lan_route {
             queue_runtime
                 .discovered_peer_addresses
                 .probe_preferred_member_lan(&mut node.swarm, &forwarder, Instant::now());
@@ -2646,6 +2655,10 @@ where
             }
             kademlia_maintenance.member_publication_deadline()
         };
+        let member_lookup_deadline = queue_runtime
+            .discovered_peer_addresses
+            .recovery_queries
+            .next_data_deadline();
         tokio::select! {
             biased;
 
@@ -2709,6 +2722,14 @@ where
                 if infrastructure_handoff_deadline.is_some() => {
                 runtime_data_priority.record_other();
                 infrastructure_handoff_schedule.due = true;
+            }
+
+            () = wait_for_deadline(member_lookup_deadline),
+                if member_lookup_deadline.is_some() => {
+                queue_runtime.discovered_peer_addresses.expire_recovery_discovery_queries(
+                    &mut node.swarm.behaviour_mut().kad,
+                    Instant::now(),
+                );
             }
 
             event = async { udp_routes.as_mut().expect("UDP route owner exists").next().await },
@@ -3200,6 +3221,7 @@ where
                     &mut relay_readiness,
                     &mut configured_relay_reservation_retries,
                     &public_discovery_backoff,
+                    &routing_infrastructure_peers,
                     public_discovery_quiet,
                     &metrics,
                 );
@@ -8159,6 +8181,7 @@ fn handle_runtime_network_change(
         context.relay_readiness,
         context.configured_relay_reservation_retries,
         context.public_discovery_backoff,
+        context.routing_infrastructure_peers,
         context.public_bootstrap_defaults,
         context.metrics,
     );
@@ -9602,6 +9625,7 @@ fn handle_redial_tick(
     relay_readiness: &mut RelayReadiness,
     configured_relay_reservation_retries: &mut ConfiguredRelayReservationRetries,
     public_discovery_backoff: &PublicDiscoveryBackoff,
+    routing: &RoutingInfrastructurePeers,
     public_discovery_quiet: bool,
     metrics: &RuntimeMetrics,
 ) {
@@ -9676,11 +9700,9 @@ fn handle_redial_tick(
     let bootstrap_addresses = if public_discovery_quiet {
         Vec::new()
     } else {
-        node.bootstrap_peer_addresses
-            .iter()
-            .filter(|(peer, _)| public_discovery_backoff.should_dial_bootstrap_peer(*peer, now))
-            .cloned()
-            .collect::<Vec<_>>()
+        public_discovery_backoff.bootstrap_candidates(&node.bootstrap_peer_addresses, now, |peer| {
+            node.swarm.is_connected(&peer) && routing.contains(peer)
+        })
     };
     let mut peers_with_known_work = HashSet::new();
     redial_known_addresses(
@@ -10950,7 +10972,24 @@ fn redial_known_addresses(
         metrics.record_redial_skipped_connected();
     }
 
+    let mut bootstrap_in_progress = bootstrap_addresses
+        .iter()
+        .any(|(peer, _)| swarm.is_dialing(peer));
     for (peer, addresses) in group_peer_dial_targets(targets.addresses) {
+        let public_bootstrap = !forwarder.is_configured_transport_peer(peer)
+            && !relay_addresses
+                .iter()
+                .any(|(configured, _)| *configured == peer)
+            && bootstrap_addresses.iter().any(|(seed, _)| *seed == peer)
+            && swarm
+                .behaviour()
+                .kad
+                .protocol_names()
+                .iter()
+                .any(|protocol| protocol.as_ref() == PUBLIC_IPFS_KADEMLIA_PROTOCOL);
+        if public_bootstrap && bootstrap_in_progress {
+            continue;
+        }
         if quiet_discovery::data_suppressed(
             swarm,
             connection_epochs,
@@ -11006,18 +11045,8 @@ fn redial_known_addresses(
             PeerCondition::DisconnectedAndNotDialing
         };
         let options = known_peer_dial_options(peer, ready_addresses.iter().cloned(), condition);
-        let public_bootstrap = !forwarder.is_configured_transport_peer(peer)
-            && !relay_addresses
-                .iter()
-                .any(|(configured, _)| *configured == peer)
-            && bootstrap_addresses.iter().any(|(seed, _)| *seed == peer)
-            && swarm
-                .behaviour()
-                .kad
-                .protocol_names()
-                .iter()
-                .any(|protocol| protocol.as_ref() == PUBLIC_IPFS_KADEMLIA_PROTOCOL);
         let result = if public_bootstrap {
+            bootstrap_in_progress = true;
             connection_epochs.dial_public(swarm, options)
         } else {
             connection_epochs.dial(swarm, options)
@@ -11250,6 +11279,22 @@ struct PublicDiscoveryBackoff {
 }
 
 impl PublicDiscoveryBackoff {
+    fn bootstrap_candidates(
+        &self,
+        seeds: &[(Libp2pPeerId, Multiaddr)],
+        now: Instant,
+        mut usable: impl FnMut(Libp2pPeerId) -> bool,
+    ) -> Vec<(Libp2pPeerId, Multiaddr)> {
+        if seeds.iter().any(|(peer, _)| usable(*peer)) {
+            return Vec::new();
+        }
+        seeds
+            .iter()
+            .filter(|(peer, _)| self.should_dial_bootstrap_peer(*peer, now))
+            .cloned()
+            .collect()
+    }
+
     fn from_bootstrap_defaults(enabled: bool) -> Self {
         if !enabled {
             return Self::default();
@@ -13245,6 +13290,16 @@ fn record_public_discovery_address_rejected(
 }
 
 impl DiscoveredPeerAddresses {
+    fn resume_idle_rounds_on_lan(&mut self, forwarder: &Forwarder, now: Instant) {
+        for (&peer, round) in &mut self.member_rounds {
+            if forwarder.is_configured_transport_peer(peer)
+                && !forwarder.data_path_maintenance_is_paused(PeerId::from_libp2p(peer))
+            {
+                round.lan_available(now);
+            }
+        }
+    }
+
     fn reset_member_lan_query(&mut self, swarm: &mut Swarm<Behaviour>) {
         self.member_lan_queries.reset();
         if let Some(mdns) = swarm.behaviour_mut().mdns.as_mut() {
@@ -28028,6 +28083,16 @@ fn handle_kademlia_event_at(
             step,
             stats,
         } => {
+            if context
+                .discovered_peer_addresses
+                .recovery_queries
+                .data_deadline_elapsed(id, now)
+            {
+                context
+                    .discovered_peer_addresses
+                    .expire_recovery_discovery_queries(&mut swarm.behaviour_mut().kad, now);
+                return;
+            }
             if control_delivery::handle_discovery_result(
                 swarm,
                 &mut context,
@@ -40619,6 +40684,7 @@ mod tests {
                 &mut readiness,
                 &mut relay_retries,
                 &PublicDiscoveryBackoff::default(),
+                &RoutingInfrastructurePeers::default(),
                 false,
                 &metrics,
             );
@@ -41511,6 +41577,27 @@ mod tests {
     }
 
     #[test]
+    fn bootstrap_candidates_keep_the_full_list_until_a_contact_is_usable() {
+        let now = Instant::now();
+        let seeds = (0..6)
+            .map(|i| {
+                (
+                    peer_id(),
+                    format!("/ip4/192.0.2.{}/tcp/4001", i + 2).parse().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let backoff = PublicDiscoveryBackoff::default();
+        assert_eq!(seeds, backoff.bootstrap_candidates(&seeds, now, |_| false));
+        assert!(
+            backoff
+                .bootstrap_candidates(&seeds, now, |peer| peer == seeds[4].0)
+                .is_empty()
+        );
+        assert_eq!(seeds, backoff.bootstrap_candidates(&seeds, now, |_| false));
+    }
+
+    #[test]
     fn public_discovery_backoff_suppresses_default_bootstrap_after_no_route() {
         let mut backoff = PublicDiscoveryBackoff::from_bootstrap_defaults(true);
         let public_peer = *backoff
@@ -42348,6 +42435,25 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn a_new_lan_scope_resumes_an_exhausted_member_before_traffic_arrives() {
+        let identity = NodeIdentity::generate_ed25519().unwrap();
+        let peer = peer_id();
+        let forwarder = Forwarder::from_config(&config_with_peer(&identity, peer)).unwrap();
+        let now = Instant::now();
+        let mut recovery = DiscoveredPeerAddresses::default();
+        recovery.add_authorized_member_rounds(&forwarder, now, None);
+        recovery
+            .member_rounds
+            .get_mut(&peer)
+            .unwrap()
+            .finish(now, false);
+        assert!(recovery.member_rounds[&peer].awaiting_demand());
+
+        recovery.resume_idle_rounds_on_lan(&forwarder, now);
+        assert!(recovery.member_rounds[&peer].needs_lan_query(now));
     }
 
     #[test]
@@ -46617,6 +46723,7 @@ mod tests {
                     &mut RelayReadiness::default(),
                     &mut ConfiguredRelayReservationRetries::default(),
                     &PublicDiscoveryBackoff::default(),
+                    &RoutingInfrastructurePeers::default(),
                     false,
                     &metrics,
                 );

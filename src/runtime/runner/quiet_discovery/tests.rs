@@ -271,6 +271,7 @@ async fn quiet_discovery_mixed_peer_recovery_does_not_repair_a_paused_peer() {
             &mut readiness,
             &mut retries,
             &PublicDiscoveryBackoff::default(),
+            &RoutingInfrastructurePeers::default(),
             false,
             &RuntimeMetrics::default(),
         );

@@ -316,6 +316,11 @@ fn udp_receive_diagnostics_are_bounded_without_losing_drop_or_io_counts() {
 async fn physical_network_hints_preserve_peer_state_and_do_not_extend_lan_grace() {
     let peer = libp2p::PeerId::random();
     let mut fixture = EventFixture::new(peer);
+    fixture.node.swarm.behaviour_mut().mdns = Some(
+        mdns::tokio::Behaviour::new_on_demand(mdns::Config::default(), fixture.node.local_peer_id)
+            .unwrap(),
+    )
+    .into();
     let other = libp2p::PeerId::random();
     let mut config = fixture.forwarder.config().clone();
     let mut second = config.peers[0].clone();
@@ -364,14 +369,6 @@ async fn physical_network_hints_preserve_peer_state_and_do_not_extend_lan_grace(
             .discovered
             .lan_first_recovery_active(peer, Instant::now())
     );
-    fixture
-        .discovered
-        .lan_first_recovery_until
-        .insert(peer, Instant::now() - Duration::from_secs(1));
-    fixture
-        .discovered
-        .lan_first_recovery_until
-        .insert(other, Instant::now() - Duration::from_secs(1));
     holdoff = None;
     handle_runtime_physical_network_change(PhysicalNetworkChangeContext {
         episodes: &mut episodes,

@@ -197,6 +197,20 @@ impl RecoveryQueries {
         }
     }
 
+    pub(super) fn next_data_deadline(&self) -> Option<Instant> {
+        self.queries
+            .values()
+            .filter_map(|owner| owner.round_deadline)
+            .min()
+    }
+
+    pub(super) fn data_deadline_elapsed(&self, query: QueryId, now: Instant) -> bool {
+        self.queries
+            .get(&query)
+            .and_then(|owner| owner.round_deadline)
+            .is_some_and(|deadline| now >= deadline)
+    }
+
     /// Observe exact DATA ownership without treating scoped control as DATA.
     #[cfg(test)]
     pub(super) fn owns_data_query(&self, peer: PeerId, query: &QueryId) -> bool {
@@ -565,6 +579,26 @@ mod tests {
             kad.get_record(kad::RecordKey::new(&b"one")),
             kad.get_record(kad::RecordKey::new(&b"two")),
         )
+    }
+
+    #[test]
+    fn member_lookup_slot_expires_without_waiting_for_a_later_lookup() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(8);
+        let peer = PeerId::random();
+        let (query, _) = query_ids();
+        let mut owner = RecoveryQueries::default();
+        assert_eq!(owner.next_data_deadline(), None);
+        owner.record_public_data(peer, query, PublicDataLookup::Providers, now);
+        owner.limit_data_deadline(query, deadline);
+
+        let before = deadline - Duration::from_millis(1);
+        assert_eq!(owner.next_data_deadline(), Some(deadline));
+        assert!(!owner.data_deadline_elapsed(query, before));
+        assert!(owner.expire(before).is_empty());
+        assert!(owner.data_deadline_elapsed(query, deadline));
+        assert_eq!(owner.expire(deadline), vec![query]);
+        assert_eq!(owner.next_data_deadline(), None);
     }
 
     #[test]

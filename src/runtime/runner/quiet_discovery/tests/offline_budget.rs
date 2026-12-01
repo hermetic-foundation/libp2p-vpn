@@ -243,6 +243,7 @@ impl OfflineFixture {
             &mut self.readiness,
             &mut ConfiguredRelayReservationRetries::default(),
             &PublicDiscoveryBackoff::default(),
+            &RoutingInfrastructurePeers::default(),
             quiet,
             &RuntimeMetrics::default(),
         );
