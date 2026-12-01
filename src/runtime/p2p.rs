@@ -486,7 +486,8 @@ pub(crate) fn build_node_with_startup_members(
                     ping: ping::Behaviour::new(
                         ping::Config::new()
                             .with_interval(CONNECTION_PING_INTERVAL)
-                            .with_timeout(CONNECTION_PING_TIMEOUT),
+                            .with_timeout(CONNECTION_PING_TIMEOUT)
+                            .with_outbound_enabled(false),
                     ),
                     kad,
                     pairing_kad: pairing_kad.into(),

@@ -278,6 +278,75 @@ async fn probe(a: &mut Node, b: &mut Node, sequence: u64, wait: Duration) -> boo
         }
     }
 }
+
+async fn path_probe_count(node: &Node) -> u64 {
+    node.control
+        .status()
+        .await
+        .unwrap()
+        .iter()
+        .find_map(|line| line.strip_prefix("outbound_path_probes_sent "))
+        .expect("path probe counter")
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn reply_only_ping_answers_without_starting_a_probe() {
+    use futures::StreamExt as _;
+    use libp2p::{SwarmBuilder, noise, ping, swarm::SwarmEvent, tcp, yamux};
+
+    let node = |outbound| {
+        SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                tcp::Config::default(),
+                noise::Config::new,
+                yamux::Config::default,
+            )
+            .unwrap()
+            .with_behaviour(|_| {
+                ping::Behaviour::new(
+                    ping::Config::new()
+                        .with_interval(Duration::from_millis(10))
+                        .with_outbound_enabled(outbound),
+                )
+            })
+            .unwrap()
+            .build()
+    };
+    let mut quiet = node(false);
+    let mut active = node(true);
+    quiet
+        .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = quiet.select_next_some().await {
+                active.dial(address).unwrap();
+                break;
+            }
+        }
+        let mut replies = 0;
+        while replies < 3 {
+            tokio::select! {
+                event = active.select_next_some() => {
+                    if let SwarmEvent::Behaviour(ping) = event {
+                        ping.result.expect("the quiet peer must answer incoming pings");
+                        replies += 1;
+                    }
+                }
+                event = quiet.select_next_some() => {
+                    assert!(!matches!(event, SwarmEvent::Behaviour(_)),
+                        "the reply-only peer must not initiate a ping");
+                }
+            }
+        }
+    })
+    .await
+    .expect("incoming pings get replies across multiple intervals");
+}
+
 async fn stage(
     name: &str,
     a: &mut Node,
@@ -370,6 +439,18 @@ async fn scenario() {
         .await,
     );
     assert!(primary.accepted.load(Ordering::Relaxed) > 0);
+    let probes_before_idle = [path_probe_count(&a).await, path_probe_count(&b).await];
+    tokio::time::sleep(Duration::from_secs(11)).await;
+    assert_eq!(
+        [path_probe_count(&a).await, path_probe_count(&b).await],
+        probes_before_idle,
+        "an idle authenticated member path sent an application path probe"
+    );
+    sequence += 1;
+    assert!(
+        probe(&mut a, &mut b, sequence, Duration::from_secs(2)).await,
+        "the idle path does not accept new traffic"
+    );
     primary.set(Link::Down);
     backup.set(Link::Up);
     stages.push(

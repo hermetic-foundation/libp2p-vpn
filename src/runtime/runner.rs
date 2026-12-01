@@ -235,7 +235,8 @@ const PUBLIC_DISCOVERY_LAN_FIRST_GRACE: Duration = Duration::from_secs(60);
 const PEER_RECOVERY_LAN_FIRST_GRACE: Duration = Duration::from_secs(15);
 const PUBLIC_DISCOVERY_BACKOFF_BASE: Duration = Duration::from_secs(30);
 const PUBLIC_DISCOVERY_BACKOFF_MAX: Duration = Duration::from_mins(10);
-const PATH_PROBE_INTERVAL: Duration = Duration::from_secs(5);
+const ACTIVE_DATAGRAM_PROBE_SPACING: Duration = Duration::from_secs(10);
+const DATAGRAM_VALIDATION_RETRY: Duration = Duration::from_secs(3);
 const DISCOVERED_ADDRESS_TTL: Duration = Duration::from_mins(60);
 const DISCOVERED_ADDRESS_FAILURE_BACKOFF_BASE: Duration = Duration::from_secs(10);
 const DISCOVERED_ADDRESS_FAILURE_BACKOFF_MAX: Duration = Duration::from_mins(5);
@@ -251,6 +252,7 @@ const PACKET_PLANE_PENDING_HELLO_TIMEOUT: Duration = Duration::from_secs(25);
 const PAIRING_RESPONSE_EXPIRES_IN_SECONDS: u64 = 600;
 const PACKET_PLANE_QUIC_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const PACKET_PLANE_QUIC_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const PACKET_PLANE_RETRY_SPACING: Duration = Duration::from_secs(5);
 const AUTO_RELAY_RESERVATION_PENDING_TIMEOUT: Duration = Duration::from_secs(30);
 const AUTO_RELAY_CANDIDATE_FAILURE_EVICTION_THRESHOLD: u8 = 2;
 const MAX_KADEMLIA_MEMBERSHIP_RECORD_BYTES: usize = 64 * 1024;
@@ -315,6 +317,7 @@ struct PacketPlaneNegotiator {
     udp_preparations: udp_preparation::Preparations,
     udp_publication: udp_publication::State,
     next_quic_attempt: HashMap<PeerId, Instant>,
+    retry_checks: HashMap<PeerId, PacketPlaneRetry>,
     next_capability_refresh: HashMap<PeerId, Instant>,
     pending: HashMap<PeerId, PendingPacketPlaneHello>,
     pending_responders: HashMap<PeerId, PendingPacketPlaneResponder>,
@@ -323,6 +326,12 @@ struct PacketPlaneNegotiator {
     quic_connection_task_handles:
         HashMap<(PeerId, PacketPlaneQuicNegotiationRole), PacketPlaneQuicConnectionTask>,
     next_quic_connection_task_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PacketPlaneRetry {
+    next: Instant,
+    until: Instant,
 }
 
 #[derive(Debug)]
@@ -596,8 +605,38 @@ impl PacketPlaneNegotiator {
         self.udp_publication.forget_peer(peer);
         self.udp_preparations.forget(peer);
         self.next_quic_attempt.remove(&peer);
+        self.retry_checks.remove(&peer);
         self.next_capability_refresh.remove(&peer);
         self.cancel_pending_for_peer(peer);
+    }
+
+    fn schedule_retry(&mut self, peer: PeerId, now: Instant) {
+        self.retry_checks.entry(peer).or_insert(PacketPlaneRetry {
+            next: now + PACKET_PLANE_RETRY_SPACING,
+            until: now + control_delivery::DELIVERY_WINDOW,
+        });
+    }
+
+    fn next_retry_deadline(&self) -> Option<Instant> {
+        self.retry_checks
+            .values()
+            .map(|retry| retry.next.min(retry.until))
+            .min()
+    }
+
+    fn take_due_retries(&mut self, now: Instant) -> Vec<PeerId> {
+        let mut due = Vec::new();
+        self.retry_checks.retain(|peer, retry| {
+            if now >= retry.until {
+                return false;
+            }
+            if now >= retry.next {
+                due.push(*peer);
+                retry.next = now + PACKET_PLANE_RETRY_SPACING;
+            }
+            true
+        });
+        due
     }
 
     fn take_capability_refresh(&mut self, peer: PeerId, now: Instant) -> bool {
@@ -633,6 +672,7 @@ impl PacketPlaneNegotiator {
         self.dns_waiters.clear();
         self.udp_preparations.clear();
         self.next_quic_attempt.clear();
+        self.retry_checks.clear();
         self.next_capability_refresh.clear();
         self.pending.clear();
         self.pending_responders.clear();
@@ -2137,6 +2177,11 @@ where
         resources.control_stream_limit(),
         Instant::now(),
     );
+    let mut demand_lifecycle_tick = experimental_demand_lifecycle.then(|| {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick
+    });
     if experimental_demand_lifecycle {
         local_capabilities = local_capabilities.with_demand_lifecycle_epoch(lifecycle_epoch);
     }
@@ -2265,6 +2310,8 @@ where
         );
     }
     let mut next_migration_retirement = Instant::now();
+    let mut control_delivery_due = true;
+    let mut control_delivery_deadline = None;
     loop {
         if Instant::now() >= next_migration_retirement {
             next_migration_retirement = Instant::now() + Duration::from_secs(60);
@@ -2293,14 +2340,6 @@ where
             }
         }
         membership_record_syncs.reconcile_authorization(&forwarder, &metrics);
-        control_delivery::reconcile_discovery(
-            &mut membership_record_syncs,
-            &mut node.swarm,
-            &forwarder,
-            &mut queue_runtime.discovered_peer_addresses,
-            &metrics,
-            Instant::now(),
-        );
         checkpoint_discovery_retention.reconcile(
             checkpoint_runtime.as_ref(),
             &forwarder,
@@ -2329,6 +2368,7 @@ where
             now,
         );
         if packet_authorization_revision != Some(forwarder.authorization_revision()) {
+            control_delivery_due = true;
             demand_lifecycle::RuntimeInputs {
                 forwarder: &forwarder,
                 local: &local_capabilities,
@@ -2445,8 +2485,77 @@ where
         }
         let infrastructure_handoff_deadline =
             infrastructure_handoff_schedule.next_deadline(&node.swarm, Instant::now());
+        if std::mem::take(&mut control_delivery_due) {
+            let now = Instant::now();
+            control_delivery::drive(
+                &mut membership_record_syncs,
+                &mut node,
+                &forwarder,
+                &mut connection_epochs,
+                &mut queue_runtime.discovered_peer_addresses,
+                &metrics,
+                now,
+            );
+            control_delivery_deadline = membership_record_syncs
+                .next_delivery_deadline(&queue_runtime.discovered_peer_addresses, now);
+        }
+        let path_probe_deadline = path_probe_tracker.next_deadline();
+        let negotiation_deadline = packet_plane_negotiator.next_retry_deadline();
         tokio::select! {
             biased;
+
+            () = infrastructure_handoff_deadline_due(control_delivery_deadline) => {
+                runtime_data_priority.record_other();
+                control_delivery_due = true;
+            }
+            () = infrastructure_handoff_deadline_due(path_probe_deadline) => {
+                runtime_data_priority.record_other();
+                for peer in expire_unconfirmed_path_probes(
+                    &mut node.swarm,
+                    &mut connection_epochs,
+                    &forwarder,
+                    &mut paths,
+                    &node.configured_peer_addresses,
+                    &node.relay_peer_addresses,
+                    &mut queue_runtime.discovered_peer_addresses,
+                    &mut path_probe_tracker,
+                    &metrics,
+                    Instant::now(),
+                ) {
+                    packet_plane_negotiator.schedule_retry(peer, Instant::now());
+                }
+                for target in path_probe_tracker.take_due(Instant::now()) {
+                    send_targeted_datagram_probe(
+                        &mut forwarder, &mut paths, &peer_capabilities, Some(&packet_plane),
+                        packet_plane_quic.as_ref(), &mut path_probe_tracker, &metrics, target,
+                    ).await;
+                }
+                #[cfg(feature = "battery-diagnostics")]
+                metrics.record_diagnostic_probe_pause(path_probe_tracker.diagnostic_pause.active(Instant::now()));
+            }
+            () = infrastructure_handoff_deadline_due(negotiation_deadline) => {
+                runtime_data_priority.record_other();
+                control_delivery_due = true;
+                let due = packet_plane_negotiator.take_due_retries(Instant::now());
+                let mut context = PacketPlaneExpiryContext {
+                    membership_record_syncs: &mut membership_record_syncs,
+                    active_connections: &active_connections,
+                    swarm: &mut node.swarm,
+                    forwarder: &forwarder,
+                    paths: &mut paths,
+                    peer_capabilities: &peer_capabilities,
+                    packet_plane: &mut packet_plane,
+                    packet_plane_quic: packet_plane_quic.as_mut(),
+                    negotiator: &mut packet_plane_negotiator,
+                    identity: &node.identity,
+                    local_capabilities: &mut local_capabilities,
+                    metrics: &metrics,
+                    session_ttl: packet_plane_session_ttl,
+                };
+                for peer in due {
+                    retry_packet_plane_negotiation(&mut context, peer);
+                }
+            }
 
             () = infrastructure_handoff_deadline_due(infrastructure_handoff_deadline),
                 if infrastructure_handoff_deadline.is_some() => {
@@ -2456,6 +2565,7 @@ where
 
             event = async { udp_routes.as_mut().expect("UDP route owner exists").next().await },
                 if udp_routes.is_some() => {
+                control_delivery_due = true;
                 runtime_data_priority.record_other();
                 let Some(event) = event else {
                     udp_routes = None;
@@ -2481,6 +2591,7 @@ where
 
             event = async { quic_routes.as_mut().expect("QUIC route owner exists").next().await },
                 if quic_routes.is_some() => {
+                control_delivery_due = true;
                 runtime_data_priority.record_other();
                 let Some(event) = event else {
                     quic_routes = None;
@@ -2507,6 +2618,7 @@ where
 
             () = packet_endpoint_dns_changed(&mut endpoint_dns_updates),
                 if endpoint_dns_updates.is_some() => {
+                control_delivery_due = true;
                 runtime_data_priority.record_other();
                 let mut context = PacketPlaneExpiryContext {
                     membership_record_syncs: &mut membership_record_syncs,
@@ -2533,6 +2645,7 @@ where
             }
 
             _ = checkpoint_tick.tick(), if checkpoint_runtime.is_some() => {
+                control_delivery_due = true;
                 let checkpoint = checkpoint_runtime.as_mut().expect("checkpoint owner exists");
                 let store = membership_state_store.as_ref().expect("checkpoint authority is durable");
                 retry_checkpoint_tun_routes(checkpoint, &forwarder, &mut tun_runtime, route_controller.as_mut());
@@ -2633,7 +2746,9 @@ where
                         processed_runtime_data = true;
                         let members = &queue_runtime.discovered_peer_addresses.member_rounds;
                         let mut wakes_member = false;
+                        let mut demand_peer = None;
                         if let Err(error) = forwarder.enqueue_tun_packet_with_recovery(&mut queues, packet, |peer| {
+                            demand_peer = Some(PeerId::from_libp2p(peer));
                             wakes_member = members.get(&peer).is_some_and(peer_recovery::PeerRecovery::awaiting_demand);
                             wakes_member
                         }) {
@@ -2642,6 +2757,13 @@ where
                         } else if wakes_member {
                             queue_runtime.last_blocked_queue_redial = None;
                             timers.redial.reset_immediately();
+                        }
+                        if let Some(peer) = demand_peer
+                            && peer_capabilities.get(peer).is_some_and(|caps| caps.supports_datagram_packet_path())
+                            && !has_healthy_path_kind(&paths, peer, PathKind::DirectQuicDatagram)
+                            && !has_healthy_path_kind(&paths, peer, PathKind::DirectUdpDatagram)
+                        {
+                            packet_plane_negotiator.schedule_retry(peer, Instant::now());
                         }
                         drain_runtime_outbound_queue(RuntimeOutboundDrain {
                             connection_epochs: &mut connection_epochs,
@@ -2654,6 +2776,7 @@ where
                             writer: &mut writer,
                             packet_plane: &packet_plane,
                             packet_plane_quic: packet_plane_quic.as_ref(),
+                            path_probe_tracker: &mut path_probe_tracker,
                             metrics: &metrics,
                         })
                         .await;
@@ -2721,6 +2844,31 @@ where
                                     &metrics,
                                     &error,
                                 );
+                                if let Some(peer) = packet_plane_quic_receive_error_peer(&error)
+                                    && let Some(transport) = forwarder.transport_peer_for_overlay(peer)
+                                    && !forwarder.data_path_maintenance_is_paused(peer)
+                                {
+                                    let target = DatagramProbeTarget::current(
+                                        peer, PacketDatagramBackend::OwnedQuic,
+                                        Some(&packet_plane), packet_plane_quic.as_ref(),
+                                    );
+                                    let surviving = target.owner.filter(|_| {
+                                        target.reason == DatagramProbeReason::Replacement
+                                    });
+                                    path_probe_tracker.clear_path_except(
+                                        peer, PathKind::DirectQuicDatagram, surviving,
+                                    );
+                                    packet_plane_negotiator.schedule_retry(peer, Instant::now());
+                                    if !peer_has_healthy_supported_path(
+                                        &paths, &peer_capabilities, Some(&packet_plane), packet_plane_quic.as_ref(), peer,
+                                    ) {
+                                        redial_packet_plane_recovery_addresses(
+                                            &mut node.swarm, &mut connection_epochs, transport,
+                                            &node.configured_peer_addresses, &node.relay_peer_addresses,
+                                            &mut queue_runtime.discovered_peer_addresses, &metrics,
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -2728,6 +2876,7 @@ where
             }
             task = packet_plane_negotiator.udp_preparations.tasks.join_next(),
                 if !packet_plane_negotiator.udp_preparations.tasks.is_empty() => {
+                control_delivery_due = true;
                 if let Some(task) = task {
                     let mut context = PacketPlaneExpiryContext {
                         membership_record_syncs: &mut membership_record_syncs,
@@ -3033,6 +3182,7 @@ where
                     &mut tun_runtime,
                     route_controller.as_mut(),
                 )? {
+                    control_delivery_due = true;
                     broadcast_control_capabilities(
                         &mut node.swarm,
                         &forwarder,
@@ -3143,12 +3293,9 @@ where
                     log_pairing_persistence_failure("periodic_checkpoint", &error);
                 }
             }
-            _ = timers.path_probe.tick() => {
-                control_delivery::drive(
-                    &mut membership_record_syncs, &mut node, &forwarder,
-                    &mut connection_epochs, &mut queue_runtime.discovered_peer_addresses,
-                    &metrics, Instant::now(),
-                );
+            () = async {
+                demand_lifecycle_tick.as_mut().expect("enabled lifecycle").tick().await;
+            }, if demand_lifecycle_tick.is_some() => {
                 demand_lifecycle::RuntimeInputs {
                     forwarder: &forwarder,
                     local: &local_capabilities,
@@ -3188,50 +3335,6 @@ where
                     auto_relay: &auto_relay,
                     now: Instant::now(),
                 });
-                #[cfg(feature = "battery-diagnostics")]
-                metrics.record_diagnostic_probe_pause(path_probe_tracker.diagnostic_pause.active(Instant::now()));
-                expire_unconfirmed_path_probes(
-                    &mut node.swarm,
-                    &mut connection_epochs,
-                    &forwarder,
-                    &mut paths,
-                    &node.configured_peer_addresses,
-                    &node.relay_peer_addresses,
-                    &mut queue_runtime.discovered_peer_addresses,
-                    &mut path_probe_tracker,
-                    &metrics,
-                    Instant::now(),
-                );
-                let mut context = PacketPlaneExpiryContext {
-                    membership_record_syncs: &mut membership_record_syncs,
-                    active_connections: &active_connections,
-                    swarm: &mut node.swarm,
-                    forwarder: &forwarder,
-                    paths: &mut paths,
-                    peer_capabilities: &peer_capabilities,
-                    packet_plane: &mut packet_plane,
-                    packet_plane_quic: packet_plane_quic.as_mut(),
-                    negotiator: &mut packet_plane_negotiator,
-                    identity: &node.identity,
-                    local_capabilities: &mut local_capabilities,
-                    metrics: &metrics,
-                    session_ttl: packet_plane_session_ttl,
-                };
-                for peer in forwarder.configured_overlay_peers() {
-                    retry_packet_plane_negotiation(&mut context, peer);
-                }
-                send_path_probes(
-                    &mut node.swarm,
-                    &mut forwarder,
-                    &mut paths,
-                    &peer_capabilities,
-                    Some(&packet_plane),
-                    packet_plane_quic.as_ref(),
-                    &mut queue_runtime.packet_in_flight,
-                    &mut path_probe_tracker,
-                    &metrics,
-                )
-                .await;
             }
             Some(request) = async {
                 control_rx
@@ -3240,6 +3343,14 @@ where
                     .recv()
                     .await
             }, if control_rx.is_some() => {
+                control_delivery_due |= matches!(
+                    &request,
+                    RuntimeControlRequest::NetworkChanged { .. }
+                        | RuntimeControlRequest::PhysicalNetworkChanged { .. }
+                        | RuntimeControlRequest::MembershipRevoke { .. }
+                        | RuntimeControlRequest::MembershipMigration { .. }
+                        | RuntimeControlRequest::PairRpc { .. }
+                );
                 let request = match request {
                     #[cfg(feature = "battery-diagnostics")]
                     RuntimeControlRequest::DiagnosticProbePause { peer, seconds, respond_to } => {
@@ -3725,6 +3836,19 @@ where
                     continue;
                 };
                 infrastructure_handoff_schedule.due |= infrastructure_handoff_event(&event);
+                control_delivery_due |= matches!(
+                    &event,
+                    SwarmEvent::ConnectionEstablished { .. }
+                        | SwarmEvent::ConnectionClosed { .. }
+                        | SwarmEvent::OutgoingConnectionError { .. }
+                        | SwarmEvent::Behaviour(
+                            BehaviourEvent::Control(_)
+                                | BehaviourEvent::Kad(_)
+                                | BehaviourEvent::Identify(_)
+                                | BehaviourEvent::Mdns(_)
+                                | BehaviourEvent::Relay(_)
+                        )
+                );
                 if let SwarmEvent::Behaviour(BehaviourEvent::Lifecycle(event)) = event {
                     demand_lifecycle::RuntimeInputs {
                             forwarder: &forwarder,
@@ -3964,6 +4088,7 @@ where
                     writer: &mut writer,
                     packet_plane: &packet_plane,
                     packet_plane_quic: packet_plane_quic.as_ref(),
+                    path_probe_tracker: &mut path_probe_tracker,
                     metrics: &metrics,
                 })
                 .await;
@@ -4182,7 +4307,6 @@ struct RuntimeTimers {
     redial: tokio::time::Interval,
     kademlia_maintenance: Option<tokio::time::Interval>,
     queue_expiry: tokio::time::Interval,
-    path_probe: tokio::time::Interval,
     code_pairing: tokio::time::Interval,
 }
 
@@ -5277,7 +5401,6 @@ impl RuntimeTimers {
             kademlia_maintenance: kademlia_enabled
                 .then(|| recovery_interval(KADEMLIA_MAINTENANCE_POLL_INTERVAL)),
             queue_expiry: recovery_interval(queue_expiry_interval(queue_config.max_packet_age())),
-            path_probe: recovery_interval(PATH_PROBE_INTERVAL),
             code_pairing: tokio::time::interval(CODE_PAIRING_TICK),
         }
     }
@@ -5288,12 +5411,12 @@ impl RuntimeTimers {
             tick.tick().await;
         }
         self.queue_expiry.tick().await;
-        self.path_probe.tick().await;
         self.code_pairing.tick().await;
     }
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 async fn send_path_probes(
     swarm: &mut Swarm<Behaviour>,
     forwarder: &mut Forwarder,
@@ -5496,9 +5619,60 @@ async fn send_packet_plane_path_probe(
     metrics: &RuntimeMetrics,
     backend: PacketDatagramBackend,
     peer: PeerId,
-    local_mtu: u16,
+    _local_mtu: u16,
 ) {
-    let probe_mtu = selected_path_probe_mtu(
+    let mut target = DatagramProbeTarget::current(peer, backend, packet_plane, packet_plane_quic);
+    if target.reason == DatagramProbeReason::Payload {
+        target.reason = DatagramProbeReason::Mtu;
+    }
+    send_targeted_datagram_probe(
+        forwarder,
+        paths,
+        peer_capabilities,
+        packet_plane,
+        packet_plane_quic,
+        path_probe_tracker,
+        metrics,
+        target,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_targeted_datagram_probe(
+    forwarder: &mut Forwarder,
+    paths: &mut PathSet,
+    peer_capabilities: &PeerCapabilities,
+    packet_plane: Option<&PacketPlaneRuntime>,
+    packet_plane_quic: Option<&PacketPlaneQuicRuntime>,
+    path_probe_tracker: &mut PathProbeTracker,
+    metrics: &RuntimeMetrics,
+    target: DatagramProbeTarget,
+) {
+    let DatagramProbeTarget {
+        peer,
+        backend,
+        owner,
+        reason,
+    } = target;
+    let current = DatagramProbeTarget::current(peer, backend, packet_plane, packet_plane_quic);
+    if forwarder.data_path_maintenance_is_paused(peer)
+        || !peer_capabilities.contains(peer)
+        || owner != current.owner
+        || (reason == DatagramProbeReason::Replacement)
+            != (current.reason == DatagramProbeReason::Replacement)
+    {
+        return;
+    }
+    #[cfg(feature = "battery-diagnostics")]
+    if path_probe_tracker
+        .diagnostic_pause
+        .blocks(peer, Instant::now())
+    {
+        return;
+    }
+    let local_mtu = u16::try_from(forwarder.mtu()).unwrap_or(u16::MAX);
+    let mtu_probe = selected_path_probe_mtu(
         paths,
         peer_capabilities,
         packet_plane,
@@ -5507,25 +5681,25 @@ async fn send_packet_plane_path_probe(
         peer,
         local_mtu,
     );
+    let probe_mtu = match reason {
+        DatagramProbeReason::Replacement | DatagramProbeReason::Mtu => mtu_probe,
+        DatagramProbeReason::Payload | DatagramProbeReason::Recovery => selected_path_mtu(
+            paths,
+            peer_capabilities,
+            packet_plane,
+            packet_plane_quic,
+            peer,
+            local_mtu,
+        )
+        .min(mtu_probe),
+    };
     let path = packet_datagram_backend_path_kind(backend);
-    if path_probe_tracker.has_pending(peer, path, Instant::now()) {
+    if reason != DatagramProbeReason::Replacement
+        && path_probe_tracker.has_pending(peer, path, Instant::now())
+    {
         return;
     }
     let token = fresh_path_probe_token();
-    let quic = (backend == PacketDatagramBackend::OwnedQuic)
-        .then_some(packet_plane_quic)
-        .flatten();
-    let connection_id = match backend {
-        PacketDatagramBackend::OwnedQuic => {
-            quic.and_then(|runtime| runtime.probe_connection_id(peer))
-        }
-        PacketDatagramBackend::OwnedUdp => {
-            packet_plane.and_then(|runtime| runtime.udp_probe_owner_id(peer))
-        }
-    };
-    let replacement = quic.is_some_and(|runtime| runtime.has_pending_replacement(peer))
-        || (backend == PacketDatagramBackend::OwnedUdp
-            && packet_plane.is_some_and(|runtime| runtime.has_pending_udp_replacement(peer)));
     let payload = mtu_sized_path_probe_payload(probe_mtu, Some(token));
     match forwarder.path_probe_frame_with_mtu(probe_mtu, &payload) {
         Ok(frame) => {
@@ -5553,16 +5727,13 @@ async fn send_packet_plane_path_probe(
                         path,
                         token,
                         Instant::now(),
-                        connection_id,
-                        replacement,
+                        owner,
+                        reason,
                     );
                     metrics.record_outbound_path_probe_sent();
                 }
                 Err(error) => {
                     metrics.record_outbound_path_probe_failure();
-                    if !replacement {
-                        maybe_demote_packet_plane_send_path(paths, metrics, peer, path, &error);
-                    }
                     eprintln!("packet-plane path probe to {peer} failed: {error:?}");
                 }
             }
@@ -5586,7 +5757,8 @@ fn expire_unconfirmed_path_probes(
     path_probe_tracker: &mut PathProbeTracker,
     metrics: &RuntimeMetrics,
     now: Instant,
-) {
+) -> Vec<PeerId> {
+    let mut recovery = Vec::new();
     for probe in path_probe_tracker.expire_unconfirmed(now, PATH_PROBE_TIMEOUT) {
         if forwarder.data_path_maintenance_is_paused(probe.peer) {
             continue;
@@ -5608,11 +5780,17 @@ fn expire_unconfirmed_path_probes(
                 ("timeout_ms", &PATH_PROBE_TIMEOUT.as_millis().to_string()),
             ],
         );
-        if probe.replacement
+        if probe.reason != DatagramProbeReason::Payload
             || !demote_packet_plane_path_probe_timeout(paths, metrics, probe.peer, probe.path)
         {
             continue;
         }
+        path_probe_tracker
+            .next_payload_probe
+            .retain(|(peer, backend), _| {
+                *peer != probe.peer || packet_datagram_backend_path_kind(*backend) != probe.path
+            });
+        recovery.push(probe.peer);
         if let Some(peer) = forwarder.transport_peer_for_overlay(probe.peer) {
             redial_packet_plane_recovery_addresses(
                 swarm,
@@ -5625,6 +5803,7 @@ fn expire_unconfirmed_path_probes(
             );
         }
     }
+    recovery
 }
 
 fn fresh_path_probe_token() -> u64 {
@@ -5643,17 +5822,162 @@ struct PendingPathProbe {
     token: u64,
     sent_at: Instant,
     connection_id: Option<usize>,
-    replacement: bool,
+    reason: DatagramProbeReason,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DatagramProbeReason {
+    Replacement,
+    Payload,
+    Recovery,
+    Mtu,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DatagramProbeTarget {
+    peer: PeerId,
+    backend: PacketDatagramBackend,
+    owner: Option<usize>,
+    reason: DatagramProbeReason,
+}
+
+impl DatagramProbeTarget {
+    fn current(
+        peer: PeerId,
+        backend: PacketDatagramBackend,
+        udp: Option<&PacketPlaneRuntime>,
+        quic: Option<&PacketPlaneQuicRuntime>,
+    ) -> Self {
+        let owner = match backend {
+            PacketDatagramBackend::OwnedQuic => {
+                quic.and_then(|runtime| runtime.probe_connection_id(peer))
+            }
+            PacketDatagramBackend::OwnedUdp => {
+                udp.and_then(|runtime| runtime.udp_probe_owner_id(peer))
+            }
+        };
+        let reason = if owner != packet_plane_owner_id(backend, udp, quic, peer) {
+            DatagramProbeReason::Replacement
+        } else {
+            DatagramProbeReason::Payload
+        };
+        Self {
+            peer,
+            backend,
+            owner,
+            reason,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ScheduledDatagramProbe {
+    target: DatagramProbeTarget,
+    due: Instant,
+    attempts_left: u8,
 }
 
 #[derive(Debug, Default)]
 struct PathProbeTracker {
     pending: HashMap<u64, PendingPathProbe>,
+    scheduled: Vec<ScheduledDatagramProbe>,
+    next_payload_probe: HashMap<(PeerId, PacketDatagramBackend), Instant>,
     #[cfg(feature = "battery-diagnostics")]
     diagnostic_pause: super::probe_diagnostics::ProbePause,
 }
 
 impl PathProbeTracker {
+    fn datagram_installed(&mut self, target: DatagramProbeTarget, now: Instant) {
+        self.clear_path(
+            target.peer,
+            packet_datagram_backend_path_kind(target.backend),
+        );
+        if target.reason == DatagramProbeReason::Replacement {
+            self.scheduled.push(ScheduledDatagramProbe {
+                target,
+                due: now,
+                attempts_left: 3,
+            });
+        }
+    }
+
+    fn after_payload(&mut self, target: DatagramProbeTarget, now: Instant) {
+        if target.reason == DatagramProbeReason::Replacement {
+            return;
+        }
+        let next = self
+            .next_payload_probe
+            .entry((target.peer, target.backend))
+            .or_insert(now);
+        if now >= *next {
+            *next = now + ACTIVE_DATAGRAM_PROBE_SPACING;
+            self.scheduled.push(ScheduledDatagramProbe {
+                target,
+                due: now,
+                attempts_left: 1,
+            });
+        }
+    }
+
+    fn on_recovery_demand(&mut self, peer: PeerId, context: &QueueDrainContext<'_>, now: Instant) {
+        for backend in [
+            PacketDatagramBackend::OwnedQuic,
+            PacketDatagramBackend::OwnedUdp,
+        ] {
+            let path = packet_datagram_backend_path_kind(backend);
+            let has_session = match backend {
+                PacketDatagramBackend::OwnedQuic => context
+                    .packet_plane_quic
+                    .is_some_and(|runtime| runtime.has_usable_connection(peer)),
+                PacketDatagramBackend::OwnedUdp => context
+                    .packet_plane
+                    .is_some_and(|runtime| runtime.has_session(peer)),
+            };
+            if has_session
+                && context
+                    .paths
+                    .candidates_for(peer)
+                    .any(|candidate| candidate.kind == path && !candidate.healthy)
+            {
+                let mut target = DatagramProbeTarget::current(
+                    peer,
+                    backend,
+                    context.packet_plane,
+                    context.packet_plane_quic,
+                );
+                if target.reason == DatagramProbeReason::Payload {
+                    target.reason = DatagramProbeReason::Recovery;
+                    self.after_payload(target, now);
+                }
+            }
+        }
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.scheduled
+            .iter()
+            .map(|job| job.due)
+            .chain(
+                self.pending
+                    .values()
+                    .map(|probe| probe.sent_at + PATH_PROBE_TIMEOUT + Duration::from_nanos(1)),
+            )
+            .min()
+    }
+
+    fn take_due(&mut self, now: Instant) -> Vec<DatagramProbeTarget> {
+        let mut targets = Vec::new();
+        self.scheduled.retain_mut(|job| {
+            if now >= job.due {
+                targets.push(job.target);
+                job.attempts_left -= 1;
+                job.due = now + DATAGRAM_VALIDATION_RETRY;
+            }
+            job.attempts_left > 0
+        });
+        targets
+    }
+
     fn has_pending(&mut self, peer: PeerId, path: PathKind, now: Instant) -> bool {
         self.drop_rtt_expired(now);
         self.pending
@@ -5663,7 +5987,7 @@ impl PathProbeTracker {
 
     #[cfg(test)]
     fn record(&mut self, peer: PeerId, path: PathKind, token: u64, now: Instant) {
-        self.record_scoped(peer, path, token, now, None, false);
+        self.record_scoped(peer, path, token, now, None, DatagramProbeReason::Payload);
     }
 
     fn record_scoped(
@@ -5673,7 +5997,7 @@ impl PathProbeTracker {
         token: u64,
         now: Instant,
         connection_id: Option<usize>,
-        replacement: bool,
+        reason: DatagramProbeReason,
     ) {
         self.drop_rtt_expired(now);
         if self.pending.len() >= MAX_PENDING_PATH_PROBES
@@ -5693,7 +6017,7 @@ impl PathProbeTracker {
                 token,
                 sent_at: now,
                 connection_id,
-                replacement,
+                reason,
             },
         );
     }
@@ -5701,6 +6025,7 @@ impl PathProbeTracker {
     #[cfg(test)]
     fn confirm(&mut self, peer: PeerId, token: u64, now: Instant) -> Option<(PathKind, u16)> {
         self.confirm_scoped(peer, token, now, None)
+            .map(|(path, rtt, _)| (path, rtt))
     }
 
     fn confirm_scoped(
@@ -5709,16 +6034,28 @@ impl PathProbeTracker {
         token: u64,
         now: Instant,
         connection_id: Option<usize>,
-    ) -> Option<(PathKind, u16)> {
+    ) -> Option<(PathKind, u16, DatagramProbeReason)> {
         self.drop_rtt_expired(now);
         let pending = self.pending.get(&token)?;
         if pending.peer != peer || pending.connection_id != connection_id {
             return None;
         }
         let probe = self.pending.remove(&token)?;
+        if probe.reason == DatagramProbeReason::Replacement {
+            self.scheduled.retain(|job| {
+                job.target.peer != peer
+                    || packet_datagram_backend_path_kind(job.target.backend) != probe.path
+                    || job.target.owner != probe.connection_id
+            });
+            self.pending.retain(|_, other| {
+                other.peer != peer
+                    || other.path != probe.path
+                    || other.connection_id != probe.connection_id
+            });
+        }
         let rtt = now.saturating_duration_since(probe.sent_at).as_millis();
         let rtt_ms = u16::try_from(rtt).unwrap_or(u16::MAX);
-        Some((probe.path, rtt_ms))
+        Some((probe.path, rtt_ms, probe.reason))
     }
 
     fn expire_unconfirmed(&mut self, now: Instant, timeout: Duration) -> Vec<PendingPathProbe> {
@@ -5739,16 +6076,36 @@ impl PathProbeTracker {
     }
 
     fn clear_path(&mut self, peer: PeerId, path: PathKind) {
-        self.pending
-            .retain(|_, probe| probe.peer != peer || probe.path != path);
+        self.clear_path_except(peer, path, None);
+    }
+
+    fn clear_path_except(&mut self, peer: PeerId, path: PathKind, surviving: Option<usize>) {
+        self.pending.retain(|_, probe| {
+            probe.peer != peer
+                || probe.path != path
+                || surviving.is_some_and(|id| probe.connection_id == Some(id))
+        });
+        self.scheduled.retain(|job| {
+            job.target.peer != peer
+                || packet_datagram_backend_path_kind(job.target.backend) != path
+                || surviving.is_some_and(|id| job.target.owner == Some(id))
+        });
+        self.next_payload_probe.retain(|(owner, backend), _| {
+            *owner != peer || packet_datagram_backend_path_kind(*backend) != path
+        });
     }
 
     fn clear_peer(&mut self, peer: PeerId) {
         self.pending.retain(|_, probe| probe.peer != peer);
+        self.scheduled.retain(|job| job.target.peer != peer);
+        self.next_payload_probe
+            .retain(|(owner, _), _| *owner != peer);
     }
 
     fn clear(&mut self) {
         self.pending.clear();
+        self.scheduled.clear();
+        self.next_payload_probe.clear();
     }
 
     fn drop_rtt_expired(&mut self, now: Instant) {
@@ -10398,6 +10755,7 @@ fn ordinary_peer_dial_uses_fresh_port(
 struct RelayReadiness {
     accepted_reservations: HashSet<Libp2pPeerId>,
     relayed_listen_addresses: HashMap<Libp2pPeerId, Vec<(ListenerId, Multiaddr)>>,
+    reservation_pings: HashMap<Libp2pPeerId, Vec<ConnectionId>>,
 }
 
 #[derive(Debug, Default)]
@@ -10416,6 +10774,25 @@ impl RelayReadiness {
     fn reset(&mut self) {
         self.accepted_reservations.clear();
         self.relayed_listen_addresses.clear();
+    }
+
+    fn reconcile_reservation_pings(&mut self, swarm: &mut Swarm<Behaviour>, relay: Libp2pPeerId) {
+        let next: Vec<_> = swarm
+            .behaviour()
+            .relay
+            .confirmed_reservation_connections(relay)
+            .collect();
+        let previous = self.reservation_pings.remove(&relay).unwrap_or_default();
+        let ping = &mut swarm.behaviour_mut().ping;
+        for connection in previous.iter().filter(|id| !next.contains(id)) {
+            ping.set_outbound(relay, *connection, false);
+        }
+        for connection in next.iter().filter(|id| !previous.contains(id)) {
+            ping.set_outbound(relay, *connection, true);
+        }
+        if !next.is_empty() {
+            self.reservation_pings.insert(relay, next);
+        }
     }
 }
 
@@ -13296,6 +13673,7 @@ struct RuntimeOutboundDrain<'a> {
     writer: &'a mut PacketWriter,
     packet_plane: &'a PacketPlaneRuntime,
     packet_plane_quic: Option<&'a PacketPlaneQuicRuntime>,
+    path_probe_tracker: &'a mut PathProbeTracker,
     metrics: &'a RuntimeMetrics,
 }
 
@@ -13311,6 +13689,7 @@ async fn drain_runtime_outbound_queue(drain: RuntimeOutboundDrain<'_>) {
         writer,
         packet_plane,
         packet_plane_quic,
+        path_probe_tracker,
         metrics,
     } = drain;
     let mut context = QueueDrainContext {
@@ -13328,14 +13707,32 @@ async fn drain_runtime_outbound_queue(drain: RuntimeOutboundDrain<'_>) {
         packet_plane_quic,
         metrics,
     };
-    drain_outbound_queue(&mut node.swarm, forwarder, queues, &mut context).await;
+    drain_outbound_queue_with_probes(
+        &mut node.swarm,
+        forwarder,
+        queues,
+        &mut context,
+        Some(path_probe_tracker),
+    )
+    .await;
 }
 
+#[cfg(test)]
 async fn drain_outbound_queue(
     swarm: &mut Swarm<Behaviour>,
     forwarder: &Forwarder,
     queues: &mut PeerQueues,
     context: &mut QueueDrainContext<'_>,
+) {
+    drain_outbound_queue_with_probes(swarm, forwarder, queues, context, None).await;
+}
+
+async fn drain_outbound_queue_with_probes(
+    swarm: &mut Swarm<Behaviour>,
+    forwarder: &Forwarder,
+    queues: &mut PeerQueues,
+    context: &mut QueueDrainContext<'_>,
+    mut probes: Option<&mut PathProbeTracker>,
 ) {
     let expired_in_flight = context
         .packet_in_flight
@@ -13370,13 +13767,30 @@ async fn drain_outbound_queue(
                     packet.peer(),
                 )
                 .map_or(path_mtu, |mtu| path_mtu.min(mtu));
-                send_dequeued_packet_plane_datagram(
+                let sent = send_dequeued_packet_plane_datagram(
                     swarm, forwarder, &packet, peer_mtu, path, backend, context,
                 )
                 .await;
+                if let Some(sent_backend) = sent
+                    && let Some(probes) = probes.as_deref_mut()
+                {
+                    let mut target = DatagramProbeTarget::current(
+                        packet.peer(),
+                        sent_backend,
+                        context.packet_plane,
+                        context.packet_plane_quic,
+                    );
+                    if sent_backend != backend && target.reason == DatagramProbeReason::Payload {
+                        target.reason = DatagramProbeReason::Recovery;
+                    }
+                    probes.after_payload(target, Instant::now());
+                }
             }
             PacketTransportDecision::StreamFallback { path } => {
                 send_dequeued_pinned_stream(swarm, forwarder, &packet, path, context);
+                if let Some(probes) = probes.as_deref_mut() {
+                    probes.on_recovery_demand(packet.peer(), context, Instant::now());
+                }
             }
             PacketTransportDecision::Blocked { reason, .. } => {
                 if reason == PacketTransportBlockReason::LocalQuicDatagramsUnavailable {
@@ -13399,6 +13813,9 @@ async fn drain_outbound_queue(
                 continue;
             }
             blocked_by_path = true;
+            if let Some(probes) = probes.as_deref_mut() {
+                probes.on_recovery_demand(peer, context, Instant::now());
+            }
             if let PacketTransportDecision::Blocked {
                 reason: PacketTransportBlockReason::LocalQuicDatagramsUnavailable,
                 ..
@@ -13452,7 +13869,7 @@ async fn send_dequeued_packet_plane_datagram(
     path: PathKind,
     backend: PacketDatagramBackend,
     context: &mut QueueDrainContext<'_>,
-) {
+) -> Option<PacketDatagramBackend> {
     match forwarder.queued_packet_frame_with_mtu(packet, peer_mtu) {
         Ok(frame) => match send_packet_plane_frame(
             context.packet_plane,
@@ -13468,6 +13885,7 @@ async fn send_dequeued_packet_plane_datagram(
                 context
                     .metrics
                     .record_outbound_packet_datagram(packet_datagram_backend_path_kind(backend));
+                return Some(backend);
             }
             Err(error) => {
                 let demoted = maybe_demote_packet_plane_send_path(
@@ -13488,7 +13906,7 @@ async fn send_dequeued_packet_plane_datagram(
                         context.metrics,
                     );
                 }
-                if send_dequeued_packet_plane_fallback(
+                match send_dequeued_packet_plane_fallback(
                     swarm,
                     forwarder,
                     PacketPlaneFallbackAttempt {
@@ -13501,7 +13919,9 @@ async fn send_dequeued_packet_plane_datagram(
                 )
                 .await
                 {
-                    return;
+                    PacketPlaneFallback::Datagram(backend) => return Some(backend),
+                    PacketPlaneFallback::Handled => return None,
+                    PacketPlaneFallback::Unavailable => {}
                 }
                 context
                     .metrics
@@ -13518,6 +13938,7 @@ async fn send_dequeued_packet_plane_datagram(
             eprintln!("dropping queued packet-plane outbound packet: {error:?}");
         }
     }
+    None
 }
 
 struct PacketPlaneFallbackAttempt<'a> {
@@ -13527,12 +13948,18 @@ struct PacketPlaneFallbackAttempt<'a> {
     frame: &'a Frame,
 }
 
+enum PacketPlaneFallback {
+    Datagram(PacketDatagramBackend),
+    Handled,
+    Unavailable,
+}
+
 async fn send_dequeued_packet_plane_fallback(
     swarm: &mut Swarm<Behaviour>,
     forwarder: &Forwarder,
     attempt: PacketPlaneFallbackAttempt<'_>,
     context: &mut QueueDrainContext<'_>,
-) -> bool {
+) -> PacketPlaneFallback {
     let mut fallback_error = None;
     if let Some(backend) = packet_plane_send_fallback_backend(
         attempt.failed_backend,
@@ -13570,7 +13997,7 @@ async fn send_dequeued_packet_plane_fallback(
                         ("to", packet_datagram_backend_name(backend)),
                     ],
                 );
-                return true;
+                return PacketPlaneFallback::Datagram(backend);
             }
             Err(error) => {
                 if maybe_demote_packet_plane_send_path(
@@ -13614,17 +14041,17 @@ async fn send_dequeued_packet_plane_fallback(
             ],
         );
         send_dequeued_pinned_stream(swarm, forwarder, attempt.packet, path, context);
-        return true;
+        return PacketPlaneFallback::Handled;
     }
 
     if let Some(error) = fallback_error {
         context
             .metrics
             .record_outbound_drop(packet_plane_send_drop_reason(&error));
-        return true;
+        return PacketPlaneFallback::Handled;
     }
 
-    false
+    PacketPlaneFallback::Unavailable
 }
 
 async fn send_packet_plane_frame(
@@ -13883,16 +14310,20 @@ struct PacketInFlightRequest {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PacketStreamUse {
     Payload,
+    #[cfg(test)]
     PathHealth,
     BindingReadiness,
+    FailureRecheck,
 }
 
 impl PacketStreamUse {
     const fn wire_name(self) -> &'static str {
         match self {
             Self::Payload => "payload",
+            #[cfg(test)]
             Self::PathHealth => "path_health",
             Self::BindingReadiness => "binding_readiness",
+            Self::FailureRecheck => "failure_recheck",
         }
     }
 }
@@ -13948,6 +14379,7 @@ impl PacketInFlight {
             .record(packet.flow_shard(), true);
     }
 
+    #[cfg(test)]
     fn record_path_probe(
         &mut self,
         peer: PeerId,
@@ -14144,7 +14576,7 @@ enum PacketTransportDecision {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum PacketDatagramBackend {
     OwnedQuic,
     OwnedUdp,
@@ -14189,6 +14621,7 @@ enum PacketTransportBlockReason {
     LocalQuicDatagramsUnavailable,
 }
 
+#[cfg(test)]
 fn packet_transport_decision(
     paths: &PathSet,
     peer_capabilities: &PeerCapabilities,
@@ -15067,6 +15500,7 @@ enum DirectStreamHealth {
     Proved(pinned_packet_stream::RequestId),
     Rechecking {
         first_fresh: pinned_packet_stream::RequestId,
+        previous_proof: pinned_packet_stream::RequestId,
     },
 }
 
@@ -15082,7 +15516,7 @@ impl DirectStreamHealth {
         let newer = match *self {
             Self::Unproved => true,
             Self::Proved(proof) => proof.precedes(request),
-            Self::Rechecking { first_fresh } => !request.precedes(first_fresh),
+            Self::Rechecking { first_fresh, .. } => !request.precedes(first_fresh),
         };
         if newer {
             let recovered = self.is_rechecking();
@@ -15096,6 +15530,17 @@ impl DirectStreamHealth {
         matches!(self, Self::Rechecking { .. })
     }
 
+    fn defer_recheck(&mut self, request: pinned_packet_stream::RequestId) {
+        if let Self::Rechecking {
+            first_fresh,
+            previous_proof,
+        } = *self
+            && first_fresh == request
+        {
+            *self = Self::Proved(previous_proof);
+        }
+    }
+
     fn observe_failure(
         &mut self,
         request: pinned_packet_stream::RequestId,
@@ -15103,15 +15548,15 @@ impl DirectStreamHealth {
     ) -> SubstreamFailureAction {
         match *self {
             Self::Proved(proof) if request.precedes(proof) => SubstreamFailureAction::IgnoreLate,
-            Self::Proved(_) => {
-                // Existing probes and payload can recheck the path. Completions from
-                // the already in-flight burst do not count as a second attempt.
+            Self::Proved(previous_proof) => {
+                // Completions from the in-flight burst cannot prove the recheck.
                 *self = Self::Rechecking {
                     first_fresh: next_request,
+                    previous_proof,
                 };
                 SubstreamFailureAction::Recheck
             }
-            Self::Rechecking { first_fresh } if request.precedes(first_fresh) => {
+            Self::Rechecking { first_fresh, .. } if request.precedes(first_fresh) => {
                 SubstreamFailureAction::IgnoreLate
             }
             _ => SubstreamFailureAction::Retire,
@@ -15911,6 +16356,15 @@ async fn handle_swarm_event(
             cause,
             ..
         } => {
+            if context
+                .relay_readiness
+                .reservation_pings
+                .contains_key(&peer_id)
+            {
+                context
+                    .relay_readiness
+                    .reconcile_reservation_pings(swarm, peer_id);
+            }
             #[cfg(any(target_os = "linux", target_os = "android"))]
             physical_control_handoff::observe_closed(
                 &mut swarm.behaviour_mut().connection_retention.physical_handoff,
@@ -16496,6 +16950,9 @@ async fn handle_swarm_event(
                         context.relay_readiness,
                         relay,
                     );
+                    context
+                        .relay_readiness
+                        .reconcile_reservation_pings(swarm, relay);
                 }
                 let public_discovery_quiet = context.public_discovery_quiet(swarm);
                 dial_relay_ready_configured_peers(
@@ -16551,6 +17008,9 @@ async fn handle_swarm_event(
                     &address,
                     &relay_base_address,
                 );
+                context
+                    .relay_readiness
+                    .reconcile_reservation_pings(swarm, relay);
                 sync_kademlia_provider_relay_addresses(swarm, context.forwarder);
             }
         }
@@ -16559,6 +17019,11 @@ async fn handle_swarm_event(
             addresses,
             reason,
         } => {
+            for relay in addresses.iter().filter_map(relayed_address_relay_peer) {
+                context
+                    .relay_readiness
+                    .reconcile_reservation_pings(swarm, relay);
+            }
             if addresses
                 .iter()
                 .any(|address| relayed_address_relay_peer(address).is_some())
@@ -17437,6 +17902,15 @@ fn handle_pinned_packet_stream_event(
             let in_flight = context
                 .packet_in_flight
                 .complete(PacketInFlightId::PinnedPacketStream(request_id));
+            if let Some(request) = in_flight
+                && request.purpose == PacketStreamUse::FailureRecheck
+                && matches!(response, PacketResponse::Rejected(_))
+                && let Some(health) = context
+                    .connection_epochs
+                    .direct_stream_health(peer, connection_id)
+            {
+                health.defer_recheck(request_id);
+            }
             if matches!(response, PacketResponse::Accepted)
                 && let Some(request) = in_flight
                 && request.path == PathKind::DirectTcpStream
@@ -17476,6 +17950,15 @@ fn handle_pinned_packet_stream_event(
                 .packet_in_flight
                 .complete(PacketInFlightId::PinnedPacketStream(request_id));
             context.metrics.record_outbound_failure();
+            if error.is_capacity_exhausted()
+                && in_flight
+                    .is_some_and(|request| request.purpose == PacketStreamUse::FailureRecheck)
+                && let Some(health) = context
+                    .connection_epochs
+                    .direct_stream_health(peer, connection_id)
+            {
+                health.defer_recheck(request_id);
+            }
             if let Some(request) = in_flight
                 && request.purpose != PacketStreamUse::BindingReadiness
                 && !error.is_capacity_exhausted()
@@ -17495,18 +17978,39 @@ fn handle_pinned_packet_stream_event(
                         SubstreamFailureAction::Retire => {}
                         SubstreamFailureAction::IgnoreLate => return Ok(()),
                         SubstreamFailureAction::Recheck => {
-                            log_runtime_event(
-                                LogLevel::Warn,
-                                "pinned_stream_substream_failure_deferred",
-                                &[
-                                    ("peer", &peer.to_string()),
-                                    ("connection_id", &connection_id.to_string()),
-                                    ("path", request.path.wire_name()),
-                                    ("upgrade_reason", error.upgrade_reason()),
-                                    ("request_purpose", request.purpose.wire_name()),
-                                ],
-                            );
-                            return Ok(());
+                            let mut path =
+                                crate::path::PathCandidate::new(request.peer, request.path);
+                            path.latest_connection_id = Some(connection_id);
+                            if let Some(mtu) =
+                                context.connection_epochs.stream_grant(peer, connection_id)
+                                && let Ok(dispatch) = send_stream_path_probe(
+                                    swarm,
+                                    context.forwarder,
+                                    request.peer,
+                                    mtu.get(),
+                                    path,
+                                )
+                            {
+                                context.packet_in_flight.record_probe(
+                                    request.peer,
+                                    dispatch.in_flight_id(),
+                                    path,
+                                    PacketStreamUse::FailureRecheck,
+                                );
+                                context.metrics.record_outbound_path_probe_sent();
+                                log_runtime_event(
+                                    LogLevel::Warn,
+                                    "pinned_stream_substream_failure_deferred",
+                                    &[
+                                        ("peer", &peer.to_string()),
+                                        ("connection_id", &connection_id.to_string()),
+                                        ("path", request.path.wire_name()),
+                                        ("upgrade_reason", error.upgrade_reason()),
+                                        ("request_purpose", request.purpose.wire_name()),
+                                    ],
+                                );
+                                return Ok(());
+                            }
                         }
                     }
                 }
@@ -18098,7 +18602,42 @@ async fn handle_packet_plane_path_probe_scoped(
             if confirmation.is_none() && connection_id.is_some() {
                 return;
             }
-            if let Some((path, rtt_ms)) = confirmation {
+            if let Some((path, rtt_ms, reason)) = confirmation {
+                if reason == DatagramProbeReason::Recovery {
+                    refresh_packet_plane_path(
+                        paths,
+                        metrics,
+                        overlay_peer,
+                        backend,
+                        PayloadType::PathProbe,
+                    );
+                }
+                if reason == DatagramProbeReason::Payload
+                    && selected_path_probe_mtu(
+                        paths,
+                        peer_capabilities,
+                        packet_plane,
+                        packet_plane_quic,
+                        backend,
+                        overlay_peer,
+                        u16::try_from(forwarder.mtu()).unwrap_or(u16::MAX),
+                    ) > confirmed_mtu
+                {
+                    let mut target = DatagramProbeTarget::current(
+                        overlay_peer,
+                        backend,
+                        packet_plane,
+                        packet_plane_quic,
+                    );
+                    if target.reason == DatagramProbeReason::Payload {
+                        target.reason = DatagramProbeReason::Mtu;
+                        path_probe_tracker.scheduled.push(ScheduledDatagramProbe {
+                            target,
+                            due: Instant::now(),
+                            attempts_left: 1,
+                        });
+                    }
+                }
                 let change = paths.record_rtt(overlay_peer, path, rtt_ms);
                 record_path_selection_change(metrics, change);
                 log_runtime_event(
@@ -18178,6 +18717,11 @@ async fn handle_packet_plane_path_probe_scoped(
                 if backend == PacketDatagramBackend::OwnedUdp
                     && packet_plane
                         .is_some_and(|runtime| runtime.has_pending_udp_replacement(overlay_peer))
+                    && !path_probe_tracker.has_pending(
+                        overlay_peer,
+                        packet_datagram_backend_path_kind(backend),
+                        Instant::now(),
+                    )
                 {
                     // Validate the reverse direction now, before the other end's
                     // receive-only drain expires; do not wait for a periodic tick.
@@ -22554,6 +23098,7 @@ fn maybe_send_packet_plane_hello(
     ) {
         return;
     }
+    negotiator.schedule_retry(remote_overlay, Instant::now());
 
     let udp_binding =
         if backend == PacketDatagramBackend::OwnedUdp && packet_plane.udp_preparation_required() {
@@ -23420,9 +23965,10 @@ fn accept_packet_plane_hello(
             session.mtu,
         );
     }
-    context
-        .path_probe_tracker
-        .clear_path(remote_overlay, packet_datagram_backend_path_kind(backend));
+    context.path_probe_tracker.datagram_installed(
+        DatagramProbeTarget::current(remote_overlay, backend, Some(context.packet_plane), None),
+        Instant::now(),
+    );
     log_runtime_event(
         LogLevel::Info,
         "packet_plane_session_established",
@@ -23569,9 +24115,14 @@ fn complete_packet_plane_hello(
             session.mtu,
         );
     }
-    context.path_probe_tracker.clear_path(
-        remote_overlay,
-        packet_datagram_backend_path_kind(pending.backend),
+    context.path_probe_tracker.datagram_installed(
+        DatagramProbeTarget::current(
+            remote_overlay,
+            pending.backend,
+            Some(context.packet_plane),
+            None,
+        ),
+        Instant::now(),
     );
     log_runtime_event(
         LogLevel::Info,
@@ -23652,9 +24203,10 @@ fn try_complete_packet_plane_quic_initiator(
             session.mtu,
         );
     }
-    context
-        .path_probe_tracker
-        .clear_path(peer, packet_datagram_backend_path_kind(pending.backend));
+    context.path_probe_tracker.datagram_installed(
+        DatagramProbeTarget::current(peer, pending.backend, None, Some(packet_plane_quic)),
+        Instant::now(),
+    );
     log_runtime_event(
         LogLevel::Info,
         if replacing {
@@ -23707,9 +24259,10 @@ fn complete_packet_plane_quic_responder(
             session.mtu,
         );
     }
-    context
-        .path_probe_tracker
-        .clear_path(peer, packet_datagram_backend_path_kind(pending.backend));
+    context.path_probe_tracker.datagram_installed(
+        DatagramProbeTarget::current(peer, pending.backend, None, Some(packet_plane_quic)),
+        Instant::now(),
+    );
     log_runtime_event(
         LogLevel::Info,
         if replacing {
@@ -23789,8 +24342,11 @@ fn reconcile_packet_plane_authorization(
     }
     peers.extend(paths.peer_ids());
     peers.extend(probes.pending.values().map(|probe| probe.peer));
+    peers.extend(probes.scheduled.iter().map(|job| job.target.peer));
+    peers.extend(probes.next_payload_probe.keys().map(|(peer, _)| *peer));
     peers.extend(negotiator.pending.keys().copied());
     peers.extend(negotiator.next_quic_attempt.keys().copied());
+    peers.extend(negotiator.retry_checks.keys().copied());
     peers.extend(negotiator.next_capability_refresh.keys().copied());
     peers.extend(negotiator.pending_responders.keys().copied());
     peers.extend(negotiator.dns_waiters.keys().copied());
@@ -26204,6 +26760,11 @@ fn handle_behaviour_event(
         BehaviourEvent::Ping(event) => {
             if let Err(error) = event.result
                 && ping_failure_requires_connection_close(&error)
+                && context
+                    .relay_readiness
+                    .reservation_pings
+                    .get(&event.peer)
+                    .is_some_and(|owners| owners.contains(&event.connection))
             {
                 let closed = swarm.close_connection(event.connection);
                 log_runtime_event(
@@ -26291,6 +26852,9 @@ fn handle_behaviour_event(
                     context.relay_readiness,
                     relay_peer_id,
                 );
+                context
+                    .relay_readiness
+                    .reconcile_reservation_pings(swarm, relay_peer_id);
             }
         }
         BehaviourEvent::RelayServer(event) => handle_relay_server_event(context.metrics, &event),
@@ -29233,7 +29797,6 @@ mod tests {
             ("redial", &mut timers.redial),
             ("kademlia", timers.kademlia_maintenance.as_mut().unwrap()),
             ("queue_expiry", &mut timers.queue_expiry),
-            ("path_probe", &mut timers.path_probe),
         ] {
             let observed_at = tokio::time::Instant::now();
             let overdue = observed_at - timer.period() * 4 - timer.period() / 2;
@@ -40017,7 +40580,7 @@ mod tests {
         tracker.record(overlay, PathKind::DirectUdpDatagram, 7, now);
         let mut discovered = DiscoveredPeerAddresses::default();
         let metrics = RuntimeMetrics::default();
-        expire_unconfirmed_path_probes(
+        let recovered = expire_unconfirmed_path_probes(
             &mut node.swarm,
             &mut ConnectionEpochs::default(),
             &forwarder,
@@ -40029,6 +40592,7 @@ mod tests {
             &metrics,
             now + PATH_PROBE_TIMEOUT + Duration::from_millis(1),
         );
+        assert!(recovered.is_empty());
         assert!(paths.candidates_for(overlay).next().unwrap().healthy);
         assert!(discovered.recovery_dial_attempts.is_empty());
         assert!(discovered.lan_first_recovery_until.is_empty());
@@ -51577,7 +52141,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn path_probes_use_packet_plane_for_datagram_paths() {
+    async fn idle_datagram_path_is_silent_and_first_payload_detects_silent_failure() {
         let local_identity = crate::identity::NodeIdentity::generate_ed25519().expect("identity");
         let remote_identity =
             crate::identity::NodeIdentity::generate_ed25519().expect("remote identity");
@@ -51634,6 +52198,38 @@ mod tests {
         let metrics = RuntimeMetrics::default();
         let mut packet_in_flight = PacketInFlight::new(256);
         let mut path_probe_tracker = PathProbeTracker::default();
+        let local_overlay = PeerId::from_libp2p(local_identity.peer_id.parse().unwrap());
+        path_probe_tracker.datagram_installed(
+            DatagramProbeTarget::current(
+                remote_overlay,
+                PacketDatagramBackend::OwnedUdp,
+                Some(&sender_packet_plane),
+                None,
+            ),
+            Instant::now(),
+        );
+        for target in path_probe_tracker.take_due(Instant::now() + Duration::from_secs(60)) {
+            send_targeted_datagram_probe(
+                &mut forwarder,
+                &mut paths,
+                &peer_capabilities,
+                Some(&sender_packet_plane),
+                None,
+                &mut path_probe_tracker,
+                &metrics,
+                target,
+            )
+            .await;
+        }
+        assert!(
+            timeout(
+                TokioDuration::from_millis(30),
+                receiver_packet_plane.recv_frame_from_peer(local_overlay),
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(path_probe_tracker.next_deadline(), None);
 
         #[cfg(feature = "battery-diagnostics")]
         {
@@ -51678,18 +52274,51 @@ mod tests {
             );
         }
 
-        send_path_probes(
-            &mut node.swarm,
-            &mut forwarder,
-            &mut paths,
-            &peer_capabilities,
-            Some(&sender_packet_plane),
-            None,
-            &mut packet_in_flight,
-            &mut path_probe_tracker,
-            &metrics,
+        let mut queues = PeerQueues::new(4, 4096);
+        forwarder
+            .enqueue_tun_packet(
+                &mut queues,
+                ipv4_packet(builtin_ipv4(local_overlay), builtin_ipv4(remote_overlay)),
+            )
+            .unwrap();
+        {
+            let mut context = queue_drain_context(
+                &mut paths,
+                &peer_capabilities,
+                &mut packet_in_flight,
+                &metrics,
+            );
+            context.packet_plane = Some(&sender_packet_plane);
+            drain_outbound_queue_with_probes(
+                &mut node.swarm,
+                &forwarder,
+                &mut queues,
+                &mut context,
+                Some(&mut path_probe_tracker),
+            )
+            .await;
+        }
+        let payload = timeout(
+            TokioDuration::from_secs(1),
+            receiver_packet_plane.recv_frame_from_peer(local_overlay),
         )
-        .await;
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(payload.frame.header.payload_type, PayloadType::IpPacket);
+        for target in path_probe_tracker.take_due(Instant::now()) {
+            send_targeted_datagram_probe(
+                &mut forwarder,
+                &mut paths,
+                &peer_capabilities,
+                Some(&sender_packet_plane),
+                None,
+                &mut path_probe_tracker,
+                &metrics,
+                target,
+            )
+            .await;
+        }
 
         let inbound = timeout(
             TokioDuration::from_secs(1),
@@ -51720,6 +52349,29 @@ mod tests {
         assert_eq!(inbound.frame.payload.len(), 1_000);
         assert!(inbound.frame.payload.starts_with(PATH_PROBE_PAYLOAD));
         assert!(path_probe_request_token(&inbound.frame.payload).is_some());
+
+        let mut discovered = DiscoveredPeerAddresses::default();
+        let now = Instant::now() + PATH_PROBE_TIMEOUT + Duration::from_millis(1);
+        let recovered = expire_unconfirmed_path_probes(
+            &mut node.swarm,
+            &mut ConnectionEpochs::default(),
+            &forwarder,
+            &mut paths,
+            &[],
+            &[],
+            &mut discovered,
+            &mut path_probe_tracker,
+            &metrics,
+            now,
+        );
+        assert_eq!(recovered, [remote_overlay]);
+        assert!(!has_healthy_path_kind(
+            &paths,
+            remote_overlay,
+            PathKind::DirectUdpDatagram
+        ));
+        assert!(discovered.lan_first_recovery_active(remote, now - PATH_PROBE_TIMEOUT));
+        assert_eq!(path_probe_tracker.next_deadline(), None);
     }
 
     #[tokio::test]
@@ -52203,14 +52855,45 @@ mod tests {
         let peer = PeerId::from_bytes([1; 32]);
         let now = Instant::now();
         let mut tracker = PathProbeTracker::default();
-        tracker.record_scoped(peer, PathKind::DirectQuicDatagram, 7, now, Some(20), true);
+        let candidate = DatagramProbeTarget {
+            peer,
+            backend: PacketDatagramBackend::OwnedQuic,
+            owner: Some(20),
+            reason: DatagramProbeReason::Replacement,
+        };
+        tracker.datagram_installed(candidate, now);
+        assert_eq!(tracker.take_due(now), [candidate]);
+        tracker.record_scoped(
+            peer,
+            PathKind::DirectQuicDatagram,
+            7,
+            now,
+            Some(20),
+            DatagramProbeReason::Replacement,
+        );
+        tracker.record_scoped(
+            peer,
+            PathKind::DirectQuicDatagram,
+            8,
+            now,
+            Some(19),
+            DatagramProbeReason::Payload,
+        );
+        tracker.clear_path_except(peer, PathKind::DirectQuicDatagram, Some(20));
+        let now = now + DATAGRAM_VALIDATION_RETRY;
+        assert_eq!(tracker.take_due(now), [candidate]);
+        assert_eq!(tracker.confirm_scoped(peer, 8, now, Some(19)), None);
         for stale in [None, Some(19), Some(21)] {
             assert_eq!(tracker.confirm_scoped(peer, 7, now, stale), None);
             assert_eq!(tracker.pending.len(), 1);
         }
         assert_eq!(
             tracker.confirm_scoped(peer, 7, now + Duration::from_millis(2), Some(20)),
-            Some((PathKind::DirectQuicDatagram, 2))
+            Some((
+                PathKind::DirectQuicDatagram,
+                3_002,
+                DatagramProbeReason::Replacement
+            ))
         );
         assert!(tracker.pending.is_empty());
     }

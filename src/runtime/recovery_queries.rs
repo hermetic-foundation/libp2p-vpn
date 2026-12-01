@@ -407,6 +407,13 @@ impl RecoveryQueries {
         });
     }
 
+    pub(super) fn cooldown_ends_at(&self, peer: PeerId, now: Instant) -> Option<Instant> {
+        self.peers
+            .get(&peer)
+            .map(|state| state.retry_after)
+            .filter(|retry| now < *retry)
+    }
+
     pub(super) fn should_query(&mut self, peer: PeerId, now: Instant) -> bool {
         self.prune_idle(now);
         if let Some(state) = self.peers.get(&peer) {
@@ -645,6 +652,7 @@ mod tests {
         assert!(!owner.in_failure_cooldown(peer, now));
         owner.finished(query, now);
         assert!(owner.in_failure_cooldown(peer, now));
+        assert_eq!(owner.cooldown_ends_at(peer, now), Some(now + BACKOFF_BASE));
         assert!(
             owner.in_failure_cooldown(
                 peer,
@@ -654,6 +662,7 @@ mod tests {
             )
         );
         assert!(!owner.in_failure_cooldown(peer, now + BACKOFF_BASE));
+        assert_eq!(owner.cooldown_ends_at(peer, now + BACKOFF_BASE), None);
         owner.connected(peer, now);
         assert!(!owner.in_failure_cooldown(peer, now));
         owner.record(peer, [], now);

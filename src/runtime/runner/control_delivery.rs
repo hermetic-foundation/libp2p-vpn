@@ -3,9 +3,7 @@
 use super::*;
 
 mod discovery;
-pub(super) use discovery::{
-    handle_result as handle_discovery_result, reconcile as reconcile_discovery,
-};
+pub(super) use discovery::handle_result as handle_discovery_result;
 
 pub(super) const DELIVERY_WINDOW: Duration = Duration::from_secs(45);
 const RETRY_DELAY: Duration = Duration::from_secs(5);
@@ -461,6 +459,49 @@ impl MembershipRecordSyncs {
                 true
             }
         });
+    }
+
+    pub(super) fn next_delivery_deadline(
+        &self,
+        discovered: &DiscoveredPeerAddresses,
+        now: Instant,
+    ) -> Option<Instant> {
+        self.pending
+            .values()
+            .filter_map(|work| match work {
+                PendingControlSync::Records(work) => Some(work.deadline),
+                PendingControlSync::Capabilities { deadline, .. } => Some(*deadline),
+                PendingControlSync::Retired { .. } => None,
+            })
+            .chain(
+                self.capabilities
+                    .rounds
+                    .iter()
+                    .flat_map(|(peer, round)| {
+                        [
+                            Some(round.deadline),
+                            (now < round.lan_until).then_some(round.lan_until),
+                            (matches!(round.lookup, discovery::LookupState::New)
+                                && now >= round.lan_until)
+                                .then(|| discovered.recovery_queries.cooldown_ends_at(*peer, now))
+                                .flatten(),
+                        ]
+                    })
+                    .flatten(),
+            )
+            .chain(self.capabilities.peers.values().filter_map(|recipient| {
+                (!recipient.exhausted && recipient.acknowledged != self.capabilities.generation)
+                    .then_some(recipient.retry_at)
+                    .flatten()
+                    .filter(|retry| now < *retry)
+            }))
+            .chain(
+                discovered
+                    .recovery_queries
+                    .control_queries()
+                    .map(|(_, owner)| owner.expires_at),
+            )
+            .min()
     }
 
     pub(super) fn drive_capabilities(
