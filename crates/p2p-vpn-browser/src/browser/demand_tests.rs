@@ -21,6 +21,18 @@ fn visibility_and_a_continuous_foreground_pump_are_required() {
 }
 
 #[test]
+fn a_visible_event_wait_does_not_need_heartbeat_polls() {
+    let start = Instant::now();
+    let mut pump = Foreground::default();
+    pump.event_wait(start, true, true);
+    let later = start + Duration::from_secs(60);
+    assert!(pump.live(later, true));
+    assert!(!pump.live(later, false));
+    pump.event_wait(later, false, false);
+    assert!(!pump.live(later, true));
+}
+
+#[test]
 fn admitted_idle_and_wake_are_versioned_and_bound_to_one_connection() {
     let now = Instant::now();
     let connection = ConnectionId::new_unchecked(1);
@@ -51,6 +63,7 @@ fn admitted_idle_and_wake_are_versioned_and_bound_to_one_connection() {
         inbound: None,
         wake: None,
         offered: false,
+        idle_at: now + IDLE_AFTER,
         requests: [None; 4],
     };
     assert!(session.enabled_on(connection));
@@ -69,6 +82,7 @@ fn admitted_idle_and_wake_are_versioned_and_bound_to_one_connection() {
         .unwrap();
     assert_eq!(session.policy.phase(), Phase::Dormant);
     session.application_demand(idle_at);
+    assert_eq!(session.idle_at, idle_at + IDLE_AFTER);
     let wake = session.wake.take().expect("local payload queues a wake");
     other.receive_wake(wake, idle_at, true).unwrap();
     assert_eq!(session.policy.phase(), Phase::Active);

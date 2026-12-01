@@ -1,6 +1,9 @@
 //! The browser host uses the same p2p-vpn codecs and authorization core as native peers.
 #[cfg(target_arch = "wasm32")]
 mod browser;
+#[cfg(all(test, not(target_arch = "wasm32"), feature = "relay-client"))]
+#[path = "browser/demand.rs"]
+mod browser_demand;
 #[cfg(target_arch = "wasm32")]
 mod browser_file_inviter;
 #[cfg(target_arch = "wasm32")]

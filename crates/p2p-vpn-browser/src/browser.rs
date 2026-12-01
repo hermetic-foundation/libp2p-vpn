@@ -73,6 +73,7 @@ mod checkpoint_code;
 pub(crate) mod code_invitation;
 #[cfg(feature = "relay-client")]
 mod demand;
+mod foreground;
 mod handoff;
 #[cfg(feature = "relay-client")]
 mod issuer;
@@ -231,7 +232,7 @@ enum PacketTarget<'a> {
 }
 
 /// An actual p2p-vpn peer, driven by browser WebRTC and the browser event loop.
-/// The foreground API permits one operation at a time and bounds each operation.
+/// The foreground API permits one operation at a time.
 #[wasm_bindgen]
 pub struct BrowserVpn {
     config: Config,
@@ -2158,6 +2159,24 @@ impl BrowserVpn {
         device: Option<PacketTarget<'_>>,
         timeout_ms: u32,
     ) -> Result<(), JsError> {
+        let device_mtu = match &device {
+            Some(PacketTarget::Selected(device)) => Some(device.mtu()),
+            _ => None,
+        };
+        self.drive_event_work(device_mtu).await?;
+        let event = {
+            let next = self.swarm.next().fuse();
+            let tick = TimeoutFuture::new(timeout_ms).fuse();
+            futures::pin_mut!(next, tick);
+            futures::select! { event = next => event, _ = tick => None }
+        };
+        match event {
+            Some(event) => self.handle_swarm_event(event, device, device_mtu).await,
+            None => Ok(()),
+        }
+    }
+
+    async fn drive_event_work(&mut self, device_mtu: Option<u16>) -> Result<(), JsError> {
         #[cfg(feature = "relay-client")]
         self.refresh_shared_relay()?;
         #[cfg(feature = "relay-client")]
@@ -2165,10 +2184,6 @@ impl BrowserVpn {
         self.tick_checkpoint().await?;
         #[cfg(feature = "relay-client")]
         self.arm_code_recovery();
-        let device_mtu = match &device {
-            Some(PacketTarget::Selected(device)) => Some(device.mtu()),
-            _ => None,
-        };
         if self.checkpoint.is_some() && device_mtu.is_some() && self.stream_mtu() != device_mtu {
             return Err(JsError::new(
                 "Stream authority or MTU changed; retry the HTTP request",
@@ -2190,13 +2205,15 @@ impl BrowserVpn {
         self.drive_handoff()?;
         #[cfg(feature = "relay-client")]
         self.drive_demand()?;
-        let event = {
-            let next = self.swarm.next().fuse();
-            let tick = TimeoutFuture::new(timeout_ms).fuse();
-            futures::pin_mut!(next, tick);
-            futures::select! { event = next => event, _ = tick => None }
-        };
-        let Some(event) = event else { return Ok(()) };
+        Ok(())
+    }
+
+    async fn handle_swarm_event(
+        &mut self,
+        event: SwarmEvent<BehaviourEvent>,
+        device: Option<PacketTarget<'_>>,
+        device_mtu: Option<u16>,
+    ) -> Result<(), JsError> {
         if let SwarmEvent::Behaviour(BehaviourEvent::PreferredHandoff(event)) = event {
             self.peer_handoff_event(event)?;
             return Ok(());

@@ -48,6 +48,7 @@ pub(super) struct Demand {
 struct Foreground {
     last_poll: Option<Instant>,
     maintained: bool,
+    waiting: bool,
 }
 
 impl Foreground {
@@ -62,7 +63,13 @@ impl Foreground {
     }
 
     fn live(&self, now: Instant, visible: bool) -> bool {
-        visible && self.maintained && self.recent(now)
+        visible && (self.waiting || (self.maintained && self.recent(now)))
+    }
+
+    fn event_wait(&mut self, now: Instant, visible: bool, waiting: bool) {
+        self.waiting = waiting;
+        self.last_poll = visible.then_some(now);
+        self.maintained = visible;
     }
 }
 
@@ -86,6 +93,7 @@ struct Negotiation {
     inbound: Option<(rr::InboundRequestId, IdleAck)>,
     wake: Option<Wake>,
     offered: bool,
+    idle_at: Instant,
     requests: [Option<Instant>; 4],
 }
 
@@ -120,16 +128,23 @@ impl Negotiation {
         self.inbound = None;
         self.wake = None;
         self.offered = false;
-        self.policy.revoke_quiet_permission(now);
+        self.reset_idle(now);
     }
 
     fn reset_idle(&mut self, now: Instant) {
         self.offered = false;
         self.policy.revoke_quiet_permission(now);
+        self.extend_idle_grace(now);
+    }
+
+    fn extend_idle_grace(&mut self, now: Instant) {
+        self.idle_at = now + p2p_vpn::runtime::lifecycle::IDLE_AFTER;
     }
 
     fn application_demand(&mut self, now: Instant) {
         self.offered = false;
+        self.extend_idle_grace(now);
+        self.policy.expire_exchanges(now);
         if matches!(self.policy.phase(), Phase::Dormant | Phase::Quiescing) {
             self.cancel_outbound();
             self.wake = self.policy.wake(now, true).ok();
@@ -183,6 +198,7 @@ impl Negotiation {
                     self.cancel_outbound();
                     self.wake = None;
                     self.offered = false;
+                    self.extend_idle_grace(now);
                     Reply::WakeAccepted {}
                 }
                 Err(reason) => Reply::Rejected {
@@ -335,6 +351,27 @@ fn visible() -> bool {
 
 #[cfg(target_arch = "wasm32")]
 impl BrowserVpn {
+    pub(super) fn set_demand_waiting(&mut self, waiting: bool) {
+        self.demand
+            .foreground
+            .event_wait(Instant::now(), visible(), waiting);
+    }
+
+    pub(super) fn demand_deadline(&self) -> Option<Instant> {
+        let session = self.demand.session.as_ref()?;
+        let now = Instant::now();
+        let ready = self.demand_readiness(session.connection);
+        (session.enabled_on(session.connection)
+            && self.demand_eligible(session.connection, now)
+            && session.policy.phase() == Phase::Active
+            && session.outbound.is_none()
+            && session.inbound.is_none()
+            && !session.offered
+            && !ready.outstanding_work
+            && ready.incoming_path_available)
+            .then_some(session.idle_at)
+    }
+
     pub(super) fn note_demand_poll(&mut self) {
         let now = Instant::now();
         self.demand.foreground.poll(now, visible());
@@ -416,12 +453,13 @@ impl BrowserVpn {
             return;
         }
         if let Some(local) = Epoch::new(bytes) {
+            let now = Instant::now();
             self.demand.session = Some(Negotiation {
                 connection,
                 scope,
                 local,
                 remote,
-                policy: PeerLifecycle::new(local, remote, true, Instant::now()),
+                policy: PeerLifecycle::new(local, remote, true, now),
                 advertised: false,
                 confirmed: false,
                 blocked: false,
@@ -430,6 +468,7 @@ impl BrowserVpn {
                 inbound: None,
                 wake: None,
                 offered: false,
+                idle_at: now + p2p_vpn::runtime::lifecycle::IDLE_AFTER,
                 requests: [None; 4],
             });
         }

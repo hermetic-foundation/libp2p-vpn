@@ -44,6 +44,7 @@ pub(super) struct Invitation {
 struct Circuit {
     binding: Binding,
     deadline: Instant,
+    closing: bool,
     hello_seen: bool,
     attempt: Option<(PairingCodeSession, PairingOffer)>,
     review: Option<(Box<PairingRequest>, String)>,
@@ -59,6 +60,19 @@ fn cancelled() -> JsError {
 
 #[wasm_bindgen]
 impl BrowserVpn {
+    pub(super) fn checkpoint_code_deadline(&self) -> Option<Instant> {
+        let invite = self
+            .checkpoint_code
+            .as_ref()
+            .filter(|invite| !invite.cancelling)?;
+        let handshake = invite
+            .circuit
+            .as_ref()
+            .filter(|circuit| circuit.review.is_none() && !circuit.closing)
+            .map(|circuit| circuit.deadline);
+        Some(handshake.map_or(invite.deadline, |deadline| deadline.min(invite.deadline)))
+    }
+
     pub fn start_checkpoint_code(&mut self) -> Result<String, JsError> {
         if self.checkpoint_code_active() {
             return Err(cancelled());
@@ -456,10 +470,15 @@ impl BrowserVpn {
                 .is_some_and(|alias| !self.reservation_confirms_address(alias))
         {
             self.retire_checkpoint_code();
-        } else if let Some(circuit) = invite.circuit.as_ref()
+        } else if let Some(circuit) = self
+            .checkpoint_code
+            .as_mut()
+            .and_then(|invite| invite.circuit.as_mut())
             && circuit.review.is_none()
+            && !circuit.closing
             && Instant::now() >= circuit.deadline
         {
+            circuit.closing = true;
             self.swarm.close_connection(circuit.binding.connection);
         }
     }
@@ -493,6 +512,7 @@ impl BrowserVpn {
                     invite.circuit = Some(Circuit {
                         binding,
                         deadline: Instant::now() + HANDSHAKE,
+                        closing: false,
                         hello_seen: false,
                         attempt: None,
                         review: None,

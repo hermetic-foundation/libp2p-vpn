@@ -101,6 +101,22 @@ impl From<(rr::OutboundRequestId, AbortHandle)> for PinnedRequest {
 
 #[wasm_bindgen]
 impl BrowserVpn {
+    pub(super) fn handoff_deadline(&self) -> Option<Instant> {
+        let attempt = self
+            .handoff
+            .attempt
+            .as_ref()
+            .filter(|attempt| !matches!(attempt.phase, Phase::CancelledDial))
+            .map(|attempt| attempt.deadline);
+        let drain = self
+            .handoff
+            .draining
+            .as_ref()
+            .filter(|drain| !drain.closing)
+            .map(|drain| drain.deadline);
+        attempt.into_iter().chain(drain).min()
+    }
+
     /// Stage the newest host-selected LAN endpoints. Ignore older generations;
     /// a newer empty list invalidates pending local work, not a peer's offer.
     pub fn set_preferred_member_endpoints(

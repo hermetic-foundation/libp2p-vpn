@@ -255,15 +255,7 @@ impl BrowserVpn {
         }
         self.refresh_relay_authorization()?;
         let shared = self.shared_relay();
-        let mtu = if shared && self.confirmed_reservation().is_some() {
-            Some(self.config.effective_packet_mtu())
-        } else {
-            self.stream_mtu().filter(|_| {
-                self.confirmed_reservation()
-                    .is_some_and(|(reservation, _)| reservation.member.is_some())
-            })
-        };
-        let Some(mtu) = mtu else {
+        let Some(mtu) = self.relay_receive_mtu() else {
             return Err(JsError::new("No authorized incoming VPN circuit"));
         };
         let mut device = IpDevice::new(mtu).map_err(|error| JsError::new(&error))?;
@@ -284,6 +276,15 @@ impl BrowserVpn {
 }
 
 impl BrowserVpn {
+    pub(super) fn relay_receive_mtu(&self) -> Option<u16> {
+        let (reservation, _) = self.confirmed_reservation()?;
+        if self.shared_relay() {
+            Some(self.config.effective_packet_mtu())
+        } else {
+            reservation.member.and(self.stream_mtu())
+        }
+    }
+
     // Callers must authorize the purpose of the reservation. Starting the
     // listener does not admit a VPN member.
     pub(super) fn start_relay_reservation(&mut self) -> Result<(), JsError> {
@@ -412,7 +413,7 @@ impl BrowserVpn {
         Ok(())
     }
 
-    fn refresh_relay_authorization(&mut self) -> Result<(), JsError> {
+    pub(super) fn refresh_relay_authorization(&mut self) -> Result<(), JsError> {
         if self.shared_relay() {
             return self.refresh_shared_relay();
         }

@@ -237,20 +237,15 @@ impl CheckpointDriver {
         now: Instant,
     ) -> Result<(), CheckpointSyncError> {
         self.transfer.cleanup(now);
-        if self.round.is_some() || self.outbound.is_some() || !wire.is_connected(&self.peer) {
-            return Ok(());
-        }
-        let Some(hint) = self.hint.as_ref() else {
+        let Some(hint) = self.sync_hint(wire) else {
             return Ok(());
         };
-        if matches!(
-            hint.descriptor.sync,
-            CheckpointSyncIndicator::Excluded | CheckpointSyncIndicator::ResyncRequired
-        ) || (self.attempted_hint.as_ref() == Some(hint)
-            && self.retry_at.is_some_and(|retry_at| now < retry_at))
+        if self.attempted_hint.as_ref() == Some(hint)
+            && self.retry_at.is_some_and(|retry_at| now < retry_at)
         {
             return Ok(());
         }
+        let hint = hint.clone();
 
         let mut candidate = self.state.clone();
         let challenge = candidate.begin_resync(now, RESYNC_WINDOW)?;
@@ -264,10 +259,14 @@ impl CheckpointDriver {
         ) {
             Ok(request) => request,
             // The shared transfer layer retains spent nonce slots until expiry.
-            Err(CheckpointSyncError::ResourceLimit) => return Ok(()),
+            Err(CheckpointSyncError::ResourceLimit) => {
+                self.attempted_hint = Some(hint);
+                self.retry_at = Some(deadline);
+                return Ok(());
+            }
             Err(error) => return Err(error),
         };
-        self.attempted_hint = Some(hint.clone());
+        self.attempted_hint = Some(hint);
         self.retry_at = Some(deadline);
         self.round = Some(Round {
             candidate,
@@ -276,6 +275,29 @@ impl CheckpointDriver {
         });
         self.send_page(wire, request);
         Ok(())
+    }
+
+    fn sync_hint(&self, wire: &CheckpointBehaviour) -> Option<&PeerHint> {
+        if self.round.is_some() || self.outbound.is_some() || !wire.is_connected(&self.peer) {
+            return None;
+        }
+        self.hint.as_ref().filter(|hint| {
+            !matches!(
+                hint.descriptor.sync,
+                CheckpointSyncIndicator::Excluded | CheckpointSyncIndicator::ResyncRequired
+            )
+        })
+    }
+
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(crate) fn foreground_deadline(&self, wire: &CheckpointBehaviour) -> Option<Instant> {
+        if let Some(round) = &self.round {
+            return Some(round.deadline);
+        }
+        let hint = self.sync_hint(wire)?;
+        (self.attempted_hint.as_ref() == Some(hint))
+            .then_some(self.retry_at)
+            .flatten()
     }
 
     /// Route all checkpoint behaviour events here, including terminal failures.
@@ -842,6 +864,11 @@ mod tests {
             let client = &mut fixture.client;
             let peer = client.peer;
             let anchor = client.anchor().clone();
+            let disconnected_wire = checkpoint::behaviour(8);
+            assert_eq!(
+                client.foreground_deadline(&disconnected_wire),
+                Some(deadline)
+            );
             assert!(
                 client
                     .finish_due(deadline - Duration::from_millis(1), WALL_NOW)
@@ -861,6 +888,7 @@ mod tests {
             let persisted = serde_json::to_vec(&install.state().retained()).unwrap();
             forwarder.commit_checkpoint_update(update).unwrap();
             let selection = install.commit();
+            assert_eq!(client.foreground_deadline(&disconnected_wire), None);
             assert!(selection.observed_remote_offer);
             assert_eq!(selection.selected.authority_revision, 1);
             assert_eq!(forwarder.is_configured_transport_peer(peer), !remove_client);
