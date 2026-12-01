@@ -66,6 +66,19 @@ Follow the [public discovery diagram](protocol/recovery-discovery-budget.md#publ
 - [ ] Verify that two expired packets followed by a fresh one deliver only the
   fresh packet, and that an untouched queue causes no packet-cleanup wakeups.
 
+### 6. Process membership checkpoints on events
+
+- [ ] Replace the one-second checkpoint poll with events for authorized joins,
+  revocations, and validated incoming checkpoint updates. A disconnect is not a revocation.
+- [ ] On startup or reconnection, reconcile missed changes under the existing
+  checkpoint rules. A new connection alone never grants or restores membership.
+- [ ] Wake other work now driven by the same tick on its own trigger, including
+  hostname changes, pairing completion, and pending route installation.
+- [ ] Arm one-shot deadlines for actual expiry, pending decisions or retries.
+  With no change or pending work, leave the checkpoint timer disarmed.
+- [ ] Verify that an unchanged roster causes no polling, a connected member
+  applies a valid revocation on receipt, and a returning member catches up after missing it.
+
 ## Next poll under review
 
 **Android service status:** The [VPN service](https://github.com/hermetic-foundation/p2p-vpn/blob/41e18123526d6681ee727abad23b897486903b52/android/app/src/main/java/org/hermeticfoundation/p2pvpn/P2pVpnService.java#L726-L801)
