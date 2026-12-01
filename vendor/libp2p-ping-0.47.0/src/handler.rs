@@ -20,7 +20,6 @@
 
 use std::{
     collections::VecDeque,
-    convert::Infallible,
     error::Error,
     fmt, io,
     task::{Context, Poll},
@@ -48,6 +47,7 @@ pub struct Config {
     timeout: Duration,
     /// The duration between outbound pings.
     interval: Duration,
+    outbound_enabled: bool,
 }
 
 impl Config {
@@ -55,6 +55,7 @@ impl Config {
     ///
     ///   * [`Config::with_interval`] 15s
     ///   * [`Config::with_timeout`] 20s
+    ///   * [`Config::with_outbound_enabled`] true
     ///
     /// These settings have the following effect:
     ///
@@ -64,6 +65,7 @@ impl Config {
         Self {
             timeout: Duration::from_secs(20),
             interval: Duration::from_secs(15),
+            outbound_enabled: true,
         }
     }
 
@@ -76,6 +78,12 @@ impl Config {
     /// Sets the ping interval.
     pub fn with_interval(mut self, d: Duration) -> Self {
         self.interval = d;
+        self
+    }
+
+    /// Sets whether new connections initiate outbound pings. Inbound pings are always answered.
+    pub fn with_outbound_enabled(mut self, enabled: bool) -> Self {
+        self.outbound_enabled = enabled;
         self
     }
 }
@@ -131,8 +139,6 @@ impl Error for Failure {
 pub struct Handler {
     /// Configuration options.
     config: Config,
-    /// The timer used for the delay to the next ping.
-    interval: Delay,
     /// Outbound ping failures that are pending to be processed by `poll()`.
     pending_errors: VecDeque<Failure>,
     /// The number of consecutive ping failures that occurred.
@@ -141,6 +147,7 @@ pub struct Handler {
     failures: u32,
     /// The outbound ping state.
     outbound: Option<OutboundState>,
+    next_request_id: u64,
     /// The inbound pong handler, i.e. if there is an inbound
     /// substream, this is always a future that waits for the
     /// next inbound ping to be answered.
@@ -149,40 +156,57 @@ pub struct Handler {
     state: State,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
-    /// We are inactive because the other peer doesn't support ping.
-    Inactive {
+    /// Only answer inbound pings.
+    Disabled,
+    /// The other peer did not negotiate outbound ping.
+    Unsupported {
         /// Whether or not we've reported the missing support yet.
         ///
         /// This is used to avoid repeated events being emitted for a specific connection.
         reported: bool,
     },
-    /// We are actively pinging the other peer.
-    Active,
+    /// The timer schedules the next outbound ping.
+    Active(Delay),
 }
 
 impl Handler {
     /// Builds a new [`Handler`] with the given configuration.
     pub fn new(config: Config) -> Self {
+        let state = if config.outbound_enabled {
+            State::Active(Delay::new(Duration::ZERO))
+        } else {
+            State::Disabled
+        };
         Handler {
             config,
-            interval: Delay::new(Duration::new(0, 0)),
-            pending_errors: VecDeque::with_capacity(2),
+            pending_errors: VecDeque::new(),
             failures: 0,
             outbound: None,
+            next_request_id: 0,
             inbound: None,
-            state: State::Active,
+            state,
         }
+    }
+
+    fn is_current_request(&self, id: u64) -> bool {
+        // The swarm can finish an abandoned negotiation after this handler is re-enabled.
+        matches!(self.outbound, Some(OutboundState::OpenStream(current)) if current == id)
     }
 
     fn on_dial_upgrade_error(
         &mut self,
-        DialUpgradeError { error, .. }: DialUpgradeError<
-            (),
+        DialUpgradeError { info, error }: DialUpgradeError<
+            <Self as ConnectionHandler>::OutboundOpenInfo,
             <Self as ConnectionHandler>::OutboundProtocol,
         >,
     ) {
+        if !self.is_current_request(info) {
+            return;
+        }
+        let State::Active(interval) = &mut self.state else {
+            return;
+        };
         self.outbound = None; // Request a new substream on the next `poll`.
 
         // Timer is already polled and expired before substream request is initiated
@@ -195,13 +219,11 @@ impl Handler {
         // See libp2p/rust-libp2p#5447 for more info.
         //
         // TODO: remove when async-rs/futures-timer#74 gets merged.
-        self.interval.reset(Duration::new(0, 0));
+        interval.reset(Duration::ZERO);
 
         let error = match error {
             StreamUpgradeError::NegotiationFailed => {
-                debug_assert_eq!(self.state, State::Active);
-
-                self.state = State::Inactive { reported: false };
+                self.state = State::Unsupported { reported: false };
                 return;
             }
             // Note: This timeout only covers protocol negotiation.
@@ -220,38 +242,37 @@ impl Handler {
 }
 
 impl ConnectionHandler for Handler {
-    type FromBehaviour = Infallible;
+    type FromBehaviour = bool;
     type ToBehaviour = Result<Duration, Failure>;
     type InboundProtocol = ReadyUpgrade<StreamProtocol>;
     type OutboundProtocol = ReadyUpgrade<StreamProtocol>;
-    type OutboundOpenInfo = ();
+    type OutboundOpenInfo = u64;
     type InboundOpenInfo = ();
 
     fn listen_protocol(&self) -> SubstreamProtocol<ReadyUpgrade<StreamProtocol>> {
         SubstreamProtocol::new(ReadyUpgrade::new(PROTOCOL_NAME), ())
     }
 
-    fn on_behaviour_event(&mut self, _: Infallible) {}
+    fn on_behaviour_event(&mut self, enabled: bool) {
+        match (enabled, &self.state) {
+            (true, State::Disabled) => self.state = State::Active(Delay::new(Duration::ZERO)),
+            (false, State::Active(_) | State::Unsupported { .. }) => {
+                self.state = State::Disabled;
+                self.outbound = None;
+                self.pending_errors.clear();
+                self.failures = 0;
+            }
+            _ => {}
+        }
+    }
 
     #[tracing::instrument(level = "trace", name = "ConnectionHandler::poll", skip(self, cx))]
     fn poll(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<ConnectionHandlerEvent<ReadyUpgrade<StreamProtocol>, (), Result<Duration, Failure>>>
-    {
-        match self.state {
-            State::Inactive { reported: true } => {
-                return Poll::Pending; // nothing to do on this connection
-            }
-            State::Inactive { reported: false } => {
-                self.state = State::Inactive { reported: true };
-                return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Err(
-                    Failure::Unsupported,
-                )));
-            }
-            State::Active => {}
-        }
-
+    ) -> Poll<
+        ConnectionHandlerEvent<Self::OutboundProtocol, Self::OutboundOpenInfo, Self::ToBehaviour>,
+    > {
         // Respond to inbound pings.
         if let Some(fut) = self.inbound.as_mut() {
             match fut.poll_unpin(cx) {
@@ -265,9 +286,21 @@ impl ConnectionHandler for Handler {
 
                     // A ping from a remote peer has been answered, wait for the next.
                     self.inbound = Some(protocol::recv_ping(stream).boxed());
+                    cx.waker().wake_by_ref();
                 }
             }
         }
+
+        let interval = match &mut self.state {
+            State::Disabled | State::Unsupported { reported: true } => return Poll::Pending,
+            State::Unsupported { reported } => {
+                *reported = true;
+                return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Err(
+                    Failure::Unsupported,
+                )));
+            }
+            State::Active(interval) => interval,
+        };
 
         loop {
             // Check for outbound ping failures.
@@ -296,16 +329,16 @@ impl ConnectionHandler for Handler {
                     Poll::Ready(Ok((stream, rtt))) => {
                         tracing::debug!(?rtt, "ping succeeded");
                         self.failures = 0;
-                        self.interval.reset(self.config.interval);
+                        interval.reset(self.config.interval);
                         self.outbound = Some(OutboundState::Idle(stream));
                         return Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Ok(rtt)));
                     }
                     Poll::Ready(Err(e)) => {
-                        self.interval.reset(self.config.interval);
+                        interval.reset(self.config.interval);
                         self.pending_errors.push_front(e);
                     }
                 },
-                Some(OutboundState::Idle(stream)) => match self.interval.poll_unpin(cx) {
+                Some(OutboundState::Idle(stream)) => match interval.poll_unpin(cx) {
                     Poll::Pending => {
                         self.outbound = Some(OutboundState::Idle(stream));
                         break;
@@ -316,15 +349,17 @@ impl ConnectionHandler for Handler {
                         ));
                     }
                 },
-                Some(OutboundState::OpenStream) => {
-                    self.outbound = Some(OutboundState::OpenStream);
+                Some(OutboundState::OpenStream(id)) => {
+                    self.outbound = Some(OutboundState::OpenStream(id));
                     break;
                 }
-                None => match self.interval.poll_unpin(cx) {
+                None => match interval.poll_unpin(cx) {
                     Poll::Pending => break,
                     Poll::Ready(()) => {
-                        self.outbound = Some(OutboundState::OpenStream);
-                        let protocol = SubstreamProtocol::new(ReadyUpgrade::new(PROTOCOL_NAME), ());
+                        let id = self.next_request_id;
+                        self.next_request_id += 1;
+                        self.outbound = Some(OutboundState::OpenStream(id));
+                        let protocol = SubstreamProtocol::new(ReadyUpgrade::new(PROTOCOL_NAME), id);
                         return Poll::Ready(ConnectionHandlerEvent::OutboundSubstreamRequest {
                             protocol,
                         });
@@ -338,7 +373,12 @@ impl ConnectionHandler for Handler {
 
     fn on_connection_event(
         &mut self,
-        event: ConnectionEvent<Self::InboundProtocol, Self::OutboundProtocol>,
+        event: ConnectionEvent<
+            Self::InboundProtocol,
+            Self::OutboundProtocol,
+            Self::InboundOpenInfo,
+            Self::OutboundOpenInfo,
+        >,
     ) {
         match event {
             ConnectionEvent::FullyNegotiatedInbound(FullyNegotiatedInbound {
@@ -350,8 +390,8 @@ impl ConnectionHandler for Handler {
             }
             ConnectionEvent::FullyNegotiatedOutbound(FullyNegotiatedOutbound {
                 protocol: mut stream,
-                ..
-            }) => {
+                info,
+            }) if self.is_current_request(info) => {
                 stream.ignore_for_keep_alive();
                 self.outbound = Some(OutboundState::Ping(
                     send_ping(stream, self.config.timeout).boxed(),
@@ -371,7 +411,7 @@ type PongFuture = BoxFuture<'static, Result<Stream, io::Error>>;
 /// The current state w.r.t. outbound pings.
 enum OutboundState {
     /// A new substream is being negotiated for the ping protocol.
-    OpenStream,
+    OpenStream(u64),
     /// The substream is idle, waiting to send the next ping.
     Idle(Stream),
     /// A ping is being sent and the response awaited.
@@ -387,5 +427,90 @@ async fn send_ping(stream: Stream, timeout: Duration) -> Result<(Stream, Duratio
         Either::Left((Ok((stream, rtt)), _)) => Ok((stream, rtt)),
         Either::Left((Err(e), _)) => Err(Failure::other(e)),
         Either::Right(((), _)) => Err(Failure::Timeout),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::task::noop_waker_ref;
+    use libp2p_core::upgrade::UpgradeInfo;
+
+    use super::*;
+
+    async fn next_request(handler: &mut Handler) -> u64 {
+        let event = future::poll_fn(|cx| handler.poll(cx));
+        futures::pin_mut!(event);
+        match future::select(event, Delay::new(Duration::from_secs(2))).await {
+            Either::Left((ConnectionHandlerEvent::OutboundSubstreamRequest { protocol }, _)) => {
+                *protocol.info()
+            }
+            _ => panic!("expected an outbound ping substream request"),
+        }
+    }
+
+    fn reject_request(handler: &mut Handler, info: u64) {
+        handler.on_connection_event(ConnectionEvent::DialUpgradeError(DialUpgradeError {
+            info,
+            error: StreamUpgradeError::NegotiationFailed,
+        }));
+    }
+
+    #[tokio::test]
+    async fn response_only_can_rearm_without_accepting_stale_negotiation() {
+        let mut handler = Handler::new(
+            Config::new()
+                .with_outbound_enabled(false)
+                .with_interval(Duration::from_millis(5)),
+        );
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(handler
+            .listen_protocol()
+            .upgrade()
+            .protocol_info()
+            .any(|p| p == PROTOCOL_NAME));
+        {
+            let event = future::poll_fn(|cx| handler.poll(cx));
+            futures::pin_mut!(event);
+            assert!(matches!(
+                future::select(event, Delay::new(Duration::from_millis(25))).await,
+                Either::Right(_)
+            ));
+        }
+
+        handler.on_behaviour_event(true);
+        let old = next_request(&mut handler).await;
+        handler.on_behaviour_event(false);
+        reject_request(&mut handler, old);
+        assert!(handler.poll(&mut cx).is_pending());
+
+        handler.on_behaviour_event(true);
+        let current = next_request(&mut handler).await;
+        handler.on_behaviour_event(true);
+        reject_request(&mut handler, old);
+        assert!(handler.poll(&mut cx).is_pending());
+        reject_request(&mut handler, current);
+        assert!(matches!(
+            handler.poll(&mut cx),
+            Poll::Ready(ConnectionHandlerEvent::NotifyBehaviour(Err(
+                Failure::Unsupported
+            )))
+        ));
+        assert!(handler.poll(&mut cx).is_pending());
+    }
+
+    #[tokio::test]
+    async fn disabling_drops_an_in_flight_ping() {
+        let mut handler = Handler::new(Config::default());
+        next_request(&mut handler).await;
+        let (complete, ping) = futures::channel::oneshot::channel();
+        handler.outbound = Some(OutboundState::Ping(
+            async move { ping.await.expect("ping sender stays alive") }.boxed(),
+        ));
+        let mut cx = Context::from_waker(noop_waker_ref());
+        assert!(handler.poll(&mut cx).is_pending());
+
+        handler.on_behaviour_event(false);
+        assert!(complete.is_canceled());
+        assert!(handler.poll(&mut cx).is_pending());
     }
 }
