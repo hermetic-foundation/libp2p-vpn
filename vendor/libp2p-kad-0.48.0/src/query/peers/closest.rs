@@ -51,6 +51,7 @@ pub struct ClosestPeersIter {
 
     /// The number of peers for which the iterator is currently waiting for results.
     num_waiting: usize,
+    preferred: Option<Distance>,
 }
 
 /// Configuration for a `ClosestPeersIter`.
@@ -134,6 +135,7 @@ impl ClosestPeersIter {
             state,
             closest_peers,
             num_waiting: 0,
+            preferred: None,
         }
     }
 
@@ -300,12 +302,57 @@ impl ClosestPeersIter {
         self.waiting().any(|p| peer == p)
     }
 
+    pub(crate) fn prefer_connected(&mut self, mut eligible: impl FnMut(&PeerId) -> bool) {
+        self.preferred = self
+            .closest_peers
+            .iter()
+            .find_map(|(distance, peer)| eligible(peer.key.preimage()).then_some(*distance));
+    }
+
+    pub(crate) fn set_peer_timeout(&mut self, timeout: Duration) {
+        self.config.peer_timeout = timeout;
+    }
+
+    pub(crate) fn waiting_deadline(&self) -> Option<Instant> {
+        self.closest_peers
+            .values()
+            .filter_map(|peer| match peer.state {
+                PeerState::Waiting(deadline) => Some(deadline),
+                _ => None,
+            })
+            .min()
+    }
+
     /// Advances the state of the iterator, potentially getting a new peer to contact.
     pub fn next(&mut self, now: Instant) -> PeersIterState<'_> {
         if let State::Finished = self.state {
             return PeersIterState::Finished;
         }
 
+        if let Some(distance) = self.preferred {
+            let peer = self
+                .closest_peers
+                .get_mut(&distance)
+                .expect("preferred candidate");
+            match peer.state {
+                PeerState::NotContacted => {
+                    peer.state = PeerState::Waiting(now + self.config.peer_timeout);
+                    self.num_waiting += 1;
+                    return PeersIterState::Waiting(Some(Cow::Owned(*peer.key.preimage())));
+                }
+                PeerState::Waiting(deadline) if now < deadline => {
+                    return PeersIterState::WaitingAtCapacity;
+                }
+                _ => self.preferred = None,
+            }
+        }
+
+        for peer in self.closest_peers.values_mut() {
+            if matches!(peer.state, PeerState::Waiting(deadline) if now >= deadline) {
+                self.num_waiting -= 1;
+                peer.state = PeerState::Unresponsive;
+            }
+        }
         // Count the number of peers that returned a result. If there is a
         // request in progress to one of the `num_results` closest peers, the
         // counter is set to `None` as the iterator can only finish once
@@ -318,15 +365,8 @@ impl ClosestPeersIter {
 
         for peer in self.closest_peers.values_mut() {
             match peer.state {
-                PeerState::Waiting(timeout) => {
-                    if now >= timeout {
-                        // Unresponsive peers no longer count towards the limit for the
-                        // bounded parallelism, though they might still be ongoing and
-                        // their results can still be delivered to the iterator.
-                        debug_assert!(self.num_waiting > 0);
-                        self.num_waiting -= 1;
-                        peer.state = PeerState::Unresponsive
-                    } else if at_capacity {
+                PeerState::Waiting(_) => {
+                    if at_capacity {
                         // The iterator is still waiting for a result from a peer and is
                         // at capacity w.r.t. the maximum number of peers being waited on.
                         return PeersIterState::WaitingAtCapacity;

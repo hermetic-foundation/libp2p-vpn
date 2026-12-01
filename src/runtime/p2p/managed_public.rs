@@ -40,6 +40,10 @@ impl libp2p::kad::OutboundDiscoveryPolicy for ControlRoutes {
     fn allows_connection(&self, peer: PeerId, connection: ConnectionId) -> bool {
         self.public_discovery_connection_available(peer, connection)
     }
+
+    fn prefer_connected_contact(&self) -> bool {
+        true
+    }
 }
 
 pub(super) struct CircuitEntrancePolicy {

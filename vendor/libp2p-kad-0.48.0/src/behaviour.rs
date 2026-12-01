@@ -157,6 +157,10 @@ pub trait OutboundDiscoveryPolicy: Send + Sync + 'static {
     fn finish_dial(&self, connection: ConnectionId);
     /// Authorize outbound RPCs only on a live, eligible exact connection.
     fn allows_connection(&self, peer: PeerId, connection: ConnectionId) -> bool;
+    /// Give an already usable directory contact the first request of an iterative phase.
+    fn prefer_connected_contact(&self) -> bool {
+        false
+    }
 }
 
 /// The configurable strategies for the insertion of peers
@@ -1189,8 +1193,47 @@ where
             step: ProgressStep::first(),
             num_results,
         };
-        let peer_keys: Vec<kbucket::Key<PeerId>> = self.kbuckets.closest_keys(&target).collect();
+        let peer_keys = self.closest_query_keys(&target);
         self.queries.add_iter_closest(target, peer_keys, info)
+    }
+
+    fn closest_query_keys<K: Clone>(
+        &mut self,
+        target: &kbucket::Key<K>,
+    ) -> Vec<kbucket::Key<PeerId>> {
+        let eligible = self
+            .outbound_discovery_policy
+            .as_ref()
+            .filter(|policy| policy.prefer_connected_contact())
+            .map(|policy| {
+                self.connections
+                    .iter()
+                    .filter(|(id, owner)| {
+                        owner.outbound_enabled
+                            && owner.resources.live()
+                            && policy.allows_connection(owner.peer, **id)
+                    })
+                    .map(|(_, owner)| owner.peer)
+                    .collect::<FnvHashSet<_>>()
+            })
+            .unwrap_or_default();
+        let mut nearest = Vec::new();
+        let mut reserved = false;
+        for key in self.kbuckets.closest_keys(target) {
+            if !reserved && eligible.contains(key.preimage()) {
+                if nearest.len() == K_VALUE.get() {
+                    nearest.pop();
+                }
+                nearest.insert(0, key);
+                reserved = true;
+            } else if nearest.len() < K_VALUE.get() {
+                nearest.push(key);
+            }
+            if (reserved || eligible.is_empty()) && nearest.len() == K_VALUE.get() {
+                break;
+            }
+        }
+        nearest
     }
 
     /// Returns all peers ordered by distance to the given key; takes peers from local routing table
@@ -1247,7 +1290,7 @@ where
             found_a_record: false,
             cache_candidates: BTreeMap::new(),
         };
-        let peers = self.kbuckets.closest_keys(&target);
+        let peers = self.closest_query_keys(&target);
         let id = self.queries.add_iter_closest(target.clone(), peers, info);
 
         // No queries were actually done for the results yet.
@@ -1323,7 +1366,7 @@ where
             .or_else(|| self.record_ttl.map(|ttl| Instant::now() + ttl));
         let quorum = quorum.eval(self.queries.config().replication_factor);
         let target = kbucket::Key::new(record.key.clone());
-        let peers = self.kbuckets.closest_keys(&target);
+        let peers = self.closest_query_keys(&target);
         let context = PutRecordContext::Publish;
         let info = QueryInfo::PutRecord {
             context,
@@ -1491,7 +1534,7 @@ where
         );
         self.store.add_provider(record)?;
         let target = kbucket::Key::new(key.clone());
-        let peers = self.kbuckets.closest_keys(&target);
+        let peers = self.closest_query_keys(&target);
         let context = AddProviderContext::Publish;
         let info = QueryInfo::AddProvider {
             context,
@@ -1640,7 +1683,7 @@ where
         };
 
         let target = kbucket::Key::new(key.clone());
-        let peers = self.kbuckets.closest_keys(&target);
+        let peers = self.closest_query_keys(&target);
         let id = self.queries.add_iter_closest(target.clone(), peers, info);
 
         // No queries were actually done for the results yet.
@@ -1874,7 +1917,7 @@ where
             phase: AddProviderPhase::GetClosestPeers,
         };
         let target = kbucket::Key::new(key);
-        let peers = self.kbuckets.closest_keys(&target);
+        let peers = self.closest_query_keys(&target);
         self.queries.add_iter_closest(target.clone(), peers, info);
     }
 
@@ -1932,7 +1975,7 @@ where
     fn start_put_record(&mut self, record: Record, quorum: Quorum, context: PutRecordContext) {
         let quorum = quorum.eval(self.queries.config().replication_factor);
         let target = kbucket::Key::new(record.key.clone());
-        let peers = self.kbuckets.closest_keys(&target);
+        let peers = self.closest_query_keys(&target);
         let info = QueryInfo::PutRecord {
             record,
             quorum,
@@ -3344,7 +3387,22 @@ where
                 if queries_paused {
                     break;
                 }
-                match self.queries.poll(now, cx) {
+                let prefer = self
+                    .outbound_discovery_policy
+                    .as_ref()
+                    .filter(|policy| policy.prefer_connected_contact())
+                    .map(|policy| {
+                        let connections = &self.connections;
+                        move |peer: &PeerId| {
+                            connections.iter().any(|(id, connection)| {
+                                connection.peer == *peer
+                                    && connection.outbound_enabled
+                                    && connection.resources.live()
+                                    && policy.allows_connection(*peer, *id)
+                            })
+                        }
+                    });
+                match self.queries.poll(now, cx, prefer) {
                     QueryPoolState::Finished(q) => {
                         if let Some(event) = self.query_finished(q) {
                             return Poll::Ready(ToSwarm::GenerateEvent(event));
@@ -4141,6 +4199,11 @@ impl QueryMut<'_> {
     /// regular termination conditions.
     pub fn finish(&mut self) {
         self.query.finish()
+    }
+
+    /// Bound a single iterative lookup, without resetting the phase on contact failure.
+    pub fn bound_iterative_lookup(&mut self, deadline: Instant, contact_timeout: Duration) {
+        self.query.bound_iterative_lookup(deadline, contact_timeout);
     }
 }
 

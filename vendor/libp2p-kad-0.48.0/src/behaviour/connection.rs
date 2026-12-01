@@ -143,6 +143,14 @@ impl<TStore: RecordStore + Send + 'static> Behaviour<TStore> {
             match &event {
                 ToSwarm::Dial { opts } => {
                     let peer = opts.get_peer_id()?;
+                    let timeout = self.queries.config().timeout;
+                    if !self.queries.iter().any(|query| {
+                        !query.is_finished()
+                            && !query.has_expired(timeout)
+                            && query.pending_rpcs.iter().any(|(pending, _)| *pending == peer)
+                    }) {
+                        return None;
+                    }
                     if self.discovery_dials.contains_key(&peer)
                         || self.connections.keys().any(|id| self.connection_allows_outbound(peer, *id))
                     {

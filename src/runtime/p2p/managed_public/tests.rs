@@ -259,3 +259,231 @@ async fn public_discovery_kademlia_dials_around_an_unscoped_connection_and_clean
     }));
     assert!(routes.public_discovery_dial(id).unwrap().is_none());
 }
+
+#[tokio::test]
+async fn public_discovery_reuses_contact_outside_nearest_twenty_and_fails_over_in_same_query() {
+    exercise_contact_failure(false).await;
+}
+
+#[tokio::test]
+async fn public_discovery_silent_contact_advances_within_the_lookup_budget() {
+    exercise_contact_failure(true).await;
+}
+
+async fn exercise_contact_failure(silent: bool) {
+    use libp2p::{
+        core::ConnectedPoint,
+        swarm::{
+            FromSwarm, NotifyHandler, ToSwarm,
+            behaviour::{ConnectionClosed, ConnectionEstablished},
+        },
+    };
+    use std::time::{Duration, Instant};
+
+    let target = PeerId::random();
+    let local = target;
+    let target_key = kad::KBucketKey::from(target);
+    let mut peers = (0..63).map(|_| PeerId::random()).collect::<Vec<_>>();
+    peers.sort_by_key(|peer| target_key.distance(&kad::KBucketKey::from(*peer)));
+    let working = peers.pop().unwrap();
+    peers.truncate(20);
+    let backup = peers[0];
+
+    let routes = Arc::new(ControlRoutes::new(8));
+    let config = super::super::controlled_kademlia_config(kad::PROTOCOL_NAME);
+    let mut kad = kad::Behaviour::with_config(local, kad::store::MemoryStore::new(local), config);
+    kad.set_outbound_discovery_policy(Arc::clone(&routes) as Arc<dyn kad::OutboundDiscoveryPolicy>);
+    let address: Multiaddr = "/ip4/203.0.113.9/tcp/1234".parse().unwrap();
+    for peer in std::iter::once(working).chain(peers) {
+        assert_eq!(
+            kad.add_protected_address(&peer, address.clone()),
+            kad::RoutingUpdate::Success,
+            "admit each seed before testing preference among them"
+        );
+    }
+    let id = ConnectionId::new_unchecked(41);
+    routes.mark_public_discovery_dial(id).unwrap();
+    let scope = routes.public_discovery_dial(id).unwrap().unwrap();
+    let (_, lease) = routes
+        .egress
+        .prepare_tcp("127.0.0.1:4001".parse().unwrap(), false, &[])
+        .await
+        .unwrap();
+    let registration = routes
+        .register_scoped(working, lease, Some(scope.clone()))
+        .unwrap();
+    registration.bind_connection(id).unwrap();
+    registration.adopt().unwrap();
+    let endpoint = ConnectedPoint::Dialer {
+        address: address.clone(),
+        role_override: Endpoint::Dialer,
+        port_use: PortUse::New,
+    };
+    let _handler = kad
+        .handle_established_outbound_connection(
+            id,
+            working,
+            &address,
+            Endpoint::Dialer,
+            PortUse::New,
+        )
+        .unwrap();
+    kad.on_swarm_event(FromSwarm::ConnectionEstablished(ConnectionEstablished {
+        peer_id: working,
+        connection_id: id,
+        endpoint: &endpoint,
+        failed_addresses: &[],
+        other_established: 0,
+    }));
+    assert!(routes.public_discovery_connection_available(working, id));
+
+    let query = kad.get_closest_peers(target);
+    kad.query_mut(&query).unwrap().bound_iterative_lookup(
+        Instant::now() + Duration::from_secs(8),
+        Duration::from_secs(2),
+    );
+    let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+    loop {
+        match kad.poll(&mut cx) {
+            Poll::Ready(ToSwarm::NotifyHandler {
+                peer_id,
+                handler: NotifyHandler::One(owner),
+                ..
+            }) => {
+                assert_eq!((peer_id, owner), (working, id));
+                break;
+            }
+            Poll::Ready(ToSwarm::Dial { opts }) => {
+                panic!(
+                    "working contact {working} was skipped for {:?}",
+                    opts.get_peer_id()
+                )
+            }
+            Poll::Pending => panic!("working contact {working} got no request"),
+            _ => {}
+        }
+    }
+    assert!(
+        kad.poll(&mut cx).is_pending(),
+        "do not dial a standby while the working contact answers"
+    );
+    assert_eq!(kad.query(&query).unwrap().stats().num_requests(), 1);
+    if !silent {
+        kad.on_swarm_event(FromSwarm::ConnectionClosed(ConnectionClosed {
+            peer_id: working,
+            connection_id: id,
+            endpoint: &endpoint,
+            cause: None,
+            remaining_established: 0,
+        }));
+    }
+    let fallback = tokio::time::timeout(
+        Duration::from_secs(5),
+        std::future::poll_fn(|cx| {
+            loop {
+                match kad.poll(cx) {
+                    Poll::Ready(ToSwarm::Dial { opts }) => break Poll::Ready(opts),
+                    Poll::Pending => break Poll::Pending,
+                    _ => {}
+                }
+            }
+        }),
+    )
+    .await
+    .expect("contact failure did not advance the lookup");
+    assert_eq!(fallback.get_peer_id(), Some(backup));
+    let fallback_scope = routes
+        .public_discovery_dial(fallback.connection_id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(fallback_scope.epoch(), scope.epoch());
+    assert_eq!(kad.iter_queries().count(), 1);
+    assert_eq!(kad.query(&query).unwrap().stats().num_requests(), 2);
+    assert!(kad.cancel_query(&query));
+    assert!(kad.poll(&mut cx).is_pending());
+}
+
+#[tokio::test]
+async fn public_discovery_alternate_directory_completes_the_original_query() {
+    use futures::StreamExt as _;
+    use libp2p::{Swarm, core::upgrade, identity::Keypair, noise, swarm::SwarmEvent, yamux};
+    use std::time::{Duration, Instant};
+
+    struct MemoryPolicy;
+    impl kad::OutboundDiscoveryPolicy for MemoryPolicy {
+        fn start_dial(&self, _: ConnectionId) -> bool {
+            true
+        }
+        fn finish_dial(&self, _: ConnectionId) {}
+        fn allows_connection(&self, _: PeerId, _: ConnectionId) -> bool {
+            true
+        }
+        fn prefer_connected_contact(&self) -> bool {
+            true
+        }
+    }
+
+    let make_swarm = || {
+        let key = Keypair::generate_ed25519();
+        let id = key.public().to_peer_id();
+        let transport = libp2p::core::transport::MemoryTransport::default()
+            .upgrade(upgrade::Version::V1)
+            .authenticate(noise::Config::new(&key).unwrap())
+            .multiplex(yamux::Config::default())
+            .boxed();
+        let config = super::super::controlled_kademlia_config(kad::PROTOCOL_NAME);
+        Swarm::new(
+            transport,
+            kad::Behaviour::with_config(id, kad::store::MemoryStore::new(id), config),
+            id,
+            libp2p::swarm::Config::with_tokio_executor(),
+        )
+    };
+    let mut client = make_swarm();
+    let mut alternate = make_swarm();
+    alternate.behaviour_mut().set_mode(Some(kad::Mode::Server));
+    alternate.listen_on("/memory/0".parse().unwrap()).unwrap();
+    let address = loop {
+        if let SwarmEvent::NewListenAddr { address, .. } = alternate.select_next_some().await {
+            break address;
+        }
+    };
+    let alternate_id = *alternate.local_peer_id();
+    let failed = PeerId::random();
+    let kad = client.behaviour_mut();
+    kad.set_outbound_discovery_policy(Arc::new(MemoryPolicy));
+    kad.add_protected_address(&failed, "/memory/0".parse().unwrap());
+    kad.add_protected_address(&alternate_id, address);
+    let query = kad.get_closest_peers(failed);
+    kad.query_mut(&query).unwrap().bound_iterative_lookup(
+        Instant::now() + Duration::from_secs(4),
+        Duration::from_secs(1),
+    );
+    let peers = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut saw_failed_contact = false;
+        loop {
+            tokio::select! {
+                _ = alternate.select_next_some() => {}
+                event = client.select_next_some() => match event {
+                    SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), .. } if peer == failed => {
+                        saw_failed_contact = true;
+                    }
+                    SwarmEvent::Behaviour(kad::Event::OutboundQueryProgressed {
+                        id, result: kad::QueryResult::GetClosestPeers(result), step, ..
+                    }) if step.last => {
+                        assert!(saw_failed_contact);
+                        assert_eq!(id, query);
+                        break result.unwrap().peers;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }).await.unwrap();
+    assert!(peers.iter().any(|peer| peer.peer_id == alternate_id));
+    assert_eq!(client.behaviour().query_pool_usage().retained, 0);
+    assert_eq!(
+        client.behaviour().query_lifecycle_usage().admitted_phases,
+        1
+    );
+}

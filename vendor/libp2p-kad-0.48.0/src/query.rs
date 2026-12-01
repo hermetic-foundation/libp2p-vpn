@@ -415,8 +415,11 @@ impl QueryPool {
     pub(crate) fn next_retiring(&mut self, now: Instant) -> Option<QueryId> {
         let mut retiring = None;
         for (&id, query) in &mut self.queries {
-            let start = *query.stats.start.get_or_insert(now);
-            if retiring.is_none() && (query.is_finished() || now - start >= self.config.timeout) {
+            query.stats.start.get_or_insert(now);
+            if retiring.is_none()
+                && (query.is_finished()
+                    || query.deadline(self.config.timeout).is_some_and(|at| now >= at))
+            {
                 retiring = Some(id);
             }
         }
@@ -435,16 +438,31 @@ impl QueryPool {
     }
 
     /// Polls the pool to advance the queries.
-    pub(crate) fn poll(&mut self, now: Instant, cx: &mut Context<'_>) -> QueryPoolState<'_> {
+    pub(crate) fn poll(
+        &mut self,
+        now: Instant,
+        cx: &mut Context<'_>,
+        mut prefer: Option<impl FnMut(&PeerId) -> bool>,
+    ) -> QueryPoolState<'_> {
         let mut finished = None;
         let mut timeout = None;
         let mut waiting = None;
 
         for (&query_id, query) in self.queries.iter_mut() {
+            if query.stats.requests == 0 {
+                if let (Some(eligible), QueryPeerIter::Closest(iter)) =
+                    (prefer.as_mut(), &mut query.peers.peer_iter)
+                {
+                    iter.prefer_connected(eligible);
+                }
+            }
             query.stats.start = query.stats.start.or(Some(now));
             // A supply of new candidates must not let a query outlive its deadline.
             // Explicit completion still takes precedence over timeout delivery.
-            if !query.is_finished() && now - query.stats.start.unwrap_or(now) >= self.config.timeout
+            if !query.is_finished()
+                && query
+                    .deadline(self.config.timeout)
+                    .is_some_and(|at| now >= at)
             {
                 timeout = Some(query_id);
                 break;
@@ -484,18 +502,29 @@ impl QueryPool {
         } else {
             // One timer for the pool also retires work whose handler rejection
             // report was dropped. No peer traffic is required to drive expiry.
-            let start = self
+            let at = self
                 .queries
                 .values()
-                .filter_map(|query| query.stats.start)
+                .filter_map(|query| {
+                    let deadline = query.deadline(self.config.timeout)?;
+                    let peer_deadline = if prefer.is_some() || query.deadline_override.is_some() {
+                        match &query.peers.peer_iter {
+                            QueryPeerIter::Closest(iter) => iter.waiting_deadline(),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    Some(peer_deadline.map_or(deadline, |peer| peer.min(deadline)))
+                })
                 .min()
                 .expect("waiting queries have started");
-            let remaining = self.config.timeout.saturating_sub(now - start);
-            let (armed_start, timer) = self
+            let remaining = at.saturating_duration_since(now);
+            let (armed_at, timer) = self
                 .deadline
-                .get_or_insert_with(|| (start, Delay::new(remaining)));
-            if *armed_start != start {
-                *armed_start = start;
+                .get_or_insert_with(|| (at, Delay::new(remaining)));
+            if *armed_at != at {
+                *armed_at = at;
                 timer.reset(remaining);
             }
             if timer.poll_unpin(cx).is_ready() {
@@ -561,6 +590,7 @@ impl Default for QueryConfig {
 pub(crate) struct Query {
     /// The unique ID of the query.
     id: QueryId,
+    deadline_override: Option<Instant>,
     /// The peer iterator that drives the query state.
     pub(crate) peers: QueryPeers,
     /// Execution statistics of the query.
@@ -625,6 +655,7 @@ impl Query {
     ) -> Self {
         Query {
             id,
+            deadline_override: None,
             info,
             peers: QueryPeers {
                 addresses: retained,
@@ -646,9 +677,23 @@ impl Query {
     }
 
     pub(crate) fn has_expired(&self, timeout: Duration) -> bool {
-        self.stats
-            .start
-            .is_some_and(|start| start.elapsed() >= timeout)
+        self.deadline(timeout)
+            .is_some_and(|at| Instant::now() >= at)
+    }
+
+    fn deadline(&self, timeout: Duration) -> Option<Instant> {
+        let default = self.stats.start.map(|start| start + timeout);
+        match (default, self.deadline_override) {
+            (Some(default), Some(earlier)) => Some(default.min(earlier)),
+            (None, deadline) | (deadline, None) => deadline,
+        }
+    }
+
+    pub(crate) fn bound_iterative_lookup(&mut self, deadline: Instant, contact_timeout: Duration) {
+        self.deadline_override = Some(deadline);
+        if let QueryPeerIter::Closest(iter) = &mut self.peers.peer_iter {
+            iter.set_peer_timeout(contact_timeout);
+        }
     }
 
     /// Informs the query that the attempt to contact `peer` failed.
