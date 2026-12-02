@@ -9,7 +9,8 @@ the Android app for rollout or establish an energy improvement.
 | Limit | Default |
 | --- | --- |
 | Search window | 75 seconds; initial LAN-first grace can defer the start of the public search window. |
-| Member addresses | Four per route class per round, with separate limits for LAN, direct and relayed paths. |
+| LAN and direct addresses | No fixed per-class count. Only eligible, distinct endpoints within the round deadline get tried. |
+| Relayed addresses | Ten distinct relay peer IDs per member round. Additional eligible endpoints for a relay already tried do not spend another slot. |
 | Targeted discovery | Two lookups per round, capped at eight seconds per lookup with a shared slot. |
 | Stability | 90 seconds from validation, without requiring new idle traffic. The path is usable immediately. |
 | Backoff under demand | At least five seconds after exhausting a round. |

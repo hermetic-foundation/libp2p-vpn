@@ -5,8 +5,8 @@ It changes no packet format, membership rule, relay protocol, or advertised
 capability. See the [implementation plan](../bounded-peer-recovery-plan.md)
 for SDK defaults and qualification status.
 
-The [proposed discovery budget and flowchart](recovery-discovery-budget.md)
-describe a revision for discussion, not the current SDK limits.
+The [discovery budget and flowcharts](recovery-discovery-budget.md) cover
+the member candidate limits and the separate public directory scheduling plan.
 
 ## Contract
 

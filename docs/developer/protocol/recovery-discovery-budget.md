@@ -1,8 +1,8 @@
-# Proposed recovery discovery budget
+# Recovery discovery budget
 
-**Status: proposal, not implemented.** Keep [one recovery round](bounded-peer-recovery.md),
-but change how it counts candidates. The [current SDK defaults](../bounded-peer-recovery-plan.md#sdk-defaults)
-limit LAN, direct and relayed paths to four addresses each.
+The SDK implements the member round and candidate budgets. See the
+[SDK defaults](../bounded-peer-recovery-plan.md#sdk-defaults). Idle member
+probes and the public directory scheduler are separate work.
 
 ## When to search
 
@@ -30,7 +30,8 @@ flowchart TD
 - If a replacement drops before stability, resume the **same** round with the
   remaining time and candidates. Do not repeat its LAN query or refill its budget.
 - Silence means no LAN reply **this round**. Start the next genuine round on
-  LAN again. A late, authenticated LAN path can still win.
+  LAN again. Overlapping LAN passes share the query. A late, authenticated
+  LAN path can still win.
 
 ### No idle discovery or liveness polls
 
