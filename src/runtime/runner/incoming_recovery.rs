@@ -8,6 +8,19 @@ pub(super) struct IncomingRecovery {
     query: Option<(kad::QueryId, Instant)>,
     next_due: Instant,
     starts_in_burst: u8,
+    next_seed: usize,
+}
+
+pub(super) enum Source {
+    Directory,
+    ConfiguredSeed(usize),
+}
+
+fn wants_reservation(node: &P2pNode, state: &AutoRelayState) -> bool {
+    state.policy.max_candidates > 0
+        && state.policy.max_reservations > 0
+        && !(uses_public_directory(&node.swarm)
+            && state.reachability == AutoNatReachability::Public)
 }
 
 impl IncomingRecovery {
@@ -24,7 +37,36 @@ impl IncomingRecovery {
             query: None,
             next_due: now,
             starts_in_burst: 0,
+            next_seed: 0,
         }
+    }
+
+    pub(super) fn source(&self, node: &P2pNode, state: &AutoRelayState) -> Option<Source> {
+        if !wants_reservation(node, state) {
+            return None;
+        }
+        if node.discovery.kademlia || node.discovery.autonat {
+            return Some(Source::Directory);
+        }
+        // With Kademlia disabled, the SDK adds no default public bootstrap addresses.
+        let seeds = &node.bootstrap_peer_addresses;
+        if !uses_public_directory(&node.swarm) || seeds.is_empty() {
+            return None;
+        }
+        let first = self.next_seed % seeds.len();
+        (first..seeds.len())
+            .chain(0..first)
+            .find(|&index| {
+                let (peer, addr) = &seeds[index];
+                *peer != node.local_peer_id
+                    && !node.swarm.is_connected(peer)
+                    && relayed_address_relay_peer(addr).is_none()
+                    && !node
+                        .relay_peer_addresses
+                        .iter()
+                        .any(|(relay, _)| relay == peer)
+            })
+            .map(Source::ConfiguredSeed)
     }
 
     pub(super) fn owns(&self, id: kad::QueryId) -> bool {
@@ -78,6 +120,10 @@ impl IncomingRecovery {
     fn started(&mut self, query: kad::QueryId, now: Instant) {
         debug_assert!(!self.pending());
         self.query = Some((query, now));
+        self.consume_start(now);
+    }
+
+    fn consume_start(&mut self, now: Instant) {
         self.starts_in_burst += 1;
         let delay = if self.starts_in_burst == STARTS_PER_BURST {
             self.starts_in_burst = 0;
@@ -93,7 +139,7 @@ pub(super) struct RecoveryContext<'a> {
     pub state: &'a mut AutoRelayState,
     pub maintenance: &'a mut KademliaMaintenance,
     pub readiness: &'a RelayReadiness,
-    pub epochs: &'a ConnectionEpochs,
+    pub epochs: &'a mut ConnectionEpochs,
     pub connections: &'a HashMap<(Libp2pPeerId, ConnectionId), ConnectedPoint>,
     pub backoff: &'a PublicDiscoveryBackoff,
     pub holdoff_until: Option<Instant>,
@@ -161,17 +207,23 @@ pub(super) fn drive(node: &mut P2pNode, context: RecoveryContext<'_>, now: Insta
         metrics,
     } = context;
     state.exclude_configured_relays(&node.relay_peer_addresses);
-    let enabled = (node.discovery.kademlia || node.discovery.autonat)
-        && state.policy.max_candidates > 0
-        && state.policy.max_reservations > 0;
-    let direct_ingress =
-        uses_public_directory(&node.swarm) && state.reachability == AutoNatReachability::Public;
-    if !enabled || direct_ingress || has_usable_path(node, state, readiness, epochs, connections) {
+    if has_usable_path(node, state, readiness, epochs, connections) {
         maintenance
             .incoming
             .reset(&mut node.swarm.behaviour_mut().kad, now);
         return;
     }
+    let Some(source) = maintenance.incoming.source(node, state) else {
+        let wanted = wants_reservation(node, state);
+        let kad = &mut node.swarm.behaviour_mut().kad;
+        if wanted {
+            // A temporarily connected seed must not refill the retry budget.
+            maintenance.incoming.cancel(kad);
+        } else {
+            maintenance.incoming.reset(kad, now);
+        }
+        return;
+    };
     maintenance
         .incoming
         .expire(&mut node.swarm.behaviour_mut().kad, now);
@@ -184,6 +236,34 @@ pub(super) fn drive(node: &mut P2pNode, context: RecoveryContext<'_>, now: Insta
         return;
     }
     if maintenance.incoming.pending() || now < maintenance.incoming.next_due {
+        return;
+    }
+    if let Source::ConfiguredSeed(index) = source {
+        let (peer, address) = &node.bootstrap_peer_addresses[index];
+        let opts = known_peer_dial_options(
+            *peer,
+            [address.clone()],
+            PeerCondition::DisconnectedAndNotDialing,
+        );
+        maintenance.incoming.next_seed = index + 1;
+        let result = if relay_transport_is_publicly_dialable(address) {
+            epochs.dial_public(&mut node.swarm, opts)
+        } else {
+            epochs.dial(&mut node.swarm, opts)
+        };
+        if matches!(result, Err(DialError::DialPeerConditionFalse(_))) {
+            return;
+        }
+        maintenance.incoming.consume_start(now);
+        metrics.record_auto_relay_infrastructure_dial_attempt();
+        if let Err(error) = result {
+            metrics.record_auto_relay_infrastructure_dial_failure();
+            log_runtime_event(
+                LogLevel::Warn,
+                "incoming_relay_seed_dial_failed",
+                &[("peer", &peer.to_string()), ("error", &error.to_string())],
+            );
+        }
         return;
     }
     let usage = node.swarm.behaviour().kad.query_pool_usage();

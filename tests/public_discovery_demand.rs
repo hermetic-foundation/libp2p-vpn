@@ -12,7 +12,10 @@ use p2p_vpn::{
         forward::Forwarder,
         p2p::{HostConfig, build_node},
         packet_plane::PacketPlaneRuntime,
-        runner::{OverlayMembership, ShutdownReason, run_node_until_with_packet_io},
+        runner::{
+            OverlayMembership, ShutdownReason, run_config_until_with_packet_io,
+            run_node_until_with_packet_io,
+        },
         tun::{PacketIo, PacketRead, PacketWrite},
     },
 };
@@ -35,6 +38,15 @@ impl PacketWrite for IdlePacketIo {
 
 #[tokio::test]
 async fn idle_runtime_does_not_contact_an_explicit_public_directory_seed() {
+    assert_idle_seed_is_silent(true).await;
+}
+
+#[tokio::test]
+async fn explicit_bootstrap_without_discovery_or_reservation_demand_stays_silent() {
+    assert_idle_seed_is_silent(false).await;
+}
+
+async fn assert_idle_seed_is_silent(kademlia: bool) {
     let seed_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     seed_listener.set_nonblocking(true).unwrap();
     let seed_port = seed_listener.local_addr().unwrap().port();
@@ -50,7 +62,7 @@ async fn idle_runtime_does_not_contact_an_explicit_public_directory_seed() {
                 "address": format!("/ip4/127.0.0.1/tcp/{seed_port}")
             }],
             "discovery": {
-                "kademlia": true,
+                "kademlia": kademlia,
                 "kademlia_protocol": PUBLIC_IPFS_KADEMLIA_PROTOCOL,
                 "kademlia_provider_advertisement": false,
                 "mdns": false,
@@ -61,55 +73,71 @@ async fn idle_runtime_does_not_contact_an_explicit_public_directory_seed() {
         }
     }))
     .unwrap();
-    let mtu = config.effective_packet_mtu();
-    let mut node = build_node(&HostConfig {
-        identity: config.identity().unwrap(),
-        network_name: config.network.name.clone(),
-        membership_tag: None,
-        mtu,
-        max_concurrent_control_streams: config.resources.control_stream_limit(),
-        max_concurrent_packet_streams: config.resources.packet_stream_limit(),
-        listen_addresses: config.listen_multiaddrs().unwrap(),
-        external_addresses: Vec::new(),
-        bootstrap_peers: Vec::new(),
-        known_peers: Vec::new(),
-        relay_reservations: Vec::new(),
-        relay_server: false,
-        relay_resources: config.network.relay.resources,
-        resources: config.resources,
-        discovery: config.network.discovery.clone(),
-    })
-    .unwrap();
-    // Match the SDK's public startup handoff without adding Internet bootstrap addresses.
-    node.bootstrap_peer_addresses = config.bootstrap_multiaddrs().unwrap();
-
     let socket = std::env::temp_dir().join(format!("p2p-dht-idle-{}.sock", seed_port));
+    let control_socket = socket.clone();
     let (stop, stopped) = oneshot::channel();
-    let runner = run_node_until_with_packet_io(
-        node,
-        Forwarder::from_config(&config).unwrap(),
-        OverlayMembership::from_config(&config).unwrap(),
-        Vec::new(),
-        PacketIo::new(IdlePacketIo, IdlePacketIo),
-        mtu,
-        config.queue,
-        config.resources,
-        None,
-        Some(socket.clone()),
-        None,
-        PacketPlaneRuntime::disabled(),
-        None,
-        Vec::new(),
-        config.network.packet_plane.session_ttl(),
-        config.network.packet_plane.replay_window_limit(),
-        config.network.relay.auto,
-        true,
-        None, // Start without the LAN-first grace so it cannot mask idle discovery.
-        async {
+    let runner = async move {
+        let io = PacketIo::new(IdlePacketIo, IdlePacketIo);
+        let shutdown = async {
             let _ = stopped.await;
             ShutdownReason::ControlSocket
-        },
-    );
+        };
+        if !kademlia {
+            return run_config_until_with_packet_io(
+                config,
+                io,
+                None,
+                Some(control_socket),
+                None,
+                shutdown,
+            )
+            .await;
+        }
+        let mtu = config.effective_packet_mtu();
+        let mut node = build_node(&HostConfig {
+            identity: config.identity().unwrap(),
+            network_name: config.network.name.clone(),
+            membership_tag: None,
+            mtu,
+            max_concurrent_control_streams: config.resources.control_stream_limit(),
+            max_concurrent_packet_streams: config.resources.packet_stream_limit(),
+            listen_addresses: config.listen_multiaddrs().unwrap(),
+            external_addresses: Vec::new(),
+            bootstrap_peers: Vec::new(),
+            known_peers: Vec::new(),
+            relay_reservations: Vec::new(),
+            relay_server: false,
+            relay_resources: config.network.relay.resources,
+            resources: config.resources,
+            discovery: config.network.discovery.clone(),
+        })
+        .unwrap();
+        // Match the SDK's public startup handoff without adding Internet bootstrap addresses.
+        node.bootstrap_peer_addresses = config.bootstrap_multiaddrs().unwrap();
+        run_node_until_with_packet_io(
+            node,
+            Forwarder::from_config(&config).unwrap(),
+            OverlayMembership::from_config(&config).unwrap(),
+            Vec::new(),
+            io,
+            mtu,
+            config.queue,
+            config.resources,
+            None,
+            Some(control_socket),
+            None,
+            PacketPlaneRuntime::disabled(),
+            None,
+            Vec::new(),
+            config.network.packet_plane.session_ttl(),
+            config.network.packet_plane.replay_window_limit(),
+            config.network.relay.auto,
+            true,
+            None, // Start without the LAN-first grace so it cannot mask idle discovery.
+            shutdown,
+        )
+        .await
+    };
     tokio::pin!(runner);
     let observe = async {
         let timeout = Duration::from_secs(3);
@@ -149,6 +177,8 @@ async fn idle_runtime_does_not_contact_an_explicit_public_directory_seed() {
         .unwrap();
 
     for counter in [
+        "auto_relay_discovery_queries",
+        "auto_relay_infrastructure_dial_attempts",
         "kademlia_provider_lookups",
         "kad_primary_query_phases_admitted",
         "redial_attempts",

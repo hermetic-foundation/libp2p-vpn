@@ -39,7 +39,7 @@ impl Fixture {
                 state: &mut self.state,
                 maintenance: &mut self.maintenance,
                 readiness: &self.readiness,
-                epochs: &self.epochs,
+                epochs: &mut self.epochs,
                 connections: &self.connections,
                 backoff: &self.backoff,
                 holdoff_until: self.holdoff_until,
@@ -198,14 +198,77 @@ async fn incoming_recovery_waits_for_lan_backoff_native_capacity_and_existing_ca
 }
 
 #[tokio::test]
+async fn configured_seed_retries_rotate_and_share_the_incoming_budget_without_queries() {
+    let start = Instant::now();
+    let mut fixture = Fixture::new(start, PUBLIC_IPFS_KADEMLIA_PROTOCOL, 1);
+    fixture.node.discovery.kademlia = false;
+    fixture.node.discovery.autonat = false;
+    let address: Multiaddr = "/ip4/127.0.0.1/tcp/1".parse().unwrap();
+    let explicit_relay = Libp2pPeerId::random();
+    let busy = Libp2pPeerId::random();
+    fixture
+        .node
+        .swarm
+        .dial(known_peer_dial_options(
+            busy,
+            [address.clone()],
+            PeerCondition::Always,
+        ))
+        .unwrap();
+    fixture
+        .node
+        .relay_peer_addresses
+        .push((explicit_relay, address.clone()));
+    fixture.node.bootstrap_peer_addresses = [
+        fixture.node.local_peer_id,
+        explicit_relay,
+        busy,
+        Libp2pPeerId::random(),
+        Libp2pPeerId::random(),
+        Libp2pPeerId::random(),
+        Libp2pPeerId::random(),
+    ]
+    .map(|peer| (peer, address.clone()))
+    .to_vec();
+    for (elapsed, attempts, next_seed) in [
+        (0, 0, 3),
+        (0, 1, 4),
+        (1, 1, 4),
+        (120, 2, 5),
+        (240, 3, 6),
+        (839, 3, 6),
+        (840, 4, 2),
+    ] {
+        fixture.drive(start + Duration::from_secs(elapsed));
+        assert!(
+            matches!(fixture.maintenance.incoming.source(&fixture.node, &fixture.state), Some(Source::ConfiguredSeed(index)) if index == next_seed)
+        );
+        let counters = fixture.metrics.snapshot(Default::default());
+        assert_eq!(counters.auto_relay_infrastructure_dial_attempts, attempts);
+        assert_eq!(counters.auto_relay_discovery_queries, 0);
+        assert_eq!(
+            fixture
+                .node
+                .swarm
+                .behaviour()
+                .kad
+                .query_pool_usage()
+                .retained,
+            0
+        );
+    }
+}
+
+#[tokio::test]
 async fn public_direct_ingress_suppresses_incoming_relay_lookup_until_lost() {
     let now = Instant::now();
     let mut fixture = Fixture::new(now, PUBLIC_IPFS_KADEMLIA_PROTOCOL, 1);
+    fixture.drive(now);
+    assert!(fixture.maintenance.incoming.pending());
     fixture
         .state
         .record_reachability(AutoNatReachability::Public);
-    fixture.drive(now);
-    fixture.drive(now + Duration::from_secs(86_400));
+    fixture.drive(now + Duration::from_secs(1));
     assert!(!fixture.maintenance.incoming.pending());
     assert_eq!(
         fixture
@@ -220,7 +283,7 @@ async fn public_direct_ingress_suppresses_incoming_relay_lookup_until_lost() {
     fixture
         .state
         .record_reachability(AutoNatReachability::Private);
-    fixture.drive(now + Duration::from_secs(86_401));
+    fixture.drive(now + Duration::from_secs(2));
     assert!(fixture.maintenance.incoming.pending());
 }
 

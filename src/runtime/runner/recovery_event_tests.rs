@@ -1264,7 +1264,7 @@ fn drive_incoming_fixture(receiver: &mut EventFixture, now: Instant) {
             state: &mut receiver.auto_relay,
             maintenance: &mut receiver.maintenance,
             readiness: &receiver.readiness,
-            epochs: &receiver.epochs,
+            epochs: &mut receiver.epochs,
             connections: &receiver.active_connections,
             backoff: &receiver.backoff,
             holdoff_until: None,

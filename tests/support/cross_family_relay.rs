@@ -116,6 +116,8 @@ async fn scenario(reserver_uses_ipv4: bool) {
     )
     .await;
     assert_eq!(readiness.metric("relay_reservations_accepted"), 1);
+    assert_eq!(readiness.metric("auto_relay_discovery_queries"), 0);
+    assert_eq!(readiness.metric("kad_primary_query_phases_admitted"), 0);
     let published = readiness.relay_listen_addresses();
     assert_eq!(
         published.len(),

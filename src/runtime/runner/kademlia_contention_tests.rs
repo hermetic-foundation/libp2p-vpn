@@ -280,7 +280,7 @@ impl Contention {
                 state: &mut self.auto_relay,
                 maintenance: &mut self.maintenance,
                 readiness: &RelayReadiness::default(),
-                epochs: &ConnectionEpochs::default(),
+                epochs: &mut ConnectionEpochs::default(),
                 connections: &HashMap::new(),
                 backoff: &PublicDiscoveryBackoff::default(),
                 holdoff_until: None,

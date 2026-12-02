@@ -3165,7 +3165,7 @@ where
                     state: &mut auto_relay,
                     maintenance: &mut kademlia_maintenance,
                     readiness: &relay_readiness,
-                    epochs: &connection_epochs,
+                    epochs: &mut connection_epochs,
                     connections: &active_connections,
                     backoff: &public_discovery_backoff,
                     holdoff_until: public_discovery_holdoff_until,
