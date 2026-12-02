@@ -1,8 +1,8 @@
 # Recovery discovery budget
 
-The SDK implements the member round and candidate budgets. See the
-[SDK defaults](../bounded-peer-recovery-plan.md#sdk-defaults). Idle member
-probes and the public directory scheduler are separate work.
+The native SDK uses the [member recovery budgets](../bounded-peer-recovery-plan.md#sdk-defaults)
+when it needs a member path. Public directory work and incoming relay
+reservations have separate triggers; neither is a periodic check for members.
 
 ## When to search
 
@@ -48,12 +48,12 @@ QUIC transport keepalives.
 
 ## What counts
 
-| Work | Proposed rule |
+| Work | Rule |
 | --- | --- |
 | LAN discovery | Send one logical multicast query on eligible LAN links per round. Share it across overlapping searches. Consider all eligible replies, not just the first four. |
 | Direct internet | Dial the member itself. Consider distinct, credible addresses without a fixed host count; stop on success or deadline. |
 | Built-in public contacts | The whole eligible seed list is available for bootstrap or a necessary switch. Use limited concurrency; do not test every seed after a contact works. |
-| Relay search | Suggested default: try **at most ten distinct relay peer IDs per search**. Stop earlier on success, exhaustion or deadline. This is not a concurrency or reservation target. |
+| Relay search | Default: try **at most ten distinct relay peer IDs per search**. Stop earlier on success, exhaustion or deadline. This is not a concurrency or reservation target. |
 | Time | Retain the SDK's tunable 75-second search window and eight-second targeted lookup slot. Eight seconds is not a per-host dial timeout. Neither referrals nor brief connections restart the clock. |
 
 Charge a relay candidate when first contacted to assess or use its relay
@@ -106,6 +106,9 @@ flowchart TD
   timer, an expired cooldown or a cached referral does not start another one.
 - **Keep reachability separate:** Renew a needed incoming relay reservation
   before expiry. Renewal is not a reason to search for spare relays or members.
+  With public directory discovery disabled, a node that needs a reservation
+  can still contact a configured relay-capable seed. That dial does not start
+  a directory lookup. A seed entry alone is not a reason to dial it.
 
 A result can name a direct member address or a relay circuit. Trying that path
 belongs to member recovery, outside this graph.
