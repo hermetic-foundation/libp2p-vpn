@@ -62,11 +62,29 @@ fn first_packet_after_lan_selection_changes_during_search() {
             ip(&["route", "replace", "224.0.0.251/32", "dev", "new-lan"]);
             let first = packet(a.ip, b.ip, 1);
             a.input.send(Some(first.clone())).unwrap();
+            let delivered = tokio::time::timeout(Duration::from_secs(20), b.output.recv()).await;
+            if delivered.as_ref().ok().and_then(Option::as_ref) != Some(&first) {
+                for (role, node) in [("sender", &a), ("receiver", &b)] {
+                    let status = node.control.status().await.unwrap();
+                    for line in status.iter().filter(|line| {
+                        [
+                            "tun_",
+                            "queue_",
+                            "outbound_",
+                            "inbound_",
+                            "connected_overlay_peers ",
+                        ]
+                        .iter()
+                        .any(|prefix| line.starts_with(prefix))
+                    }) {
+                        eprintln!("{role} {line}");
+                    }
+                    eprintln!("{role} paths: {:?}", node.control.paths().await.unwrap());
+                }
+            }
             assert_eq!(
-                tokio::time::timeout(Duration::from_secs(20), b.output.recv())
-                    .await
-                    .expect("first packet did not arrive on the new LAN"),
-                Some(first),
+                delivered.expect("first packet did not arrive on the new LAN"),
+                Some(first)
             );
             for node in [&mut a, &mut b] {
                 node.shutdown.take().unwrap().send(()).unwrap();

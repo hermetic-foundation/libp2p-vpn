@@ -425,6 +425,14 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         ) || self.required_demand_expired(now)
     }
 
+    pub(super) fn retain_first_search_packet(
+        &self,
+        now: Instant,
+        can_send: impl FnOnce() -> bool,
+    ) -> bool {
+        self.searching_at(now) && !can_send()
+    }
+
     fn required_demand_expired(&self, now: Instant) -> bool {
         matches!(self, Self::Searching(round) if round.usable_since.is_none()
             && round.required_demand.is_some_and(|demand| !demand.pending_at(now)))

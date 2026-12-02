@@ -245,7 +245,7 @@ fn stale_queue_entries_do_not_hide_the_first_packet_of_recovery() {
         .enqueue_tun_packet_with_recovery(
             &mut queues,
             packet4(builtin_ipv4(local), builtin_ipv4(peer)),
-            |transport| transport == remote,
+            |_, transport| transport == remote,
         )
         .unwrap();
     let fresh = queues.dequeue().unwrap();

@@ -2911,10 +2911,19 @@ where
                         let mut wakes_member = false;
                         let mut demand_peer = None;
                         let expired_before = queues.expired_packet_count();
-                        let enqueue = forwarder.enqueue_tun_packet_with_recovery(&mut queues, packet, |peer| {
-                            demand_peer = Some(PeerId::from_libp2p(peer));
-                            wakes_member = members.get(&peer).is_some_and(|round| round.awaiting_demand(Instant::now()));
-                            wakes_member
+                        let enqueue = forwarder.enqueue_tun_packet_with_recovery(&mut queues, packet, |forwarder, peer| {
+                            let overlay = PeerId::from_libp2p(peer);
+                            demand_peer = Some(overlay);
+                            let Some(round) = members.get(&peer) else { return false };
+                            let now = Instant::now();
+                            wakes_member = round.awaiting_demand(now);
+                            wakes_member || round.retain_first_search_packet(now, || {
+                                packet_transport_decision_with_stream(
+                                    &paths, &peer_capabilities, Some(&packet_plane),
+                                    packet_plane_quic.as_ref(), overlay,
+                                    || admitted_packet_stream(&node.swarm, forwarder, &paths, &connection_epochs, overlay),
+                                ).can_send()
+                            })
                         });
                         match enqueue {
                             Ok(peer) => {
@@ -28554,7 +28563,8 @@ fn handle_recovery_provider_result(
         return;
     }
     context.metrics.record_discovered_address_dial_attempt();
-    let options = known_peer_dial_options(peer, retained.iter().cloned(), PeerCondition::NotDialing);
+    let options =
+        known_peer_dial_options(peer, retained.iter().cloned(), PeerCondition::NotDialing);
     let connection = options.connection_id();
     if let Err(error) = context.connection_epochs.dial(swarm, options) {
         if discovered.recovery_dial_deferred(peer, &error) {
@@ -42651,6 +42661,43 @@ mod tests {
                     .admit_recovery_addresses(peer, candidates, &local_networks, now)
                     .is_empty()
             );
+        }
+    }
+
+    #[test]
+    fn only_the_first_packet_joining_a_pathless_search_gets_recovery_retention() {
+        let identity = NodeIdentity::generate_ed25519().unwrap();
+        let peer = peer_id();
+        let config = config_with_peer(&identity, peer);
+        let mut forwarder = Forwarder::from_config(&config).unwrap();
+        let bytes = ipv4_packet(
+            builtin_ipv4(config.local_peer_id().unwrap()),
+            builtin_ipv4(PeerId::from_libp2p(peer)),
+        );
+        let now = Instant::now();
+        let round = peer_recovery::PeerRecovery::<Multiaddr, Libp2pPeerId>::start(now);
+        assert!(!round.awaiting_demand(now), "a live search needs no wake");
+        let ttl = Duration::from_secs(3);
+        for can_send in [false, true] {
+            let mut queue = PeerQueues::with_packet_ttl(2, 4096, ttl);
+            for _ in 0..2 {
+                forwarder
+                    .enqueue_tun_packet_with_recovery(&mut queue, bytes.clone(), |_, _| {
+                        round.retain_first_search_packet(now, || can_send)
+                    })
+                    .unwrap();
+            }
+            let first = queue.dequeue().unwrap();
+            let second = queue.dequeue().unwrap();
+            let after_ttl = second.enqueued_at() + ttl + Duration::from_millis(1);
+            assert_eq!(first.is_expired(after_ttl, ttl), can_send);
+            assert!(second.is_expired(after_ttl, ttl));
+            assert!(first.is_expired(
+                first.enqueued_at()
+                    + crate::queue::FIRST_WAKE_PACKET_RETENTION
+                    + Duration::from_millis(1),
+                ttl
+            ));
         }
     }
 
