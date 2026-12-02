@@ -905,14 +905,33 @@ async fn paused_peer_connection_events_do_not_create_data_queries_or_failure_coo
                     error: DialError::NoAddresses,
                 }
             };
+            assert!(redial_schedule::wakes(&event));
             fixture.dispatch(event).await;
-            let expected = usize::from(phase == "active" && !closed);
+            assert_eq!(
+                fixture.node.swarm.behaviour().kad.query_pool_usage().retained,
+                0
+            );
             if phase == "active" && closed {
                 assert!(
                     fixture.discovered.member_rounds[&peer].needs_lan_query(Instant::now()),
                     "losing the last ready path must open a LAN-first repair round"
                 );
             }
+            advance_recovery_work(
+                &mut fixture.node,
+                &mut fixture.epochs,
+                &fixture.forwarder,
+                &mut fixture.maintenance,
+                &mut fixture.discovered,
+                &fixture.paths,
+                &mut fixture.readiness,
+                &mut ConfiguredRelayReservationRetries::default(),
+                &fixture.backoff,
+                &fixture.routing,
+                false,
+                &fixture.metrics,
+            );
+            let expected = usize::from(phase == "active");
             assert_eq!(
                 fixture
                     .node

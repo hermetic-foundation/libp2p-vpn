@@ -421,6 +421,26 @@ async fn all_six_receive_one_native_attempt_and_admitted_data_drains_before_quie
     let mut t = OfflineFixture::new(6).await;
     t.f.discovered
         .add_authorized_member_rounds(&t.f.forwarder, t.f.now, None);
+    t.redial(false);
+    assert!(!t.f.discovered.recovery_queries.has_pending());
+    let mut pending: HashSet<_> = t.members.iter().copied().collect();
+    assert!(pending.iter().all(|peer| t.f.node.swarm.is_dialing(peer)));
+    // The existing relay is a known route. Let each failed member dial finish
+    // before expecting the directory to supply another route.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !pending.is_empty() {
+            tokio::select! {
+                _ = t._server.swarm.select_next_some() => {},
+                event = t.f.node.swarm.select_next_some() => {
+                    if let SwarmEvent::OutgoingConnectionError { peer_id: Some(peer), .. } = event {
+                        pending.remove(&peer);
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("relay must report no reservation for each offline member");
     let mut seen = HashSet::new();
     for _ in 0..6 {
         t.redial(false);
