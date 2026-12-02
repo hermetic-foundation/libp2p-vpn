@@ -112,8 +112,8 @@ impl Packet {
         self.enqueued_at
     }
 
-    /// Retain the one packet that consumed negotiated quiet permission while
-    /// LAN-first recovery runs. Retries never change its original admission.
+    /// Retain the first packet that wakes a dormant member or joins a pathless
+    /// LAN search. Retries never change its original admission time.
     pub(crate) fn retain_for_first_wake(&mut self) {
         self.first_wake = true;
     }

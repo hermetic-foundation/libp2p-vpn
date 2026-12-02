@@ -42675,8 +42675,14 @@ mod tests {
             builtin_ipv4(PeerId::from_libp2p(peer)),
         );
         let now = Instant::now();
-        let round = peer_recovery::PeerRecovery::<Multiaddr, Libp2pPeerId>::start(now);
+        let mut round = peer_recovery::PeerRecovery::<Multiaddr, Libp2pPeerId>::start(now);
         assert!(!round.awaiting_demand(now), "a live search needs no wake");
+        assert!(!round.retain_first_search_packet(now, || false));
+        peer_recovery::MemberLanQueries::default().reconcile(
+            now,
+            PEER_RECOVERY_LAN_FIRST_GRACE,
+            std::iter::once(&mut round),
+        );
         let ttl = Duration::from_secs(3);
         for can_send in [false, true] {
             let mut queue = PeerQueues::with_packet_ttl(2, 4096, ttl);

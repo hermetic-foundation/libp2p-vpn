@@ -430,7 +430,9 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         now: Instant,
         can_send: impl FnOnce() -> bool,
     ) -> bool {
-        self.searching_at(now) && !can_send()
+        self.searching_at(now)
+            && matches!(self, Self::Searching(round) if round.lan_query.is_some())
+            && !can_send()
     }
 
     fn required_demand_expired(&self, now: Instant) -> bool {
