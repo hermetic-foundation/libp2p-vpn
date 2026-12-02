@@ -589,6 +589,7 @@ mod tests {
         let (query, _) = query_ids();
         let mut owner = RecoveryQueries::default();
         assert_eq!(owner.next_data_deadline(), None);
+        assert!(owner.should_query(peer, now));
         owner.record_public_data(peer, query, PublicDataLookup::Providers, now);
         owner.limit_data_deadline(query, deadline);
 

@@ -9800,7 +9800,9 @@ fn query_configured_peer_recovery_discovery_for_peer(
             &[("count", &expired.to_string())],
         );
     }
-    if swarm.is_dialing(&peer) || !recovery_state.should_query_recovery_discovery_at(peer, now) {
+    if (recovery_state.member_rounds.contains_key(&peer) && swarm.is_dialing(&peer))
+        || !recovery_state.should_query_recovery_discovery_at(peer, now)
+    {
         return false;
     }
     let preempted = kademlia_maintenance.cancel_queries(&mut swarm.behaviour_mut().kad);
@@ -11035,7 +11037,7 @@ fn redial_known_addresses(
         if ready_addresses.is_empty() {
             continue;
         }
-        if overlay_peers.contains(&peer) {
+        if discovered_address_state.member_rounds.contains_key(&peer) {
             peers_with_known_work.insert(peer);
         }
         metrics.record_redial_attempt();
@@ -13294,8 +13296,10 @@ impl DiscoveredPeerAddresses {
         for (&peer, round) in &mut self.member_rounds {
             if forwarder.is_configured_transport_peer(peer)
                 && !forwarder.data_path_maintenance_is_paused(PeerId::from_libp2p(peer))
+                && !round.has_usable_path()
+                && !round.searching_at(now)
             {
-                round.lan_available(now);
+                round.path_changed(now);
             }
         }
     }
@@ -42428,7 +42432,7 @@ mod tests {
                 .member_rounds
                 .get_mut(&peer)
                 .unwrap()
-                .observe(now, true, false);
+                .observe(now, true, peer_recovery::RecoveryDemand::None);
             assert!(
                 recovery
                     .admit_recovery_addresses(peer, candidates, &local_networks, now)
@@ -42450,10 +42454,14 @@ mod tests {
             .get_mut(&peer)
             .unwrap()
             .finish(now, false);
-        assert!(recovery.member_rounds[&peer].awaiting_demand());
+        assert!(recovery.member_rounds[&peer].awaiting_demand(now));
 
         recovery.resume_idle_rounds_on_lan(&forwarder, now);
         assert!(recovery.member_rounds[&peer].needs_lan_query(now));
+
+        let after_deadline = now + Duration::from_secs(76);
+        recovery.resume_idle_rounds_on_lan(&forwarder, after_deadline);
+        assert!(recovery.member_rounds[&peer].needs_lan_query(after_deadline));
     }
 
     #[test]
