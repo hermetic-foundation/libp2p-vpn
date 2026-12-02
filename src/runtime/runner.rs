@@ -28554,13 +28554,9 @@ fn handle_recovery_provider_result(
         return;
     }
     context.metrics.record_discovered_address_dial_attempt();
-    if let Err(error) = dial_known_peer_addresses(
-        swarm,
-        context.connection_epochs,
-        peer,
-        retained.iter().cloned(),
-        PeerCondition::NotDialing,
-    ) {
+    let options = known_peer_dial_options(peer, retained.iter().cloned(), PeerCondition::NotDialing);
+    let connection = options.connection_id();
+    if let Err(error) = context.connection_epochs.dial(swarm, options) {
         if discovered.recovery_dial_deferred(peer, &error) {
             discovered.release_unstarted_member_dials(peer, &retained, now);
             return;
@@ -28574,6 +28570,10 @@ fn handle_recovery_provider_result(
         }
         context.metrics.record_discovered_address_dial_failure();
         eprintln!("dial discovered provider {peer} failed: {error}");
+    } else if let Some(mut lookup) = swarm.behaviour_mut().kad.query_mut(&query_id) {
+        // A referral is not a usable path. Keep its remaining contacts for failover
+        // until the member round observes packet readiness and cancels this lookup.
+        lookup.wait_for_provider_dial(connection, PUBLIC_DATA_CONTACT_TIMEOUT);
     }
 }
 

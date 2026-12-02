@@ -36,6 +36,7 @@ use fnv::FnvHashMap;
 use futures::FutureExt;
 use futures_timer::Delay;
 use libp2p_identity::PeerId;
+use libp2p_swarm::ConnectionId;
 use peers::{
     closest::{disjoint::ClosestDisjointPeersIter, ClosestPeersIter, ClosestPeersIterConfig},
     fixed::FixedPeersIter,
@@ -411,6 +412,14 @@ impl QueryPool {
         Some(query)
     }
 
+    pub(crate) fn referral_dial_lost(&mut self, connection: ConnectionId) {
+        for query in self.queries.values_mut() {
+            if query.referral_dial.is_some_and(|(id, _)| id == connection) {
+                query.referral_dial = None;
+            }
+        }
+    }
+
     /// Start deadlines and find terminal work even while the behaviour queue is busy.
     pub(crate) fn next_retiring(&mut self, now: Instant) -> Option<QueryId> {
         let mut retiring = None;
@@ -467,6 +476,10 @@ impl QueryPool {
                 timeout = Some(query_id);
                 break;
             }
+            if query.referral_dial.is_some_and(|(_, until)| now < until) && !query.is_finished() {
+                continue;
+            }
+            query.referral_dial = None;
             match query.next(now) {
                 PeersIterState::Finished => {
                     finished = Some(query_id);
@@ -507,6 +520,9 @@ impl QueryPool {
                 .values()
                 .filter_map(|query| {
                     let deadline = query.deadline(self.config.timeout)?;
+                    if let Some((_, until)) = query.referral_dial {
+                        return Some(until.min(deadline));
+                    }
                     let peer_deadline = if prefer.is_some() || query.deadline_override.is_some() {
                         match &query.peers.peer_iter {
                             QueryPeerIter::Closest(iter) => iter.waiting_deadline(),
@@ -591,6 +607,7 @@ pub(crate) struct Query {
     /// The unique ID of the query.
     id: QueryId,
     deadline_override: Option<Instant>,
+    referral_dial: Option<(ConnectionId, Instant)>,
     /// The peer iterator that drives the query state.
     pub(crate) peers: QueryPeers,
     /// Execution statistics of the query.
@@ -656,6 +673,7 @@ impl Query {
         Query {
             id,
             deadline_override: None,
+            referral_dial: None,
             info,
             peers: QueryPeers {
                 addresses: retained,
@@ -693,6 +711,16 @@ impl Query {
         self.deadline_override = Some(deadline);
         if let QueryPeerIter::Closest(iter) = &mut self.peers.peer_iter {
             iter.set_peer_timeout(contact_timeout);
+        }
+    }
+
+    pub(crate) fn wait_for_provider_dial(&mut self, id: ConnectionId, contact_timeout: Duration) {
+        let now = Instant::now();
+        if let Some(latest) = self.deadline_override
+            .and_then(|deadline| deadline.checked_sub(contact_timeout))
+            .filter(|latest| *latest > now)
+        {
+            self.referral_dial = Some((id, latest.min(now + contact_timeout)));
         }
     }
 

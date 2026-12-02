@@ -46,6 +46,89 @@ async fn listen(swarm: &mut TestSwarm) -> Multiaddr {
 }
 
 #[tokio::test]
+async fn silent_provider_dial_wakes_the_same_lookup_for_failover() {
+    use libp2p::swarm::ToSwarm;
+    use std::{future::poll_fn, task::Poll, time::Instant};
+
+    let mut client = node(false);
+    let kad = client.behaviour_mut();
+    let directory = PeerId::random();
+    kad.add_address(&directory, "/ip4/127.0.0.1/tcp/4001".parse().unwrap());
+    let id = kad
+        .try_get_providers(kad::RecordKey::new(&b"silent"))
+        .unwrap();
+    let mut query = kad.query_mut(&id).unwrap();
+    let interval = Duration::from_millis(200);
+    let start = Instant::now();
+    query.bound_iterative_lookup(start + Duration::from_secs(5), interval);
+    query.wait_for_provider_dial(ConnectionId::new_unchecked(9001), interval);
+    let dial = poll_fn(|cx| {
+        loop {
+            match kad.poll(cx) {
+                Poll::Ready(ToSwarm::Dial { opts }) => break Poll::Ready(opts),
+                Poll::Pending => break Poll::Pending,
+                _ => (),
+            }
+        }
+    });
+    let dial = tokio::time::timeout(Duration::from_secs(2), dial)
+        .await
+        .expect("a silent provider must not consume the whole lookup slot");
+    assert!(start.elapsed() >= interval);
+    assert_eq!(dial.get_peer_id(), Some(directory));
+    assert_eq!(kad.query(&id).unwrap().stats().num_requests(), 1);
+}
+
+#[tokio::test]
+async fn waiting_on_provider_dial_does_not_block_an_independent_same_key_lookup() {
+    let mut server = node(true);
+    let mut client = node(false);
+    let address = listen(&mut server).await;
+    let peer = *server.local_peer_id();
+    let key = kad::RecordKey::new(&b"shared rendezvous");
+    server
+        .behaviour_mut()
+        .store_mut()
+        .add_provider(kad::ProviderRecord::new(
+            key.clone(),
+            peer,
+            vec![address.clone()],
+        ))
+        .unwrap();
+    let kad = client.behaviour_mut();
+    kad.add_address(&peer, address);
+    let waiting = kad.try_get_providers(key.clone()).unwrap();
+    let mut query = kad.query_mut(&waiting).unwrap();
+    let interval = Duration::from_secs(30);
+    query.bound_iterative_lookup(std::time::Instant::now() + interval * 2, interval);
+    query.wait_for_provider_dial(ConnectionId::new_unchecked(9001), interval);
+    let independent = kad.try_get_providers(key).unwrap();
+    assert_ne!(waiting, independent);
+
+    let mut served = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                _ = server.select_next_some() => (),
+                event = client.select_next_some() => {
+                    if let SwarmEvent::Behaviour(kad::Event::OutboundQueryProgressed { id, result, step, .. }) = event {
+                        assert_eq!(id, independent);
+                        if let kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders { providers, .. })) = result {
+                            assert!(providers.contains(&peer));
+                            assert_eq!(client.behaviour().query(&waiting).unwrap().stats().num_requests(), 0);
+                            assert!(client.behaviour_mut().cancel_query(&waiting));
+                            served = true;
+                        }
+                        if step.last { break; }
+                    }
+                }
+            }
+        }
+    }).await.expect("the independent query must finish during the referral wait");
+    assert!(served);
+}
+
+#[tokio::test]
 async fn provider_publication_withdraws_relay_aliases_without_losing_direct_address() {
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut server = node(true);

@@ -2786,6 +2786,7 @@ where
     }
 
     fn on_dial_failure(&mut self, DialFailure { peer_id, error, connection_id }: DialFailure) {
+        self.queries.referral_dial_lost(connection_id);
         let Some(peer_id) = peer_id else { return };
 
         if self.outbound_discovery_policy.is_some()
@@ -2835,6 +2836,7 @@ where
         }: ConnectionClosed,
     ) {
         self.connections.remove(&connection_id);
+        self.queries.referral_dial_lost(connection_id);
 
         if remaining_established == 0 {
             for query in self.queries.iter_mut() {
@@ -4204,6 +4206,12 @@ impl QueryMut<'_> {
     /// Bound a single iterative lookup, without resetting the phase on contact failure.
     pub fn bound_iterative_lookup(&mut self, deadline: Instant, contact_timeout: Duration) {
         self.query.bound_iterative_lookup(deadline, contact_timeout);
+    }
+
+    /// Give an admitted provider dial one contact interval before advancing this bounded
+    /// lookup. Its failure or closure releases the wait. Reserve a full interval for fallback.
+    pub fn wait_for_provider_dial(&mut self, id: ConnectionId, contact_timeout: Duration) {
+        self.query.wait_for_provider_dial(id, contact_timeout);
     }
 }
 
