@@ -246,7 +246,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
             round.lan_query = None;
             round
                 .attempted
-                .retain(|(class, _, _)| !matches!(class, RouteClass::Lan));
+                .retain(|attempt| !matches!(attempt.class, RouteClass::Lan));
         }
     }
 
