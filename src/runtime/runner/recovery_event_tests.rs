@@ -1673,7 +1673,7 @@ async fn automatic_incoming_anchor_scenario(setup: AnchorSetup) {
             let quic_id = quic_id.unwrap();
             let now = Instant::now() + Duration::from_secs(61);
             let mut queues = PeerQueues::new(4, 4096);
-            queues.enqueue(crate::queue::Packet::new(PeerId::from_libp2p(sender.local_peer_id), 1, vec![0x45;20])).unwrap();
+            queues.enqueue(crate::queue::Packet::new_at(PeerId::from_libp2p(sender.local_peer_id), 1, vec![0x45;20], now)).unwrap();
             assert_eq!(retire_infrastructure_fixture(&mut receiver, &queues, now), 0);
             queues.dequeue().unwrap();
             let query = receiver.node.swarm.behaviour_mut().kad.get_closest_peers(Libp2pPeerId::random());
