@@ -244,8 +244,7 @@ mod tests {
         assert_eq!(deadline(&relay), Some(now));
     }
 
-    #[tokio::test]
-    async fn exhausted_member_has_no_redial_wake_until_demand_returns() {
+    fn with_schedule(run: impl FnOnce(Libp2pPeerId, Inputs<'_>)) {
         let identity = NodeIdentity::generate_ed25519().unwrap();
         let peer = Libp2pPeerId::random();
         let config: Config = serde_json::from_value(serde_json::json!({
@@ -253,64 +252,134 @@ mod tests {
             "peers": [{"id": peer.to_string()}],
         }))
         .unwrap();
-        let node = super::super::tests::membership_sync_test_node(identity);
-        let forwarder = Forwarder::from_config(&config).unwrap();
-        let mut discovered = DiscoveredPeerAddresses::default();
-        let now = Instant::now();
-        let mut round = peer_recovery::PeerRecovery::start(now);
-        let search_deadline = now + Duration::from_secs(75);
-        round.observe(search_deadline, false, peer_recovery::RecoveryDemand::None);
-        discovered.member_rounds.insert(peer, round);
-        let maintenance = KademliaMaintenance::new(now);
-        let auto_relay = AutoRelayState::default();
-        let local = ControlCapabilities::local("lab", None, 1280);
-        let deadline = |discovered: &DiscoveredPeerAddresses, last| {
-            next_deadline(
-                &Inputs {
-                    node: &node,
-                    forwarder: &forwarder,
-                    discovered,
-                    maintenance: &maintenance,
-                    auto_relay: &auto_relay,
-                    readiness: &RelayReadiness::default(),
-                    configured_retries: &ConfiguredRelayReservationRetries::default(),
-                    epochs: &ConnectionEpochs::default(),
-                    connections: &HashMap::new(),
-                    backoff: &PublicDiscoveryBackoff::default(),
-                    holdoff: None,
-                    syncs: &MembershipRecordSyncs::default(),
-                    snapshots: &PeerCapabilities::default(),
-                    local: &local,
-                    queues: &PeerQueues::new(4, 4096),
-                    in_flight: &PacketInFlight::new(4),
+        run(
+            peer,
+            Inputs {
+                node: &super::super::tests::membership_sync_test_node(identity),
+                forwarder: &Forwarder::from_config(&config).unwrap(),
+                discovered: &DiscoveredPeerAddresses::default(),
+                maintenance: &KademliaMaintenance::new(Instant::now()),
+                auto_relay: &AutoRelayState::default(),
+                readiness: &RelayReadiness::default(),
+                configured_retries: &ConfiguredRelayReservationRetries::default(),
+                epochs: &ConnectionEpochs::default(),
+                connections: &HashMap::new(),
+                backoff: &PublicDiscoveryBackoff::default(),
+                holdoff: None,
+                syncs: &MembershipRecordSyncs::default(),
+                snapshots: &PeerCapabilities::default(),
+                local: &ControlCapabilities::local("lab", None, 1280),
+                queues: &PeerQueues::new(4, 4096),
+                in_flight: &PacketInFlight::new(4),
+            },
+        );
+    }
+
+    #[tokio::test]
+    async fn exhausted_member_has_no_redial_wake_until_demand_returns() {
+        with_schedule(|peer, inputs| {
+            let deadline = |discovered: &DiscoveredPeerAddresses, last| {
+                next_deadline(
+                    &Inputs {
+                        discovered,
+                        ..inputs
+                    },
+                    Some(last),
+                )
+            };
+            let mut discovered = DiscoveredPeerAddresses::default();
+            let now = Instant::now();
+            let mut round = peer_recovery::PeerRecovery::start(now);
+            let search_deadline = now + Duration::from_secs(75);
+            round.observe(search_deadline, false, peer_recovery::RecoveryDemand::None);
+            discovered.member_rounds.insert(peer, round);
+            let later = search_deadline + Duration::from_secs(600);
+            assert_eq!(deadline(&discovered, search_deadline), None);
+            assert_eq!(deadline(&discovered, later), None);
+            discovered.member_rounds.get_mut(&peer).unwrap().observe(
+                later,
+                false,
+                peer_recovery::RecoveryDemand::OtherWork,
+            );
+            assert_eq!(
+                deadline(&discovered, later),
+                Some(later + Duration::from_secs(75))
+            );
+
+            let grace = Duration::from_secs(3);
+            discovered.member_lan_queries.reconcile(
+                later,
+                grace,
+                discovered.member_rounds.values_mut(),
+            );
+            assert_eq!(deadline(&discovered, later), Some(later + grace));
+            assert_eq!(
+                deadline(&discovered, later + grace),
+                Some(later + Duration::from_secs(75))
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn expired_packet_only_round_does_not_arm_an_idle_wake() {
+        with_schedule(|peer, inputs| {
+            let now = Instant::now();
+            let started = now - Duration::from_secs(2);
+            let mut round = peer_recovery::PeerRecovery::start(started);
+            round.finish(started, false);
+            round.observe_queued_demand(
+                started,
+                crate::queue::PacketExpiry::At(started + Duration::from_secs(1)),
+            );
+            let mut discovered = DiscoveredPeerAddresses::default();
+            discovered.member_rounds.insert(peer, round);
+            assert_eq!(
+                next_deadline(
+                    &Inputs {
+                        discovered: &discovered,
+                        ..inputs
+                    },
+                    Some(now)
+                ),
+                None
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn expired_queued_packet_does_not_hide_the_retirement_deadline() {
+        with_schedule(|peer, inputs| {
+            let now = Instant::now();
+            let id = ConnectionId::new_unchecked(1);
+            let mut epochs = ConnectionEpochs::default();
+            epochs.record_established_at(id, now);
+            let connections = HashMap::from([(
+                (Libp2pPeerId::random(), id),
+                ConnectedPoint::Dialer {
+                    address: "/ip4/127.0.0.1/tcp/4001".parse().unwrap(),
+                    role_override: libp2p::core::Endpoint::Dialer,
+                    port_use: libp2p::core::transport::PortUse::New,
                 },
-                Some(last),
-            )
-        };
-        let later = search_deadline + Duration::from_secs(600);
-        assert_eq!(deadline(&discovered, search_deadline), None);
-        assert_eq!(deadline(&discovered, later), None);
-
-        discovered.member_rounds.get_mut(&peer).unwrap().observe(
-            later,
-            false,
-            peer_recovery::RecoveryDemand::OtherWork,
-        );
-        assert_eq!(
-            deadline(&discovered, later),
-            Some(later + Duration::from_secs(75))
-        );
-
-        let grace = Duration::from_secs(3);
-        discovered.member_lan_queries.reconcile(
-            later,
-            grace,
-            discovered.member_rounds.values_mut(),
-        );
-        assert_eq!(deadline(&discovered, later), Some(later + grace));
-        assert_eq!(
-            deadline(&discovered, later + grace),
-            Some(later + Duration::from_secs(75))
-        );
+            )]);
+            let mut queues = PeerQueues::new(4, 4096);
+            queues
+                .enqueue(crate::queue::Packet::new_at(
+                    PeerId::from_libp2p(peer),
+                    1,
+                    vec![0x45; 20],
+                    now - Duration::from_secs(2),
+                ))
+                .unwrap();
+            let deadline = next_deadline(
+                &Inputs {
+                    epochs: &epochs,
+                    connections: &connections,
+                    queues: &queues,
+                    ..inputs
+                },
+                Some(now),
+            );
+            assert_eq!(deadline, Some(now + Duration::from_secs(60)));
+        });
     }
 }
