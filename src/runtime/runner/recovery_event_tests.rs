@@ -464,6 +464,103 @@ fn tun_worker_drop_releases_reader_and_metrics_with_a_full_channel() {
 }
 
 #[tokio::test]
+async fn inbound_only_stream_keeps_payload_until_readiness_probe_is_accepted() {
+    use super::tests::{ipv4_packet, queue_drain_context};
+    use crate::route::builtin_ipv4;
+    async fn drain(f: &mut EventFixture, queues: &mut PeerQueues) {
+        let mut context = queue_drain_context(
+            &mut f.paths,
+            &f.capabilities,
+            &mut f.packet_in_flight,
+            &f.metrics,
+        );
+        context.connection_epochs = &mut f.epochs;
+        drain_outbound_queue(&mut f.node.swarm, &mut f.forwarder, queues, &mut context).await;
+    }
+
+    let peer = Libp2pPeerId::random();
+    let overlay = PeerId::from_libp2p(peer);
+    let binding = ConnectionId::new_unchecked(50);
+    let mut f = EventFixture::new(peer);
+    f.epochs.record_established(binding);
+    f.epochs.record_stream_grant(
+        &f.forwarder,
+        peer,
+        binding,
+        1280,
+        1280,
+        StreamSendAdmission::ProbeDue,
+    );
+    f.paths.record_established_with_details(
+        overlay,
+        PathKind::DirectTcpStream,
+        None,
+        None,
+        PathOrigin::Configured,
+        PathConnectionRole::Listener,
+        false,
+        Some(binding),
+        None,
+    );
+    f.capabilities
+        .record(overlay, ControlCapabilities::local("lab", None, 1280));
+    let mut queues = PeerQueues::new(4, 4096);
+    drain(&mut f, &mut queues).await;
+    assert_eq!(
+        f.metrics
+            .snapshot(queues.total_stats())
+            .outbound_path_probes_sent,
+        0
+    );
+
+    let local = f.forwarder.config().local_peer_id().unwrap();
+    f.forwarder
+        .enqueue_tun_packet(
+            &mut queues,
+            ipv4_packet(builtin_ipv4(local), builtin_ipv4(overlay)),
+        )
+        .unwrap();
+    let reply = |request_id, response| {
+        SwarmEvent::Behaviour(BehaviourEvent::PinnedPacketStream(
+            pinned_packet_stream::Event::OutboundResponse {
+                peer,
+                connection_id: binding,
+                request_id,
+                response,
+            },
+        ))
+    };
+    for attempt in 1..=2 {
+        let request = f
+            .node
+            .swarm
+            .behaviour()
+            .pinned_packet_stream
+            .next_request_id();
+        drain(&mut f, &mut queues).await;
+        drain(&mut f, &mut queues).await;
+        let stats = f.metrics.snapshot(queues.total_stats());
+        assert_eq!(stats.outbound_sent_packets, 0);
+        assert_eq!(stats.queue.queued_packets, 1);
+        assert_eq!(stats.outbound_path_probes_sent, attempt);
+        f.dispatch(reply(
+            request,
+            if attempt == 1 {
+                PacketResponse::Rejected(PacketRejectionReason::UnauthorizedPeer)
+            } else {
+                PacketResponse::Accepted
+            },
+        ))
+        .await;
+    }
+    drain(&mut f, &mut queues).await;
+    let stats = f.metrics.snapshot(queues.total_stats());
+    assert_eq!(stats.outbound_sent_packets, 1);
+    assert_eq!(stats.outbound_dropped_packets, 0);
+    assert_eq!(stats.queue.queued_packets, 0);
+}
+
+#[tokio::test]
 async fn proved_direct_stream_survives_one_substream_timeout() {
     let peer = Libp2pPeerId::random();
     let overlay = PeerId::from_libp2p(peer);
@@ -489,11 +586,14 @@ async fn proved_direct_stream_survives_one_substream_timeout() {
     fixture
         .active_connections
         .insert((peer, binding), preferred);
-    assert!(
-        fixture
-            .epochs
-            .record_stream_grant(&fixture.forwarder, peer, binding, 1280, 1280)
-    );
+    assert!(fixture.epochs.record_stream_grant(
+        &fixture.forwarder,
+        peer,
+        binding,
+        1280,
+        1280,
+        StreamSendAdmission::Unconfirmed
+    ));
     fixture.paths.record_established_with_details(
         overlay,
         PathKind::DirectTcpStream,
@@ -883,7 +983,10 @@ async fn paused_peer_connection_events_do_not_create_data_queries_or_failure_coo
             }
             let id = ConnectionId::new_unchecked(812);
             let event = if closed {
-                fixture.discovered.member_rounds.insert(peer, peer_recovery::PeerRecovery::Ready);
+                fixture
+                    .discovered
+                    .member_rounds
+                    .insert(peer, peer_recovery::PeerRecovery::Ready);
                 fixture.epochs.record_established(id);
                 SwarmEvent::ConnectionClosed {
                     peer_id: peer,
@@ -908,7 +1011,13 @@ async fn paused_peer_connection_events_do_not_create_data_queries_or_failure_coo
             assert!(redial_schedule::wakes(&event));
             fixture.dispatch(event).await;
             assert_eq!(
-                fixture.node.swarm.behaviour().kad.query_pool_usage().retained,
+                fixture
+                    .node
+                    .swarm
+                    .behaviour()
+                    .kad
+                    .query_pool_usage()
+                    .retained,
                 0
             );
             if phase == "active" && closed {
@@ -2705,13 +2814,25 @@ async fn reliable_session_dedup_waits_for_the_replacement_grant() {
             "test",
         );
     };
-    f.epochs
-        .record_stream_grant(&f.forwarder, peer, incumbent, 1280, 1280);
+    f.epochs.record_stream_grant(
+        &f.forwarder,
+        peer,
+        incumbent,
+        1280,
+        1280,
+        StreamSendAdmission::Unconfirmed,
+    );
     reconcile(&mut f);
     assert!(f.epochs.is_usable(incumbent));
     assert!(f.epochs.is_usable(replacement));
-    f.epochs
-        .record_stream_grant(&f.forwarder, peer, replacement, 1280, 1280);
+    f.epochs.record_stream_grant(
+        &f.forwarder,
+        peer,
+        replacement,
+        1280,
+        1280,
+        StreamSendAdmission::Unconfirmed,
+    );
     reconcile(&mut f);
     assert!(
         f.epochs.is_usable(incumbent),

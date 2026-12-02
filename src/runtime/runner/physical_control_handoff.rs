@@ -1294,7 +1294,14 @@ pub(super) fn handle_validation_event(
                 .authorize_peer_capabilities(peer, caps)
                 .is_ok()
         {
-            admit_stream_connection(swarm, context, peer, connection, caps.effective_mtu);
+            admit_stream_connection(
+                swarm,
+                context,
+                peer,
+                connection,
+                caps.effective_mtu,
+                StreamSendAdmission::Accepted,
+            );
         }
         let is_circuit = swarm
             .behaviour()

@@ -2956,7 +2956,7 @@ where
                         drain_runtime_outbound_queue(RuntimeOutboundDrain {
                             connection_epochs: &mut connection_epochs,
                             node: &mut node,
-                            forwarder: &forwarder,
+                            forwarder: &mut forwarder,
                             queues: &mut queues,
                             paths: &mut paths,
                             peer_capabilities: &peer_capabilities,
@@ -4293,7 +4293,7 @@ where
                 drain_runtime_outbound_queue(RuntimeOutboundDrain {
                     connection_epochs: &mut connection_epochs,
                     node: &mut node,
-                    forwarder: &forwarder,
+                    forwarder: &mut forwarder,
                     queues: &mut queues,
                     paths: &mut paths,
                     peer_capabilities: &peer_capabilities,
@@ -14377,7 +14377,7 @@ fn spawn_tun_reader(
 struct RuntimeOutboundDrain<'a> {
     connection_epochs: &'a mut ConnectionEpochs,
     node: &'a mut P2pNode,
-    forwarder: &'a Forwarder,
+    forwarder: &'a mut Forwarder,
     queues: &'a mut PeerQueues,
     paths: &'a mut PathSet,
     peer_capabilities: &'a PeerCapabilities,
@@ -14432,7 +14432,7 @@ async fn drain_runtime_outbound_queue(drain: RuntimeOutboundDrain<'_>) {
 #[cfg(test)]
 async fn drain_outbound_queue(
     swarm: &mut Swarm<Behaviour>,
-    forwarder: &Forwarder,
+    forwarder: &mut Forwarder,
     queues: &mut PeerQueues,
     context: &mut QueueDrainContext<'_>,
 ) {
@@ -14441,7 +14441,7 @@ async fn drain_outbound_queue(
 
 async fn drain_outbound_queue_with_probes(
     swarm: &mut Swarm<Behaviour>,
-    forwarder: &Forwarder,
+    forwarder: &mut Forwarder,
     queues: &mut PeerQueues,
     context: &mut QueueDrainContext<'_>,
     mut probes: Option<&mut PathProbeTracker>,
@@ -14526,6 +14526,15 @@ async fn drain_outbound_queue_with_probes(
             continue;
         }
         blocked_by_path = true;
+        if matches!(
+            decision,
+            PacketTransportDecision::Blocked {
+                reason: PacketTransportBlockReason::MissingStreamAdmission,
+                ..
+            }
+        ) {
+            context.probe_stream_admission(swarm, forwarder, peer);
+        }
         if let Some(probes) = probes.as_deref_mut() {
             probes.on_recovery_demand(peer, context, now);
         }
@@ -14812,7 +14821,7 @@ fn send_dequeued_pinned_stream(
 
     let Some(grant) = context
         .connection_epochs
-        .stream_grant(transport_peer, connection_id)
+        .outbound_stream_grant(transport_peer, connection_id)
     else {
         context
             .metrics
@@ -14891,12 +14900,68 @@ fn admitted_packet_stream(
         })
         .or_else(|| {
             paths.best_stream_for_connection(peer, |connection| {
-                usable(connection) && epochs.stream_grant(transport_peer, connection).is_some()
+                usable(connection)
+                    && epochs
+                        .outbound_stream_grant(transport_peer, connection)
+                        .is_some()
             })
         })
 }
 
 impl QueueDrainContext<'_> {
+    fn probe_stream_admission(
+        &mut self,
+        swarm: &mut Swarm<Behaviour>,
+        forwarder: &mut Forwarder,
+        peer: PeerId,
+    ) {
+        let Some(transport) = forwarder.transport_peer_for_overlay(peer) else {
+            return;
+        };
+        if !self.packet_in_flight.can_send(peer) {
+            return;
+        }
+        let Some(path) = self.paths.best_stream_for_connection(peer, |id| {
+            !peer_handoff_waiting_for_payload(swarm, transport, id)
+                && self.connection_epochs.is_usable(id)
+                && self
+                    .connection_epochs
+                    .stream_grants
+                    .get(&id)
+                    .is_some_and(|grant| {
+                        grant.peer == transport
+                            && matches!(
+                                grant.outbound,
+                                StreamSendAdmission::ProbeDue | StreamSendAdmission::RetryDue
+                            )
+                    })
+        }) else {
+            return;
+        };
+        let id = path.latest_connection_id.expect("selected exact binding");
+        let grant = self
+            .connection_epochs
+            .stream_grants
+            .get_mut(&id)
+            .expect("selected grant");
+        if let Ok(StreamPathProbeDispatch::Pinned(request)) =
+            send_stream_path_probe(swarm, forwarder, peer, grant.mtu.get(), path)
+        {
+            grant.outbound = if grant.outbound == StreamSendAdmission::ProbeDue {
+                StreamSendAdmission::FirstProbe(request)
+            } else {
+                StreamSendAdmission::Unconfirmed
+            };
+            self.packet_in_flight.record_probe(
+                peer,
+                PacketInFlightId::PinnedPacketStream(request),
+                path,
+                PacketStreamUse::AdmissionReadiness,
+            );
+            self.metrics.record_outbound_path_probe_sent();
+        }
+    }
+
     fn admitted_transport(
         &self,
         swarm: &Swarm<Behaviour>,
@@ -15025,6 +15090,7 @@ enum PacketStreamUse {
     #[cfg(test)]
     PathHealth,
     BindingReadiness,
+    AdmissionReadiness,
     FailureRecheck,
 }
 
@@ -15035,6 +15101,7 @@ impl PacketStreamUse {
             #[cfg(test)]
             Self::PathHealth => "path_health",
             Self::BindingReadiness => "binding_readiness",
+            Self::AdmissionReadiness => "admission_readiness",
             Self::FailureRecheck => "failure_recheck",
         }
     }
@@ -16222,8 +16289,19 @@ struct ConnectionEpochs {
 struct NativeStreamGrant {
     peer: Libp2pPeerId,
     mtu: StreamMtu,
+    outbound: StreamSendAdmission,
     remote_ready: bool,
     packet_health: DirectStreamHealth,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StreamSendAdmission {
+    Unconfirmed,
+    AwaitingFlush(request_response::InboundRequestId),
+    ProbeDue,
+    FirstProbe(pinned_packet_stream::RequestId),
+    RetryDue,
+    Accepted,
 }
 
 #[derive(Debug, Default)]
@@ -16403,6 +16481,7 @@ impl ConnectionEpochs {
         connection: ConnectionId,
         local_mtu: u16,
         remote_mtu: u16,
+        outbound: StreamSendAdmission,
     ) -> bool {
         if self.is_usable(connection)
             && self.established.contains_key(&connection)
@@ -16414,6 +16493,9 @@ impl ConnectionEpochs {
                         && grant.peer == peer
                     {
                         grant.mtu = mtu;
+                        if grant.outbound != StreamSendAdmission::Accepted {
+                            grant.outbound = outbound;
+                        }
                         return false;
                     }
                     self.stream_grants.insert(
@@ -16421,6 +16503,7 @@ impl ConnectionEpochs {
                         NativeStreamGrant {
                             peer,
                             mtu,
+                            outbound,
                             remote_ready: false,
                             packet_health: DirectStreamHealth::default(),
                         },
@@ -16445,6 +16528,17 @@ impl ConnectionEpochs {
             && self.stream_grants.get(&connection).is_some_and(|grant| {
                 grant.peer == peer && grant.remote_ready && !grant.packet_health.is_rechecking()
             })
+    }
+
+    fn outbound_stream_grant(
+        &self,
+        peer: Libp2pPeerId,
+        connection: ConnectionId,
+    ) -> Option<StreamMtu> {
+        let grant = self.stream_grants.get(&connection)?;
+        (grant.remote_ready || grant.outbound == StreamSendAdmission::Accepted)
+            .then(|| self.stream_grant(peer, connection))
+            .flatten()
     }
 
     fn stream_rechecking(&self, connection: ConnectionId) -> bool {
@@ -18209,12 +18303,24 @@ async fn handle_control_event(
         request_response::Event::Message {
             peer,
             connection_id,
-            message: Message::Request {
-                request, channel, ..
-            },
+            message:
+                Message::Request {
+                    request,
+                    channel,
+                    request_id,
+                },
             ..
         } => {
-            handle_control_request(swarm, context, peer, connection_id, request, channel).await?;
+            handle_control_request(
+                swarm,
+                context,
+                peer,
+                connection_id,
+                request_id,
+                request,
+                channel,
+            )
+            .await?;
         }
         request_response::Event::Message {
             peer,
@@ -18301,7 +18407,14 @@ async fn handle_control_event(
                 )
             };
             if capability_accepted && let Some(remote_mtu) = remote_stream_mtu {
-                admit_stream_connection(swarm, context, peer, connection_id, remote_mtu);
+                admit_stream_connection(
+                    swarm,
+                    context,
+                    peer,
+                    connection_id,
+                    remote_mtu,
+                    StreamSendAdmission::Accepted,
+                );
                 close_redundant_direct_connections(
                     swarm,
                     context.forwarder,
@@ -18483,7 +18596,22 @@ async fn handle_control_event(
             context.metrics.record_control_failure();
             eprintln!("control request from {peer} failed: {error}");
         }
-        request_response::Event::ResponseSent { .. } => {}
+        request_response::Event::ResponseSent {
+            peer,
+            connection_id,
+            request_id,
+        } => {
+            if let Some(grant) = context
+                .connection_epochs
+                .stream_grants
+                .get_mut(&connection_id)
+                && grant.peer == peer
+                && grant.outbound == StreamSendAdmission::AwaitingFlush(request_id)
+            {
+                // A flushed reply enables a demand probe, not an application packet.
+                grant.outbound = StreamSendAdmission::ProbeDue;
+            }
+        }
     }
 
     context.membership_record_syncs.drive_capabilities(
@@ -18631,6 +18759,26 @@ fn handle_pinned_packet_stream_event(
             let in_flight = context
                 .packet_in_flight
                 .complete(PacketInFlightId::PinnedPacketStream(request_id));
+            if let PacketResponse::Rejected(reason) = response
+                && in_flight
+                    .is_some_and(|request| request.purpose == PacketStreamUse::AdmissionReadiness)
+            {
+                if reason == PacketRejectionReason::UnauthorizedPeer
+                    && let Some(grant) = context
+                        .connection_epochs
+                        .stream_grants
+                        .get_mut(&connection_id)
+                    && grant.peer == peer
+                    && grant.outbound == StreamSendAdmission::FirstProbe(request_id)
+                {
+                    // The remote control and packet streams can complete out of order.
+                    // The queue may send one more probe, only while its packet is fresh.
+                    grant.outbound = StreamSendAdmission::RetryDue;
+                }
+                context.metrics.record_outbound_failure();
+                audit_packet_response_rejection(peer, reason);
+                return Ok(());
+            }
             if let Some(request) = in_flight
                 && request.purpose == PacketStreamUse::FailureRecheck
                 && matches!(response, PacketResponse::Rejected(_))
@@ -18689,7 +18837,10 @@ fn handle_pinned_packet_stream_event(
                 health.defer_recheck(request_id);
             }
             if let Some(request) = in_flight
-                && request.purpose != PacketStreamUse::BindingReadiness
+                && !matches!(
+                    request.purpose,
+                    PacketStreamUse::BindingReadiness | PacketStreamUse::AdmissionReadiness
+                )
                 && !error.is_capacity_exhausted()
             {
                 let exact_binding =
@@ -18843,6 +18994,7 @@ fn admit_stream_connection(
     peer: Libp2pPeerId,
     binding: ConnectionId,
     remote_mtu: u16,
+    outbound: StreamSendAdmission,
 ) {
     let Some(endpoint) = context.active_connections.get(&(peer, binding)) else {
         return;
@@ -18853,6 +19005,7 @@ fn admit_stream_connection(
         binding,
         context.local_capabilities.effective_mtu,
         remote_mtu,
+        outbound,
     ) {
         return;
     }
@@ -19609,6 +19762,7 @@ async fn handle_control_request(
     context: &mut SwarmEventContext<'_>,
     peer: Libp2pPeerId,
     connection_id: ConnectionId,
+    request_id: request_response::InboundRequestId,
     request: ControlRequest,
     channel: request_response::ResponseChannel<ControlResponse>,
 ) -> Result<(), RunnerError> {
@@ -19746,7 +19900,14 @@ async fn handle_control_request(
             };
             send_control_response_nonfatal(swarm, context.metrics, peer, channel, response);
             if let Some(mtu) = admitted_mtu {
-                admit_stream_connection(swarm, context, peer, connection_id, mtu);
+                admit_stream_connection(
+                    swarm,
+                    context,
+                    peer,
+                    connection_id,
+                    mtu,
+                    StreamSendAdmission::AwaitingFlush(request_id),
+                );
             }
             if let Some(reason) = rejected_probe {
                 quarantine_rejected_control_probe(swarm, context, peer, connection_id, reason);
@@ -30645,7 +30806,7 @@ mod tests {
         assert!(replayed.is_empty(), "replayed overdue work: {replayed:?}");
     }
 
-    fn ipv4_packet(source: Ipv4Addr, destination: Ipv4Addr) -> Vec<u8> {
+    pub(super) fn ipv4_packet(source: Ipv4Addr, destination: Ipv4Addr) -> Vec<u8> {
         let mut packet = vec![0; 20];
         packet[0] = 0x45;
         packet[12..16].copy_from_slice(&source.octets());
@@ -30669,7 +30830,7 @@ mod tests {
         packet
     }
 
-    fn queue_drain_context<'a>(
+    pub(super) fn queue_drain_context<'a>(
         paths: &'a mut PathSet,
         peer_capabilities: &'a PeerCapabilities,
         packet_in_flight: &'a mut PacketInFlight,
@@ -52015,7 +52176,7 @@ mod tests {
         );
 
         assert!(context.connection_epochs.record_established(connection));
-        drain_outbound_queue(&mut node.swarm, &forwarder, &mut queues, &mut context).await;
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
 
         let snapshot = metrics.snapshot(queues.total_stats());
         assert_eq!(snapshot.outbound_sent_packets, 0);
@@ -52031,13 +52192,57 @@ mod tests {
                 ..
             }
         ));
-        drain_outbound_queue(&mut node.swarm, &forwarder, &mut queues, &mut context).await;
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
 
         let snapshot = metrics.snapshot(queues.total_stats());
         assert_eq!(snapshot.outbound_sent_packets, 0);
         assert_eq!(snapshot.outbound_dropped_packets, 0);
         assert_eq!(snapshot.outbound_queue_blocked_no_supported_path_events, 2);
         assert_eq!(snapshot.queue.queued_packets, 1);
+
+        let epochs = &mut context.connection_epochs;
+        epochs.record_stream_grant(
+            &forwarder,
+            remote,
+            connection,
+            1280,
+            1280,
+            StreamSendAdmission::Unconfirmed,
+        );
+        let sibling = ConnectionId::new_unchecked(2);
+        epochs.record_established(sibling);
+        epochs.record_stream_grant(
+            &forwarder,
+            remote,
+            sibling,
+            1280,
+            1280,
+            StreamSendAdmission::Accepted,
+        );
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
+        let snapshot = metrics.snapshot(queues.total_stats());
+        assert_eq!(
+            snapshot.outbound_sent_packets, 0,
+            "a sibling cannot authorize this binding"
+        );
+        assert_eq!(snapshot.queue.queued_packets, 1);
+
+        context.connection_epochs.record_stream_grant(
+            &forwarder,
+            remote,
+            connection,
+            1280,
+            1280,
+            StreamSendAdmission::Accepted,
+        );
+        assert!(
+            !context.connection_epochs.stream_ready(remote, connection),
+            "control admission is not packet proof"
+        );
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
+        let snapshot = metrics.snapshot(queues.total_stats());
+        assert_eq!(snapshot.outbound_sent_packets, 1);
+        assert_eq!(snapshot.queue.queued_packets, 0);
     }
 
     fn grant_test_stream(
@@ -52049,7 +52254,14 @@ mod tests {
     ) {
         assert!(epochs.record_established(connection));
         let local_mtu = u16::try_from(forwarder.mtu()).expect("test interface MTU");
-        epochs.record_stream_grant(forwarder, peer, connection, local_mtu, remote_mtu);
+        epochs.record_stream_grant(
+            forwarder,
+            peer,
+            connection,
+            local_mtu,
+            remote_mtu,
+            StreamSendAdmission::Accepted,
+        );
         assert!(epochs.stream_grant(peer, connection).is_some());
     }
 
@@ -52161,7 +52373,7 @@ mod tests {
             connection,
             STREAM_MTU,
         );
-        drain_outbound_queue(&mut node.swarm, &forwarder, &mut queues, &mut context).await;
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
 
         let snapshot = metrics.snapshot(queues.total_stats());
         assert_eq!(snapshot.outbound_sent_packets, 0);
@@ -52286,7 +52498,7 @@ mod tests {
             connection,
             1280,
         );
-        drain_outbound_queue(&mut node.swarm, &forwarder, &mut queues, &mut context).await;
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
 
         let snapshot = metrics.snapshot(queues.total_stats());
         assert_eq!(snapshot.outbound_sent_packets, 0);
@@ -52410,7 +52622,7 @@ mod tests {
             connection,
             1280,
         );
-        drain_outbound_queue(&mut node.swarm, &forwarder, &mut queues, &mut context).await;
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
 
         let snapshot = metrics.snapshot(queues.total_stats());
         assert_eq!(snapshot.outbound_sent_packets, 1);
@@ -52429,7 +52641,7 @@ mod tests {
                 .checked_sub(PACKET_STREAM_IN_FLIGHT_TIMEOUT + Duration::from_secs(1))
                 .expect("test instant can move backward");
         }
-        drain_outbound_queue(&mut node.swarm, &forwarder, &mut queues, &mut context).await;
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
 
         let snapshot = metrics.snapshot(queues.total_stats());
         assert_eq!(snapshot.outbound_sent_packets, 2);
@@ -52508,7 +52720,7 @@ mod tests {
             connection,
             1280,
         );
-        drain_outbound_queue(&mut node.swarm, &forwarder, &mut queues, &mut context).await;
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
 
         let snapshot = metrics.snapshot(queues.total_stats());
         assert_eq!(snapshot.outbound_sent_packets, 1);
@@ -52591,7 +52803,7 @@ mod tests {
             connection,
             1280,
         );
-        drain_outbound_queue(&mut node.swarm, &forwarder, &mut queues, &mut context).await;
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
 
         let snapshot = metrics.snapshot(queues.total_stats());
         assert_eq!(snapshot.outbound_sent_packets, 1);
@@ -52727,7 +52939,7 @@ mod tests {
             connection,
             1280,
         );
-        drain_outbound_queue(&mut node.swarm, &forwarder, &mut queues, &mut context).await;
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
 
         let snapshot = metrics.snapshot(queues.total_stats());
         assert_eq!(snapshot.outbound_sent_packets, 3);
@@ -52824,7 +53036,7 @@ mod tests {
             connection,
             1280,
         );
-        drain_outbound_queue(&mut node.swarm, &forwarder, &mut queues, &mut context).await;
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
 
         let snapshot = metrics.snapshot(queues.total_stats());
         assert_eq!(
@@ -52911,7 +53123,7 @@ mod tests {
             connection,
             1280,
         );
-        drain_outbound_queue(&mut node.swarm, &forwarder, &mut queues, &mut context).await;
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
 
         let snapshot = metrics.snapshot(queues.total_stats());
         assert_eq!(snapshot.outbound_sent_packets, 2);
@@ -53009,7 +53221,7 @@ mod tests {
             &metrics,
         );
 
-        drain_outbound_queue(&mut node.swarm, &forwarder, &mut queues, &mut context).await;
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
 
         let snapshot = metrics.snapshot(queues.total_stats());
         assert_eq!(snapshot.outbound_sent_packets, 0);
@@ -53146,7 +53358,7 @@ mod tests {
         );
         context.packet_plane = Some(&sender_packet_plane);
 
-        drain_outbound_queue(&mut node.swarm, &forwarder, &mut queues, &mut context).await;
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
         let inbound = timeout(
             TokioDuration::from_secs(1),
             receiver_packet_plane.recv_frame_from_peer(local_overlay),
@@ -53184,7 +53396,7 @@ mod tests {
             &metrics,
         );
         context.packet_plane = Some(&sender_packet_plane);
-        drain_outbound_queue(&mut node.swarm, &forwarder, &mut queues, &mut context).await;
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
         let snapshot = metrics.snapshot(queues.total_stats());
         assert_eq!(snapshot.outbound_sent_packets, 1);
         assert_eq!(snapshot.outbound_drop_no_transport_peer_packets, 1);
@@ -53302,7 +53514,7 @@ mod tests {
         );
         context.packet_plane_quic = Some(&sender_packet_plane);
 
-        drain_outbound_queue(&mut node.swarm, &forwarder, &mut queues, &mut context).await;
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
         let inbound = timeout(
             TokioDuration::from_secs(1),
             receiver_packet_plane.recv_frame_from_peer(local_overlay),
@@ -53450,7 +53662,7 @@ mod tests {
         context.packet_plane = Some(&sender_udp);
         context.packet_plane_quic = Some(&sender_quic);
 
-        drain_outbound_queue(&mut node.swarm, &forwarder, &mut queues, &mut context).await;
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
         let inbound = timeout(
             TokioDuration::from_secs(1),
             receiver_udp.recv_frame_from_peer(local_overlay),
@@ -53567,7 +53779,7 @@ mod tests {
             connection,
             1280,
         );
-        drain_outbound_queue(&mut node.swarm, &forwarder, &mut queues, &mut context).await;
+        drain_outbound_queue(&mut node.swarm, &mut forwarder, &mut queues, &mut context).await;
 
         let snapshot = metrics.snapshot(queues.total_stats());
         assert_eq!(snapshot.outbound_sent_packets, 1);
@@ -53783,7 +53995,7 @@ mod tests {
             context.packet_plane = Some(&sender_packet_plane);
             drain_outbound_queue_with_probes(
                 &mut node.swarm,
-                &forwarder,
+                &mut forwarder,
                 &mut queues,
                 &mut context,
                 Some(&mut path_probe_tracker),
@@ -58141,6 +58353,7 @@ mod tests {
                     expected_connection,
                     1280,
                     1280,
+                    StreamSendAdmission::Accepted,
                 );
                 send_dequeued_pinned_stream(
                     &mut node.swarm,
