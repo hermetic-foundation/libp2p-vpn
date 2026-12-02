@@ -104,9 +104,11 @@ pub(super) fn next_deadline(input: &Inputs<'_>, last_drive: Option<Instant>) -> 
         arm(started + KADEMLIA_MAINTENANCE_QUERY_TIMEOUT);
     }
     let auto_relay = input.auto_relay;
-    if (input.node.discovery.kademlia || input.node.discovery.autonat)
-        && auto_relay.policy.max_candidates > 0
-        && auto_relay.policy.max_reservations > 0
+    if input
+        .maintenance
+        .incoming
+        .source(input.node, auto_relay)
+        .is_some()
         && !incoming_recovery::has_usable_path(
             input.node,
             auto_relay,
@@ -197,7 +199,7 @@ mod tests {
         let now = start + Duration::from_millis(1);
         let mut maintenance = KademliaMaintenance::new(start);
         let readiness = RelayReadiness::default();
-        let epochs = ConnectionEpochs::default();
+        let mut epochs = ConnectionEpochs::default();
         let connections = HashMap::new();
         let backoff = PublicDiscoveryBackoff::default();
         incoming_recovery::drive(
@@ -206,7 +208,7 @@ mod tests {
                 state: &mut relay,
                 maintenance: &mut maintenance,
                 readiness: &readiness,
-                epochs: &epochs,
+                epochs: &mut epochs,
                 connections: &connections,
                 backoff: &backoff,
                 holdoff_until: None,
