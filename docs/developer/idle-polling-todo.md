@@ -1,8 +1,8 @@
 # Idle polling to-do log
 
 Replace periodic checks with events where possible. Keep deadlines that belong
-to a pending operation or an expiring lease. The items below are open; publishing
-the design does not implement it or establish battery savings.
+to a pending operation or an expiring lease. Checked items record implementation
+and functional checks, not measured battery savings.
 
 ## Agreed work
 
@@ -20,28 +20,28 @@ the design does not implement it or establish battery savings.
 Follow the [member recovery diagram](protocol/recovery-discovery-budget.md#when-to-search)
 and [budget rules](protocol/recovery-discovery-budget.md#what-counts).
 
-- [ ] Share one eligible LAN query per round; consider all eligible replies.
+- [x] Share one eligible LAN query per round; consider all eligible replies.
   A failed public dial does not repeat the broadcast. A genuine new round starts on LAN again.
-- [ ] Disable periodic outbound mDNS queries between rounds. Verify an idle
+- [x] Disable periodic outbound mDNS queries between rounds. Verify an idle
   listener still answers a query initiated by another member.
-- [ ] Remove fixed host counts for LAN and credible direct paths. Keep the full
+- [x] Remove fixed host counts for LAN and credible direct paths. Keep the full
   eligible built-in list available without requiring a sweep after success.
-- [ ] Use the proposed ten distinct relay peer IDs per search, not ten concurrent
+- [x] Use the proposed ten distinct relay peer IDs per search, not ten concurrent
   connections. Charge unsuccessful relay assessments, not directory-only referrals.
-- [ ] Retain bounded concurrency, the tunable 75-second search window and
+- [x] Retain bounded concurrency, the tunable 75-second search window and
   eight-second targeted lookup slot. A referral or brief connection does not refill the round.
-- [ ] Verify a fifth LAN or direct candidate can succeed, an eleventh relay is not
+- [x] Verify a fifth LAN or direct candidate can succeed, an eleventh relay is not
   tried, and an exhausted idle member waits without dialing.
 
 ### 3. Trigger public discovery only for needed work
 
 Follow the [public discovery diagram](protocol/recovery-discovery-budget.md#public-discovery).
 
-- [ ] Start with a concrete lookup or publication. Reuse a working contact.
+- [x] Start with a concrete lookup or publication. Reuse a working contact.
   If a needed contact fails, switch on the OS default physical network and refresh contacts then.
-- [ ] Stop on completion, cancellation or exhaustion. No idle sweep, cooldown-only
+- [x] Stop on completion, cancellation or exhaustion. No idle sweep, cooldown-only
   retry, or new search just because a referral arrived.
-- [ ] Verify idle time alone starts no public lookup; failing a directory contact
+- [x] Verify idle time alone starts no public lookup; failing a directory contact
   during a needed lookup recovers within that search. Keep required relay renewal independent.
 
 ### 4. Remove the idle pair-by-code poll
@@ -99,13 +99,13 @@ and negotiation retries off the shared probe tick without dropping either job.
 
 ### 8. Remove the ten-second redial poll
 
-- [ ] Remove the [shared runner's](../../src/runtime/runner.rs) recurring redial
+- [x] Remove the [shared runner's](../../src/runtime/runner.rs) recurring redial
   tick. Do not replace it with a ten-second timer per member.
-- [ ] On loss of the last usable path, start or join one bounded repair round.
+- [x] On loss of the last usable path, start or join one bounded repair round.
   After idle exhaustion, wait for fresh demand or a material route change.
-- [ ] Drive handoff and membership delivery from their own events. Preserve
+- [x] Drive handoff and membership delivery from their own events. Preserve
   one-shot deadlines for pending retries and incoming relay reservation renewal or loss.
-- [ ] Verify that advancing an idle clock causes no redial scan or member dial.
+- [x] Verify that advancing an idle clock causes no redial scan or member dial.
   Then test last-path loss, inbound reachability after relay expiry, and a timely preferred-path return.
 
 ### 9. Run AutoNAT probes when incoming reachability depends on the result
