@@ -184,6 +184,65 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn direct_public_ingress_has_no_redial_deadline_until_lost() {
+        let (config, mut node) = super::super::tests::autonat_query_test_node(
+            PUBLIC_IPFS_KADEMLIA_PROTOCOL,
+            Duration::from_secs(600),
+            2,
+        );
+        let forwarder = Forwarder::from_config(&config).unwrap();
+        let mut relay = AutoRelayState::default();
+        relay.record_reachability(AutoNatReachability::Public);
+        let start = Instant::now();
+        let now = start + Duration::from_millis(1);
+        let mut maintenance = KademliaMaintenance::new(start);
+        let readiness = RelayReadiness::default();
+        let epochs = ConnectionEpochs::default();
+        let connections = HashMap::new();
+        let backoff = PublicDiscoveryBackoff::default();
+        incoming_recovery::drive(
+            &mut node,
+            incoming_recovery::RecoveryContext {
+                state: &mut relay,
+                maintenance: &mut maintenance,
+                readiness: &readiness,
+                epochs: &epochs,
+                connections: &connections,
+                backoff: &backoff,
+                holdoff_until: None,
+                metrics: &RuntimeMetrics::default(),
+            },
+            now,
+        );
+        let deadline = |relay: &AutoRelayState| {
+            next_deadline(
+                &Inputs {
+                    node: &node,
+                    forwarder: &forwarder,
+                    discovered: &DiscoveredPeerAddresses::default(),
+                    maintenance: &maintenance,
+                    auto_relay: relay,
+                    readiness: &readiness,
+                    configured_retries: &ConfiguredRelayReservationRetries::default(),
+                    epochs: &epochs,
+                    connections: &connections,
+                    backoff: &backoff,
+                    holdoff: None,
+                    syncs: &MembershipRecordSyncs::default(),
+                    snapshots: &PeerCapabilities::default(),
+                    local: &ControlCapabilities::local("lab", None, 1280),
+                    queues: &PeerQueues::new(4, 4096),
+                    in_flight: &PacketInFlight::new(4),
+                },
+                Some(start),
+            )
+        };
+        assert_eq!(deadline(&relay), None);
+        relay.record_reachability(AutoNatReachability::Private);
+        assert_eq!(deadline(&relay), Some(now));
+    }
+
+    #[tokio::test]
     async fn exhausted_member_has_no_redial_wake_until_demand_returns() {
         let identity = NodeIdentity::generate_ed25519().unwrap();
         let peer = Libp2pPeerId::random();
