@@ -465,6 +465,19 @@ fn tun_worker_drop_releases_reader_and_metrics_with_a_full_channel() {
 
 #[tokio::test]
 async fn inbound_only_stream_keeps_payload_until_readiness_probe_is_accepted() {
+    let early = PacketResponse::Rejected(PacketRejectionReason::UnauthorizedPeer);
+    check_inbound_only_admission(&[early, PacketResponse::Accepted], true).await;
+    check_inbound_only_admission(&[early, early], false).await;
+    check_inbound_only_admission(
+        &[PacketResponse::Rejected(
+            PacketRejectionReason::MalformedPacket,
+        )],
+        false,
+    )
+    .await;
+}
+
+async fn check_inbound_only_admission(replies: &[PacketResponse], delivered: bool) {
     use super::tests::{ipv4_packet, queue_drain_context};
     use crate::route::builtin_ipv4;
     async fn drain(f: &mut EventFixture, queues: &mut PeerQueues) {
@@ -530,7 +543,7 @@ async fn inbound_only_stream_keeps_payload_until_readiness_probe_is_accepted() {
             },
         ))
     };
-    for attempt in 1..=2 {
+    for (index, response) in replies.iter().enumerate() {
         let request = f
             .node
             .swarm
@@ -542,22 +555,15 @@ async fn inbound_only_stream_keeps_payload_until_readiness_probe_is_accepted() {
         let stats = f.metrics.snapshot(queues.total_stats());
         assert_eq!(stats.outbound_sent_packets, 0);
         assert_eq!(stats.queue.queued_packets, 1);
-        assert_eq!(stats.outbound_path_probes_sent, attempt);
-        f.dispatch(reply(
-            request,
-            if attempt == 1 {
-                PacketResponse::Rejected(PacketRejectionReason::UnauthorizedPeer)
-            } else {
-                PacketResponse::Accepted
-            },
-        ))
-        .await;
+        assert_eq!(stats.outbound_path_probes_sent, index as u64 + 1);
+        f.dispatch(reply(request, *response)).await;
     }
     drain(&mut f, &mut queues).await;
     let stats = f.metrics.snapshot(queues.total_stats());
-    assert_eq!(stats.outbound_sent_packets, 1);
+    assert_eq!(stats.outbound_sent_packets, u64::from(delivered));
     assert_eq!(stats.outbound_dropped_packets, 0);
-    assert_eq!(stats.queue.queued_packets, 0);
+    assert_eq!(stats.queue.queued_packets, usize::from(!delivered));
+    assert_eq!(stats.outbound_path_probes_sent, replies.len() as u64);
 }
 
 #[tokio::test]
