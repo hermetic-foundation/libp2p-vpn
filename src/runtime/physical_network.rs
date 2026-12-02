@@ -153,6 +153,22 @@ pub(crate) struct DiscoveryPolicy {
     closed: bool,
     dirty: bool,
     presence: Option<(bool, bool)>,
+    applied_scope: Option<(u64, bool)>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) enum ScopeChange {
+    Initial,
+    Unchanged,
+    Replaced,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct AppliedDiscoveryPolicy {
+    pub generation: u64,
+    pub sources: usize,
+    pub closed: bool,
+    pub change: ScopeChange,
 }
 
 impl DiscoveryPolicy {
@@ -162,6 +178,7 @@ impl DiscoveryPolicy {
             closed: false,
             dirty: true,
             presence: None,
+            applied_scope: None,
         }
     }
 
@@ -179,7 +196,7 @@ impl DiscoveryPolicy {
     pub(crate) fn reconcile(
         &mut self,
         swarm: &mut libp2p::Swarm<super::p2p::Behaviour>,
-    ) -> Option<(u64, usize, bool)> {
+    ) -> Option<AppliedDiscoveryPolicy> {
         let presence = (
             swarm.behaviour().mdns.is_enabled(),
             swarm.behaviour().pairing_mdns.is_enabled(),
@@ -192,14 +209,28 @@ impl DiscoveryPolicy {
         .flatten()
         .any(|mdns| !mdns.has_interface_filter());
         let admission = self.admission(presence)?;
-        let count = admission.allowed.len();
+        let scope = (admission.generation, self.closed);
+        let change = match self.applied_scope.replace(scope) {
+            None => ScopeChange::Initial,
+            Some(old) if old == scope => ScopeChange::Unchanged,
+            Some(_) => ScopeChange::Replaced,
+        };
         if let Some(mdns) = swarm.behaviour_mut().mdns.as_mut() {
+            // New socket tasks must not send the old pass before recovery requests its replacement.
+            if change == ScopeChange::Replaced {
+                mdns.cancel_query();
+            }
             admission.apply(mdns);
         }
         if let Some(mdns) = swarm.behaviour_mut().pairing_mdns.as_mut() {
             admission.apply(mdns);
         }
-        Some((admission.generation, count, self.closed))
+        Some(AppliedDiscoveryPolicy {
+            generation: admission.generation,
+            sources: admission.allowed.len(),
+            closed: self.closed,
+            change,
+        })
     }
 
     pub(crate) fn reconcile_bootstrap(&mut self, mdns: &mut libp2p::mdns::tokio::Behaviour) {
@@ -354,7 +385,15 @@ mod tests {
         let publisher = PhysicalNetworkPublisher::default();
         let mut policy = DiscoveryPolicy::new(publisher.subscribe());
         let mut node = node();
-        assert_eq!(policy.reconcile(&mut node.swarm), Some((0, 0, false)));
+        assert_eq!(
+            policy.reconcile(&mut node.swarm),
+            Some(AppliedDiscoveryPolicy {
+                generation: 0,
+                sources: 0,
+                closed: false,
+                change: ScopeChange::Initial,
+            })
+        );
         assert_eq!(
             node.swarm
                 .behaviour()
@@ -423,7 +462,15 @@ mod tests {
         let mut node = node();
         policy.reconcile(&mut node.swarm);
         drop(publisher);
-        assert_eq!(policy.reconcile(&mut node.swarm), Some((1, 0, true)));
+        assert_eq!(
+            policy.reconcile(&mut node.swarm),
+            Some(AppliedDiscoveryPolicy {
+                generation: 1,
+                sources: 0,
+                closed: true,
+                change: ScopeChange::Replaced,
+            })
+        );
         assert!(!policy.is_open());
         assert!(policy.reconcile(&mut node.swarm).is_none());
         assert_eq!(

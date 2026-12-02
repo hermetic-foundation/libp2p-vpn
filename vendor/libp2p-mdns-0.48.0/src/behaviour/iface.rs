@@ -199,10 +199,11 @@ where
             return;
         };
         self.task_state.query_waker.register(cx.waker());
+        let source = (self.addr, self.task_state.identity);
         let mut request = latch.lock().unwrap_or_else(|error| error.into_inner());
         let Some(request) = request
             .as_mut()
-            .filter(|request| Instant::now() < request.until && !request.sent.contains(&self.addr))
+            .filter(|request| Instant::now() < request.until && !request.sent.contains(&source))
         else {
             return;
         };
@@ -213,7 +214,7 @@ where
             .send_socket
             .poll_write(cx, &request.packet, self.multicast_addr);
         if let Poll::Ready(result) = result {
-            request.sent.insert(self.addr);
+            request.sent.insert(source);
             if let Err(error) = result {
                 tracing::error!(address=%self.addr, %error, "error sending requested mDNS query");
             }
@@ -695,6 +696,8 @@ mod tests {
 
     #[derive(Debug)]
     struct RecordingBinding {
+        identity: [u64; 3],
+        index: NonZeroU32,
         current: AtomicBool,
         calls: AtomicUsize,
         revoke_after: usize,
@@ -703,6 +706,8 @@ mod tests {
     impl RecordingBinding {
         fn new(revoke_after: usize) -> Arc<Self> {
             Arc::new(Self {
+                identity: [1, 2, 3],
+                index: NonZeroU32::new(7).unwrap(),
                 current: AtomicBool::new(true),
                 calls: AtomicUsize::new(0),
                 revoke_after,
@@ -712,10 +717,10 @@ mod tests {
 
     impl InterfaceSocketBinding for RecordingBinding {
         fn identity(&self) -> [u64; 3] {
-            [1, 2, 3]
+            self.identity
         }
         fn interface_index(&self) -> NonZeroU32 {
-            NonZeroU32::new(7).unwrap()
+            self.index
         }
         fn is_current(&self) -> bool {
             self.current.load(Ordering::Acquire)
@@ -812,14 +817,14 @@ mod tests {
     }
 
     struct ObservedSocket {
-        _socket: UdpSocket,
+        socket: UdpSocket,
         polls: Arc<AtomicUsize>,
     }
 
     impl AsyncSocket for ObservedSocket {
         fn from_std(socket: UdpSocket) -> io::Result<Self> {
             Ok(Self {
-                _socket: socket,
+                socket,
                 polls: Arc::new(AtomicUsize::new(0)),
             })
         }
@@ -834,11 +839,11 @@ mod tests {
         fn poll_write(
             &mut self,
             _: &mut Context<'_>,
-            _: &[u8],
-            _: SocketAddr,
+            packet: &[u8],
+            to: SocketAddr,
         ) -> Poll<io::Result<()>> {
             self.polls.fetch_add(1, Ordering::Relaxed);
-            Poll::Pending
+            Poll::Ready(self.socket.send_to(packet, to).map(|_| ()))
         }
     }
 
@@ -931,6 +936,46 @@ mod tests {
         assert!(Pin::new(&mut future).poll(&mut cx).is_ready());
         assert_eq!(future.recv_socket.polls.load(Ordering::Relaxed), 0);
         assert_eq!(future.send_socket.polls.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(feature = "tokio")]
+    #[::tokio::test]
+    async fn same_ip_replacement_sends_pending_query_once_per_binding() {
+        let mut behaviour =
+            crate::behaviour::tokio::Behaviour::new_on_demand(Config::default(), PeerId::random())
+                .unwrap();
+        let wire = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        wire.set_nonblocking(true).unwrap();
+        let mut packet = [0; 4096];
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        behaviour.request_query_until(Instant::now() + Duration::from_secs(15));
+        for (generation, index) in [(1, 7), (2, 7), (2, 8)] {
+            let mut binding = RecordingBinding::new(0);
+            let owner = Arc::get_mut(&mut binding).unwrap();
+            owner.identity[1] = generation;
+            owner.index = NonZeroU32::new(index).unwrap();
+            let mut task = observed_future(binding.clone());
+            task.multicast_addr = wire.local_addr().unwrap();
+            task.queries = Queries::new(&behaviour.config, behaviour.on_demand_queries.clone());
+            task.poll_requested_query(&mut cx);
+            let (len, from) = wire
+                .recv_from(&mut packet)
+                .expect("new binding needs the query");
+            assert!(matches!(
+                MdnsPacket::new_from_bytes(&packet[..len], from),
+                Ok(Some(MdnsPacket::Query(_)))
+            ));
+            task.poll_requested_query(&mut cx);
+            let mut replacement = observed_future(binding);
+            replacement.multicast_addr = wire.local_addr().unwrap();
+            replacement.queries =
+                Queries::new(&behaviour.config, behaviour.on_demand_queries.clone());
+            replacement.poll_requested_query(&mut cx);
+            assert_eq!(
+                wire.recv_from(&mut packet).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+        }
     }
 
     #[cfg(feature = "tokio")]

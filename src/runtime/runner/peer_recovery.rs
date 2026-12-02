@@ -237,6 +237,19 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
+    pub(super) fn lan_scope_changed(&mut self, now: Instant) {
+        if !self.searching_at(now) {
+            self.path_changed(now);
+            return;
+        }
+        if let Self::Searching(round) = self {
+            round.lan_query = None;
+            round
+                .attempted
+                .retain(|(class, _, _)| !matches!(class, RouteClass::Lan));
+        }
+    }
+
     pub(super) fn stand_down(&mut self) {
         if !matches!(self, Self::Waiting { .. }) {
             *self = Self::Waiting {
@@ -635,6 +648,121 @@ mod tests {
             queries.reconcile(changed, grace, [&mut peer].into_iter()),
             LanQueryAction::RequestUntil(changed + grace)
         );
+    }
+
+    #[tokio::test]
+    async fn os_lan_reentry_after_grace_queries_once_for_active_searches() {
+        use super::super::{
+            DiscoveredPeerAddresses, Forwarder, PEER_RECOVERY_LAN_FIRST_GRACE,
+            tests::{config_with_peer, membership_sync_test_node},
+        };
+        use crate::{
+            identity::NodeIdentity,
+            runtime::physical_network::{
+                DiscoveryPolicy, PhysicalNetworkKind, PhysicalNetworkSnapshot,
+            },
+        };
+
+        let identity = NodeIdentity::generate_ed25519().unwrap();
+        let first = libp2p::PeerId::random();
+        let second = libp2p::PeerId::random();
+        let mut config = config_with_peer(&identity, first);
+        let mut member = config.peers[0].clone();
+        member.id = second.to_string();
+        config.peers.push(member);
+        let forwarder = Forwarder::from_config(&config).unwrap();
+        let mut node = membership_sync_test_node(identity);
+        node.swarm.behaviour_mut().mdns = Some(
+            libp2p::mdns::tokio::Behaviour::new_on_demand(Default::default(), node.local_peer_id)
+                .unwrap(),
+        )
+        .into();
+        let snapshot = |generation, name: &str, source: &str| PhysicalNetworkSnapshot {
+            generation,
+            kind: PhysicalNetworkKind::Wifi,
+            interface_name: Some(name.into()),
+            addresses: [source.parse().unwrap()].into(),
+            ..Default::default()
+        };
+        let (tx, rx) = tokio::sync::watch::channel(snapshot(1, "wlan0", "192.0.2.1"));
+        let mut policy = DiscoveryPolicy::new(rx);
+        let mut recovery = DiscoveredPeerAddresses::default();
+        let start = Instant::now();
+        let grace = PEER_RECOVERY_LAN_FIRST_GRACE;
+        recovery.add_authorized_member_rounds(&forwarder, start, None);
+        assert!(!recovery.reconcile_lan_policy(
+            Some(&mut policy),
+            &mut node.swarm,
+            &forwarder,
+            true,
+            start
+        ));
+        assert_eq!(recovery.member_lan_queries.generation, 1);
+
+        let changed = start + grace + Duration::from_secs(1);
+        recovery.reconcile_member_lan_queries(&mut node.swarm, &forwarder, changed);
+        for peer in [first, second] {
+            assert!(recovery.member_rounds[&peer].searching_at(changed));
+            assert!(!recovery.member_rounds[&peer].lan_grace_active(changed));
+        }
+        tx.send_replace(snapshot(2, "wlan1", "198.51.100.1"));
+        policy.changed().await;
+        assert!(recovery.reconcile_lan_policy(
+            Some(&mut policy),
+            &mut node.swarm,
+            &forwarder,
+            false,
+            changed
+        ));
+        assert_eq!(
+            recovery.member_lan_queries.generation, 2,
+            "both searches need one new pass"
+        );
+        for peer in [first, second] {
+            assert_eq!(
+                recovery.member_rounds[&peer].lan_grace_deadline(changed),
+                Some(changed + grace)
+            );
+            assert_eq!(
+                recovery.member_rounds[&peer].next_deadline(),
+                Some(start + SEARCH_TIME)
+            );
+        }
+        tx.send_modify(|_| {});
+        policy.changed().await;
+        assert!(!recovery.reconcile_lan_policy(
+            Some(&mut policy),
+            &mut node.swarm,
+            &forwarder,
+            false,
+            changed + grace
+        ));
+        recovery.reconcile_member_lan_queries(&mut node.swarm, &forwarder, changed + grace);
+        assert_eq!(recovery.member_lan_queries.generation, 2);
+    }
+
+    #[test]
+    fn changing_lan_only_reopens_lan_candidates_in_a_live_round() {
+        let now = Instant::now();
+        let expiry = now + Duration::from_secs(25);
+        let mut peer = PeerRecovery::start(now);
+        peer.finish(now, false);
+        peer.observe_queued_demand(now, PacketExpiry::At(expiry));
+        for (class, endpoint) in [
+            (RouteClass::Lan, "lan"),
+            (RouteClass::Direct, "wan"),
+            (RouteClass::Relay(1_u8), "relay"),
+        ] {
+            assert!(peer.record_dial(now, class, endpoint));
+        }
+        assert!(peer.record_lookup(now));
+        let changed = now + Duration::from_secs(16);
+        peer.lan_scope_changed(changed);
+        assert!(peer.can_dial(changed, RouteClass::Lan, &"lan"));
+        assert!(!peer.can_dial(changed, RouteClass::Direct, &"wan"));
+        assert!(!peer.can_dial(changed, RouteClass::Relay(1), &"relay"));
+        assert_eq!(peer.lookups_in_round(), 1);
+        assert!(!peer.searching_at(expiry + Duration::from_nanos(1)));
     }
 
     #[test]

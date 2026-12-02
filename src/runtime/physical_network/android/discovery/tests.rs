@@ -372,9 +372,13 @@ async fn native_overlay_pairing_and_profile_free_discovery_share_the_selected_la
     let discovery = AndroidDiscovery::with_networks(networks);
     let mut policy = super::super::super::DiscoveryPolicy::new(discovery);
     let mut node = super::super::super::tests::node();
-    assert_eq!(policy.reconcile(&mut node.swarm), Some((0, 0, false)));
+    let initial = policy.reconcile(&mut node.swarm).unwrap();
+    assert_eq!(
+        (initial.generation, initial.sources, initial.closed),
+        (0, 0, false)
+    );
     policy.changed().await;
-    assert_eq!(policy.reconcile(&mut node.swarm).unwrap().1, 1);
+    assert_eq!(policy.reconcile(&mut node.swarm).unwrap().sources, 1);
     let peer = *node.swarm.local_peer_id();
     node.swarm.behaviour_mut().pairing_mdns =
         Some(libp2p::mdns::tokio::Behaviour::new(libp2p::mdns::Config::default(), peer).unwrap())

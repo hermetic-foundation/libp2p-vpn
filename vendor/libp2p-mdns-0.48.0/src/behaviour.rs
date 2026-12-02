@@ -140,7 +140,7 @@ struct InterfaceTaskState {
 struct QueryRequest {
     until: Instant,
     packet: Vec<u8>,
-    sent: HashSet<IpAddr>,
+    sent: HashSet<(IpAddr, Option<BindingIdentity>)>,
 }
 
 type QueryLatch = Arc<Mutex<Option<QueryRequest>>>;
@@ -362,8 +362,8 @@ where
         })
     }
 
-    /// Request one query per eligible source. Sources installed before `until`
-    /// can send the same query, but a replacement for a source that sent it cannot.
+    /// Request one query per eligible source and socket binding before `until`.
+    /// Recreating a task for the same binding does not send another query.
     /// Does nothing for a behaviour created with [`Self::new`].
     pub fn request_query_until(&mut self, until: Instant) {
         let Some(query) = &self.on_demand_queries else {

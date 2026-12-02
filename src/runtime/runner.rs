@@ -2302,7 +2302,6 @@ where
     let mut redial_deadline = None;
     let mut endpoint_dns_updates = packet_endpoint_dns_updates();
     let mut tun_reader_open = true;
-    let mut last_lan_scope = None;
     let mut checkpoint_revocation_disconnect = None;
     let mut checkpoint_mutation_rate_limiter = GlobalRateLimiter::new(64, Instant::now());
     if checkpoint_runtime.is_some() {
@@ -2452,39 +2451,17 @@ where
                 .as_ref()
                 .is_some_and(PacketPlaneQuicRuntime::can_receive);
         let mut processed_runtime_data = false;
-        let mut lan_scope_changed = false;
-        let mut new_lan_route = false;
-        if let Some(policy) = physical_policy.as_mut() {
-            if let Some((generation, sources, closed)) = policy.reconcile(&mut node.swarm) {
-                let previous = last_lan_scope.replace((generation, closed));
-                lan_scope_changed = previous != Some((generation, closed));
-                new_lan_route = lan_scope_changed && previous.is_some() && !closed && sources > 0;
-                log_runtime_event(
-                    LogLevel::Info,
-                    "physical_network_discovery_policy",
-                    &[
-                        ("generation", &generation.to_string()),
-                        ("allowed_sources", &sources.to_string()),
-                        ("publisher_closed", &closed.to_string()),
-                    ],
-                );
-            }
-        }
-        if new_lan_route {
+        if queue_runtime
+            .discovered_peer_addresses
+            .reconcile_lan_policy(
+                physical_policy.as_mut(),
+                &mut node.swarm,
+                &forwarder,
+                authorization_changed,
+                Instant::now(),
+            )
+        {
             redial_requested = true;
-            queue_runtime
-                .discovered_peer_addresses
-                .resume_idle_rounds_on_lan(&forwarder, Instant::now());
-        }
-        if authorization_changed || lan_scope_changed {
-            queue_runtime
-                .discovered_peer_addresses
-                .reconcile_member_lan_queries(&mut node.swarm, &forwarder, Instant::now());
-        }
-        if new_lan_route {
-            queue_runtime
-                .discovered_peer_addresses
-                .probe_preferred_member_lan(&mut node.swarm, &forwarder, Instant::now());
         }
         if std::mem::take(&mut infrastructure_handoff_schedule.due) {
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -13349,14 +13326,50 @@ fn record_public_discovery_address_rejected(
 }
 
 impl DiscoveredPeerAddresses {
-    fn resume_idle_rounds_on_lan(&mut self, forwarder: &Forwarder, now: Instant) {
+    fn reconcile_lan_policy(
+        &mut self,
+        policy: Option<&mut super::physical_network::DiscoveryPolicy>,
+        swarm: &mut Swarm<Behaviour>,
+        forwarder: &Forwarder,
+        authorization_changed: bool,
+        now: Instant,
+    ) -> bool {
+        let mut scope_changed = false;
+        let mut new_route = false;
+        if let Some(update) = policy.and_then(|p| p.reconcile(swarm)) {
+            use super::physical_network::ScopeChange;
+            scope_changed = update.change != ScopeChange::Unchanged;
+            new_route =
+                update.change == ScopeChange::Replaced && !update.closed && update.sources > 0;
+            log_runtime_event(
+                LogLevel::Info,
+                "physical_network_discovery_policy",
+                &[
+                    ("generation", &update.generation.to_string()),
+                    ("allowed_sources", &update.sources.to_string()),
+                    ("publisher_closed", &update.closed.to_string()),
+                ],
+            );
+        }
+        if new_route {
+            self.resume_rounds_on_new_lan(forwarder, now);
+        }
+        if authorization_changed || scope_changed {
+            self.reconcile_member_lan_queries(swarm, forwarder, now);
+        }
+        if new_route {
+            self.probe_preferred_member_lan(swarm, forwarder, now);
+        }
+        new_route
+    }
+
+    fn resume_rounds_on_new_lan(&mut self, forwarder: &Forwarder, now: Instant) {
+        self.member_lan_queries.reset();
         for (&peer, round) in &mut self.member_rounds {
             if forwarder.is_configured_transport_peer(peer)
                 && !forwarder.data_path_maintenance_is_paused(PeerId::from_libp2p(peer))
-                && !round.has_usable_path()
-                && !round.searching_at(now)
             {
-                round.path_changed(now);
+                round.lan_scope_changed(now);
             }
         }
     }
@@ -42656,11 +42669,11 @@ mod tests {
             .finish(now, false);
         assert!(recovery.member_rounds[&peer].awaiting_demand(now));
 
-        recovery.resume_idle_rounds_on_lan(&forwarder, now);
+        recovery.resume_rounds_on_new_lan(&forwarder, now);
         assert!(recovery.member_rounds[&peer].needs_lan_query(now));
 
         let after_deadline = now + Duration::from_secs(76);
-        recovery.resume_idle_rounds_on_lan(&forwarder, after_deadline);
+        recovery.resume_rounds_on_new_lan(&forwarder, after_deadline);
         assert!(recovery.member_rounds[&peer].needs_lan_query(after_deadline));
     }
 

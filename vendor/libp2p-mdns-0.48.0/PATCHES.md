@@ -28,7 +28,7 @@
 | Address-family reconciliation | Change IPv4/IPv6 task family without discarding policy or restarting unchanged tasks |
 | Asynchronous owned preparation | Permit a platform binder to offload blocking work without blocking policy or swarm polling |
 | Bounded setup retries | Retry transient preparation/multicast setup failures with backoff; fresh ownership-policy opportunities can renew unfinished setup, not healthy tasks |
-| On-demand outbound queries | Keep receiving and answering while idle. Let the member recovery round request one query per eligible source instead of starting a periodic probe timer. |
+| On-demand outbound queries | Keep receiving and answering while idle. Each request sends once per source IP and binding identity/index, including a new link reusing the old IP. No periodic probe timer. |
 
 ## Boundaries
 
