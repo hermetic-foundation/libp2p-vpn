@@ -8,7 +8,6 @@ use std::{
     io,
     net::{IpAddr, UdpSocket},
     num::NonZeroU32,
-    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -71,15 +70,9 @@ impl mdns::InterfaceSocketBinding for Binding {
     }
 }
 
-fn ip(args: &[&str]) -> String {
-    let output = Command::new("ip").args(args).output().unwrap();
-    assert!(
-        output.status.success(),
-        "ip {args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap()
-}
+#[path = "support/mdns_namespace.rs"]
+mod mdns_namespace;
+use mdns_namespace::{ip, namespace};
 
 fn index(name: &str) -> NonZeroU32 {
     let links: Vec<serde_json::Value> =
@@ -177,38 +170,8 @@ async fn expect_links(
     }
 }
 
-fn namespace(test: &str) -> bool {
-    const OWNER: &str = "P2P_VPN_MDNS_NETWORK_POLICY_PARENT";
-    let own = std::fs::read_link("/proc/self/ns/net").unwrap();
-    if let Some(parent) = std::env::var_os(OWNER) {
-        assert_ne!(own.as_os_str(), parent, "refusing host network mutation");
-        return true;
-    }
-    let output = Command::new("timeout")
-        .args([
-            "--signal=KILL",
-            "40",
-            "unshare",
-            "--user",
-            "--map-root-user",
-            "--net",
-        ])
-        .arg(std::env::current_exe().unwrap())
-        .args(["--exact", test, "--ignored", "--nocapture"])
-        .env(OWNER, own.as_os_str())
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "namespace failed:\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    false
-}
-
 fn run(test: &str, ipv6: bool) {
-    if !namespace(test) {
+    if !namespace(test, "40") {
         return;
     }
     ip(&["link", "set", "lo", "up"]);

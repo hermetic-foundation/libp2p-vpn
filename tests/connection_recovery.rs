@@ -32,6 +32,9 @@ use tokio::{
 
 #[path = "support/cross_family_relay.rs"]
 mod cross_family_relay;
+#[cfg(target_os = "linux")]
+#[path = "support/lan_reentry.rs"]
+mod lan_reentry;
 #[path = "support/connection_recovery_lifecycle.rs"]
 mod lifecycle;
 #[cfg(target_os = "linux")]
