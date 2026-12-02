@@ -3174,10 +3174,9 @@ where
                 queue_runtime.discovered_peer_addresses.reconcile_member_rounds(
                     &forwarder,
                     Instant::now(),
-                    (!node.discovery.mdns
-                        && !node.discovery.kademlia
-                        && node.relay_peer_addresses.is_empty())
+                    (!node.discovery.mdns && !node.discovery.kademlia)
                         .then_some(node.configured_peer_addresses.as_slice()),
+                    relay_readiness.known_entrances(&node.relay_peer_addresses),
                     |peer| packet_transport_decision_with_stream(
                         &paths,
                         &peer_capabilities,
@@ -12459,6 +12458,18 @@ impl RelayReadiness {
             .collect()
     }
 
+    fn known_entrances<'a>(
+        &'a self,
+        configured: &'a [(Libp2pPeerId, Multiaddr)],
+    ) -> impl Iterator<Item = (Libp2pPeerId, &'a Multiaddr)> + Clone {
+        configured.iter().map(|(peer, addr)| (*peer, addr)).chain(
+            self.relayed_listen_addresses
+                .iter()
+                .filter(|(relay, _)| self.accepted_reservations.contains(relay))
+                .flat_map(|(relay, aliases)| aliases.iter().map(move |(_, addr)| (*relay, addr))),
+        )
+    }
+
     fn ready_relay_addresses(&self, relay: Libp2pPeerId) -> Vec<(Libp2pPeerId, Multiaddr)> {
         let mut seen = HashSet::new();
         self.relayed_listen_addresses
@@ -13075,15 +13086,16 @@ fn record_discovered_outgoing_connection_failure(
     let now = Instant::now();
     let failed_addresses = recovery_failed_dial_addresses(error);
     let mut recorded_recovery_failures = HashSet::new();
-    for address in failed_addresses {
+    for (address, missing_reservation) in failed_addresses {
         if recorded_recovery_failures
             .insert(discovered_peer_addresses.recovery_dial_target(peer, &address))
         {
             discovered_peer_addresses.record_recovery_dial_failure_at(peer, &address, now);
         }
-        if dial_error_reports_relay_no_reservation(error)
-            && relayed_address_relay_peer(&address).is_some()
-        {
+        if missing_reservation && relayed_address_relay_peer(&address).is_some() {
+            if let Some(round) = discovered_peer_addresses.member_rounds.get_mut(&peer) {
+                round.missing_relay_reservation(&peer_dial_address(peer, address.clone()));
+            }
             if discovered_peer_addresses.remove(peer, &address) {
                 metrics.record_discovered_address_dial_failure();
                 log_runtime_event(
@@ -13114,11 +13126,19 @@ fn record_discovered_outgoing_connection_failure(
     }
 }
 
-fn dial_error_reports_relay_no_reservation(error: &DialError) -> bool {
-    let error = error.to_string();
-    error.contains("Relay has no reservation for destination")
-        || error.contains("NoReservation")
-        || error.contains("NO_RESERVATION")
+fn missing_relay_reservation(mut error: &(dyn std::error::Error + 'static)) -> bool {
+    loop {
+        if matches!(
+            error.downcast_ref::<relay::outbound::hop::ConnectError>(),
+            Some(relay::outbound::hop::ConnectError::NoReservation)
+        ) {
+            return true;
+        }
+        let Some(source) = error.source() else {
+            return false;
+        };
+        error = source;
+    }
 }
 
 fn dial_error_reports_public_no_route(error: &DialError) -> bool {
@@ -13151,15 +13171,15 @@ fn dial_error_reports_public_bootstrap_failure(error: &DialError) -> bool {
         )
 }
 
-fn recovery_failed_dial_addresses(error: &DialError) -> Vec<Multiaddr> {
+fn recovery_failed_dial_addresses(error: &DialError) -> Vec<(Multiaddr, bool)> {
     match error {
         DialError::LocalPeerId { address } | DialError::WrongPeerId { address, .. } => {
-            vec![address.clone()]
+            vec![(address.clone(), false)]
         }
         DialError::Transport(errors) => errors
             .iter()
             .filter(|(_, error)| !is_scoped_circuit_denial(error))
-            .map(|(address, _)| address.clone())
+            .map(|(address, error)| (address.clone(), missing_relay_reservation(error)))
             .collect(),
         DialError::NoAddresses
         | DialError::DialPeerConditionFalse(_)
@@ -13465,11 +13485,12 @@ impl DiscoveredPeerAddresses {
         }
     }
 
-    fn reconcile_member_rounds(
+    fn reconcile_member_rounds<'a>(
         &mut self,
         forwarder: &Forwarder,
         now: Instant,
         static_routes: Option<&[(Libp2pPeerId, Multiaddr)]>,
+        relay_routes: impl Iterator<Item = (Libp2pPeerId, &'a Multiaddr)> + Clone,
         mut usable_path: impl FnMut(PeerId) -> bool,
         mut application_work: impl FnMut(PeerId, Instant) -> peer_recovery::RecoveryDemand,
     ) {
@@ -13506,7 +13527,16 @@ impl DiscoveredPeerAddresses {
                                     peer_dial_address(transport, address.clone()),
                                     relayed_address_relay_peer(address),
                                 )
-                            }),
+                            })
+                            .chain(relay_routes.clone().map(|(relay, address)| {
+                                (
+                                    peer_dial_address(
+                                        transport,
+                                        address.clone().with(Protocol::P2pCircuit),
+                                    ),
+                                    Some(relay),
+                                )
+                            })),
                     );
                 }
             }
@@ -27770,6 +27800,17 @@ fn handle_identify_received(
         && !context.membership.allows(peer_id)
         && !context.forwarder.is_configured_transport_peer(peer_id);
     for address in accepted_listen_addresses {
+        if authenticated_identify
+            && context.forwarder.is_configured_transport_peer(peer_id)
+            && relayed_address_relay_peer(address).is_some()
+            && address_targets_peer(peer_id, address)
+            && let Some(round) = context
+                .discovered_peer_addresses
+                .member_rounds
+                .get_mut(&peer_id)
+        {
+            round.member_advertised_relay(&peer_dial_address(peer_id, address.clone()));
+        }
         if pairing_routing_only {
             learn_public_pairing_address(
                 swarm,
@@ -42834,6 +42875,49 @@ mod tests {
             now + RECOVERY_DIAL_STATE_TTL
         ));
         assert_eq!(recovery.recovery_dial_attempts.len(), 1);
+    }
+
+    #[test]
+    fn member_recovery_exhausts_confirmed_relay_aliases_before_waiting_for_demand() {
+        let identity = NodeIdentity::generate_ed25519().unwrap();
+        let peer = peer_id();
+        let relay = peer_id();
+        let forwarder = Forwarder::from_config(&config_with_peer(&identity, peer)).unwrap();
+        let configured: Multiaddr = format!("/memory/1/p2p/{relay}").parse().unwrap();
+        let alias: Multiaddr = format!("/memory/2/p2p/{relay}").parse().unwrap();
+        let routes = [(relay, configured.clone())];
+        let mut readiness = RelayReadiness::default();
+        readiness.record_reservation_accepted(relay);
+        readiness.record_relay_listen_address(relay, ListenerId::next(), alias.clone());
+        let mut recovery = DiscoveredPeerAddresses::default();
+        let now = Instant::now();
+        recovery.add_authorized_member_rounds(&forwarder, now, None);
+        let observe = |recovery: &mut DiscoveredPeerAddresses, now, demand| {
+            recovery.reconcile_member_rounds(
+                &forwarder,
+                now,
+                Some(&[]),
+                readiness.known_entrances(&routes),
+                |_| false,
+                |_, _| demand,
+            );
+        };
+        let first = configured.with(Protocol::P2pCircuit);
+        let second = alias.with(Protocol::P2pCircuit);
+        assert!(recovery.should_attempt_recovery_dial_at(peer, &first, now));
+        let later = now + REDIAL_INTERVAL;
+        observe(&mut recovery, later, peer_recovery::RecoveryDemand::None);
+        assert!(recovery.should_attempt_recovery_dial_at(peer, &second, later));
+        let idle = later + REDIAL_INTERVAL;
+        observe(&mut recovery, idle, peer_recovery::RecoveryDemand::None);
+        assert!(recovery.member_rounds[&peer].awaiting_demand(idle));
+        assert!(!recovery.should_attempt_recovery_dial_at(peer, &first, idle));
+        observe(
+            &mut recovery,
+            idle,
+            peer_recovery::RecoveryDemand::OtherWork,
+        );
+        assert!(recovery.should_attempt_recovery_dial_at(peer, &first, idle));
     }
 
     #[test]

@@ -119,9 +119,24 @@ pub(super) struct RecoveryRound<C, R> {
     deadline: Instant,
     usable_since: Option<Instant>,
     lan_query: Option<LanQuery>,
-    attempted: Vec<(RouteClass<R>, C, Instant)>,
+    attempted: Vec<DialAttempt<C, R>>,
     lookups: u8,
     required_demand: Option<RecoveryDemand>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RelayEvidence {
+    Spent,
+    NoReservation,
+    MemberConfirmed,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct DialAttempt<C, R> {
+    class: RouteClass<R>,
+    endpoint: C,
+    at: Instant,
+    evidence: RelayEvidence,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -146,7 +161,7 @@ impl<C: Eq, R: Eq + Hash> RecoveryRound<C, R> {
         if self
             .attempted
             .iter()
-            .any(|(_, tried, _)| tried == candidate)
+            .any(|a| &a.endpoint == candidate && a.evidence != RelayEvidence::MemberConfirmed)
         {
             return false;
         }
@@ -154,8 +169,8 @@ impl<C: Eq, R: Eq + Hash> RecoveryRound<C, R> {
             return true;
         };
         let mut tried_relays = HashSet::new();
-        for (class, _, _) in &self.attempted {
-            if let RouteClass::Relay(tried) = class {
+        for attempt in &self.attempted {
+            if let RouteClass::Relay(tried) = &attempt.class {
                 if tried == relay {
                     return true;
                 }
@@ -350,16 +365,16 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         let Self::Searching(round) = self else {
             return;
         };
+        let Some(exhausted_at) = round.attempted.last().map(|a| a.at + attempt_timeout) else {
+            return;
+        };
         if round.usable_since.is_none()
-            && round
-                .attempted
-                .last()
-                .is_some_and(|(_, _, last)| now.saturating_duration_since(*last) >= attempt_timeout)
+            && now >= exhausted_at
             && !known
                 .into_iter()
                 .any(|(candidate, relay)| round.has_untried_candidate(&candidate, relay.as_ref()))
         {
-            self.finish(now, demand);
+            self.finish(exhausted_at, demand);
         }
     }
 
@@ -409,7 +424,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         round
             .attempted
             .last()
-            .map(|(class, _, _)| !matches!(class, RouteClass::Relay(_)))
+            .map(|a| !matches!(a.class, RouteClass::Relay(_)))
     }
 
     pub(super) fn can_dial(&self, now: Instant, class: RouteClass<R>, candidate: &C) -> bool {
@@ -433,15 +448,40 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         let Self::Searching(round) = self else {
             return false;
         };
-        round.attempted.push((class, candidate, now));
+        round.attempted.push(DialAttempt {
+            class,
+            endpoint: candidate,
+            at: now,
+            evidence: RelayEvidence::Spent,
+        });
         true
+    }
+
+    pub(super) fn missing_relay_reservation(&mut self, endpoint: &C) {
+        if let Self::Searching(round) = self
+            && let Some(first) = round.attempted.iter_mut().find(|a| &a.endpoint == endpoint)
+            && matches!(first.class, RouteClass::Relay(_))
+            && first.evidence == RelayEvidence::Spent
+        {
+            first.evidence = RelayEvidence::NoReservation;
+        }
+    }
+
+    pub(super) fn member_advertised_relay(&mut self, endpoint: &C) {
+        if let Self::Searching(round) = self
+            && let Some(first) = round.attempted.iter_mut().find(|a| &a.endpoint == endpoint)
+            && first.evidence == RelayEvidence::NoReservation
+        {
+            // Only the first attempt can earn a retry. Its relay slot stays charged.
+            first.evidence = RelayEvidence::MemberConfirmed;
+        }
     }
 
     pub(super) fn release_unstarted_dial(&mut self, candidate: &C, at: Instant) {
         if let Self::Searching(round) = self {
             round
                 .attempted
-                .retain(|(_, endpoint, time)| !(time == &at && endpoint == candidate));
+                .retain(|a| !(a.at == at && &a.endpoint == candidate));
         }
     }
 
@@ -765,6 +805,45 @@ mod tests {
         assert!(peer.record_dial(later, RouteClass::Relay(1), (1, 2)));
         peer.release_unstarted_dial(&(10, 1), now);
         assert!(peer.record_dial(later, RouteClass::Relay(11), (11, 1)));
+    }
+
+    #[test]
+    fn only_a_member_confirmed_missing_reservation_can_retry_once() {
+        let now = Instant::now();
+        let mut peer = PeerRecovery::start(now);
+        for relay in 1..=10 {
+            assert!(peer.record_dial(now, RouteClass::Relay(relay), relay));
+        }
+        peer.member_advertised_relay(&1);
+        assert!(!peer.can_dial(now, RouteClass::Relay(1), &1));
+        peer.missing_relay_reservation(&1);
+        peer.member_advertised_relay(&2);
+        assert!(!peer.can_dial(now, RouteClass::Relay(1), &1));
+        peer.member_advertised_relay(&1);
+        assert!(!peer.can_dial(now, RouteClass::Relay(11), &11));
+        peer.observe(now, true, RecoveryDemand::None);
+        assert!(!peer.can_dial(now, RouteClass::Relay(1), &1));
+        peer.path_lost(now);
+        assert!(peer.record_dial(now, RouteClass::Relay(1), 1));
+        peer.missing_relay_reservation(&1);
+        peer.member_advertised_relay(&1);
+        assert!(!peer.can_dial(now, RouteClass::Relay(1), &1));
+        peer.finish(now, false);
+        peer.member_advertised_relay(&1);
+        assert!(peer.awaiting_demand(now));
+    }
+
+    #[test]
+    fn late_exhaustion_observation_does_not_restart_active_backoff() {
+        let now = Instant::now();
+        let timeout = Duration::from_secs(10);
+        let mut peer = PeerRecovery::<_, u8>::start(now);
+        assert!(peer.record_dial(now, RouteClass::Direct, "known"));
+        let observed = now + timeout + ACTIVE_BACKOFF;
+        peer.finish_if_known_routes_exhausted(observed, true, timeout, [("known", None)]);
+        assert!(!peer.can_dial(observed, RouteClass::Direct, &"known"));
+        peer.observe(observed, false, RecoveryDemand::OtherWork);
+        assert!(peer.can_dial(observed, RouteClass::Direct, &"known"));
     }
 
     #[test]
