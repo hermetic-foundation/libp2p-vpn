@@ -42,6 +42,13 @@ Control delivery is not authority to install a packet path. Incoming capability
 validation, network scope, current membership, and native stream limits still apply.
 The minimal JSON and native Nix configuration surfaces do not change.
 
+An unconfirmed QUIC data path does not invalidate packet capabilities already
+acknowledged on the current control connection. Negotiation may refresh them
+for new, recent application traffic, at most once per observed demand version
+and still subject to the ten-second rate limit. An idle retry does not spend
+that allowance. A new control binding or a change to packet capabilities still
+requires acknowledgment even without application traffic.
+
 ## Checkpoint Hostnames
 
 | Boundary | Requirement |

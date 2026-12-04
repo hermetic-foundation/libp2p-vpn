@@ -33,12 +33,10 @@ pub(super) fn permitted(
                     .is_some_and(|certificate| !certificate.is_empty())
         })
         && !forwarder.data_path_maintenance_is_paused(peer)
-        && forwarder.application_demand(peer).is_some_and(|demand| {
-            demand.version.is_some()
-                && demand.last_demand.is_some_and(|last| {
-                    now.saturating_duration_since(last) < super::super::lifecycle::IDLE_AFTER
-                })
-        })
+        && forwarder
+            .application_demand(peer)
+            .and_then(|demand| demand.recent_version(now))
+            .is_some()
         && paths.candidates_for(peer).any(|path| {
             path.kind == PathKind::CircuitRelay && path.healthy && path.established_connections > 0
         })

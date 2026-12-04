@@ -215,6 +215,24 @@ impl MembershipRecordSyncs {
                 .any(|authorized| authorized == peer)
     }
 
+    /// A missing packet ACK needs recovery even at idle. A missing healthy
+    /// QUIC path, by itself, does not invalidate an ACK on the control binding.
+    pub(super) fn needs_packet_capability_refresh(
+        &self,
+        peer: Libp2pPeerId,
+        required: &ControlCapabilities,
+        forwarder: &Forwarder,
+        now: Instant,
+    ) -> bool {
+        !self.packet_capabilities_acknowledged(peer, required, forwarder)
+            || forwarder
+                .application_demand(PeerId::from_libp2p(peer))
+                .and_then(|demand| demand.recent_version(now))
+                .is_some_and(|version| {
+                    self.capabilities.peers[&peer].last_requested_demand != Some(version)
+                })
+    }
+
     #[cfg(test)]
     pub(super) fn with_acknowledged_packet_capabilities_for_test(
         peer: Libp2pPeerId,

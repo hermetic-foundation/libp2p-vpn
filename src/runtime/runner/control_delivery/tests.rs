@@ -15,6 +15,134 @@ fn capabilities() -> ControlCapabilities {
 }
 
 #[tokio::test]
+async fn unconfirmed_quic_refresh_requires_new_payload_after_ack() {
+    use crate::runtime::runner::tests::ipv4_packet;
+    use libp2p::swarm::NetworkBehaviour as _;
+
+    let (mut node, mut forwarder, peer) = fixture();
+    let identity = forwarder.config().identity().unwrap();
+    let overlay = PeerId::from_libp2p(peer);
+    let binding = ConnectionId::new_unchecked(12);
+    let _handler = node
+        .swarm
+        .behaviour_mut()
+        .control
+        .handle_established_outbound_connection(
+            binding,
+            peer,
+            &"/ip4/127.0.0.1/tcp/1234".parse().unwrap(),
+            libp2p::core::Endpoint::Dialer,
+            libp2p::core::transport::PortUse::New,
+        )
+        .unwrap();
+    let mut quic = PacketPlaneQuicRuntime::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut caps = capabilities()
+        .with_owned_quic_packet_plane_certificate(quic.snapshot().certificate_der.unwrap());
+    let mut peers = PeerCapabilities::default();
+    peers.record(overlay, caps.clone());
+    let mut paths = PathSet::new();
+    paths.record_established(overlay, PathKind::DirectTcpStream);
+    let metrics = RuntimeMetrics::default();
+    record_packet_plane_path_established(
+        &mut paths,
+        &metrics,
+        overlay,
+        PacketDatagramBackend::OwnedQuic,
+        1280,
+    );
+    let mut udp = PacketPlaneRuntime::disabled();
+    let mut negotiator = PacketPlaneNegotiator::default();
+    let mut syncs = MembershipRecordSyncs::default();
+    syncs.queue_capabilities(
+        refreshed_local_capabilities_for_swarm(&node.swarm, &caps, &forwarder),
+        &forwarder,
+    );
+    syncs.control_connection_available(peer, binding);
+    let now = Instant::now();
+    syncs.acknowledge_capabilities(current_ticket(&syncs, peer, now), &forwarder, true, now);
+    let mut retry = |syncs: &mut MembershipRecordSyncs,
+                     forwarder: &Forwarder,
+                     negotiator: &mut PacketPlaneNegotiator| {
+        retry_packet_plane_negotiation(
+            &mut PacketPlaneExpiryContext {
+                membership_record_syncs: syncs,
+                active_connections: &HashMap::new(),
+                swarm: &mut node.swarm,
+                forwarder,
+                paths: &mut paths,
+                peer_capabilities: &peers,
+                packet_plane: &mut udp,
+                packet_plane_quic: Some(&mut quic),
+                negotiator,
+                identity: &identity,
+                local_capabilities: &mut caps,
+                metrics: &metrics,
+                session_ttl: Duration::from_secs(60),
+            },
+            overlay,
+        );
+    };
+    retry(&mut syncs, &forwarder, &mut negotiator);
+    assert!(
+        syncs.pending.is_empty(),
+        "idle QUIC recovery resent an accepted publication"
+    );
+
+    let packet = ipv4_packet(
+        crate::route::builtin_ipv4(PeerId::from_libp2p(node.local_peer_id)),
+        crate::route::builtin_ipv4(overlay),
+    );
+    forwarder
+        .enqueue_tun_packet(&mut PeerQueues::new(2, 4096), packet)
+        .unwrap();
+    retry(&mut syncs, &forwarder, &mut negotiator);
+    let request = syncs.active_by_peer[&peer];
+    assert!(
+        matches!(&syncs.pending[&request], PendingControlSync::Capabilities { connection: Some(id), .. } if *id == binding)
+    );
+}
+
+#[tokio::test]
+async fn capability_recovery_distinguishes_demand_from_binding_changes() {
+    use crate::runtime::lifecycle::IDLE_AFTER;
+
+    let (_, forwarder, peer) = fixture();
+    let local = capabilities();
+    let now = Instant::now();
+    let mut syncs = MembershipRecordSyncs::default();
+    syncs.queue_capabilities(local.clone(), &forwarder);
+    let old = ConnectionId::new_unchecked(10);
+    syncs.control_connection_available(peer, old);
+    let needs = |syncs: &MembershipRecordSyncs, at| {
+        syncs.needs_packet_capability_refresh(peer, &local, &forwarder, at)
+    };
+    assert!(needs(&syncs, now), "first publication needs no payload");
+    syncs.acknowledge_capabilities(current_ticket(&syncs, peer, now), &forwarder, true, now);
+    let overlay = PeerId::from_libp2p(peer);
+    forwarder.record_application_demand(overlay, now);
+    assert!(
+        !needs(&syncs, now + IDLE_AFTER),
+        "expired demand did not justify a send"
+    );
+    let next = now + IDLE_AFTER;
+    forwarder.record_application_demand(overlay, next);
+    assert!(needs(&syncs, next));
+    syncs.request_capabilities(peer, &forwarder);
+    syncs.acknowledge_capabilities(current_ticket(&syncs, peer, next), &forwarder, true, next);
+    assert!(
+        !needs(&syncs, next + Duration::from_secs(11)),
+        "the same packet cannot renew the refresh after cooldown"
+    );
+    syncs.control_connection_available(peer, old);
+    assert!(!needs(&syncs, next + IDLE_AFTER));
+    syncs.control_connection_available(peer, ConnectionId::new_unchecked(11));
+    assert!(
+        needs(&syncs, next + IDLE_AFTER),
+        "the old binding cannot acknowledge the replacement"
+    );
+}
+
+#[tokio::test]
 async fn managed_publication_never_dials_a_member_and_distinguishes_real_updates() {
     let (mut node, forwarder, peer) = fixture();
     let mut syncs = MembershipRecordSyncs {

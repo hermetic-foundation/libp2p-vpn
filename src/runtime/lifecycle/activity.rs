@@ -24,6 +24,15 @@ pub(crate) struct DemandSnapshot {
     pub last_demand: Option<Instant>,
 }
 
+impl DemandSnapshot {
+    pub(crate) fn recent_version(self, now: Instant) -> Option<DemandVersion> {
+        self.version.filter(|_| {
+            self.last_demand
+                .is_some_and(|last| now.saturating_duration_since(last) < super::IDLE_AFTER)
+        })
+    }
+}
+
 #[derive(Debug)]
 struct Record {
     id: u64,

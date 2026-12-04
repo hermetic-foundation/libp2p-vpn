@@ -25444,6 +25444,7 @@ fn retry_packet_plane_negotiation(
     if let Some(peer) = context.forwarder.transport_peer_for_overlay(overlay_peer)
         && let Some(capabilities) = context.peer_capabilities.get(overlay_peer)
     {
+        let now = Instant::now();
         if context.local_capabilities.supports_owned_quic_packet_plane
             && capabilities.supports_owned_quic_packet_plane
             && context.packet_plane_quic.is_some()
@@ -25456,14 +25457,22 @@ fn retry_packet_plane_negotiation(
                 PacketDatagramBackend::OwnedQuic,
                 context.local_capabilities,
                 capabilities,
-                Instant::now(),
+                now,
             )
             && !context.paths.candidates_for(overlay_peer).any(|candidate| {
                 candidate.kind == PathKind::DirectQuicDatagram && candidate.healthy
             })
             && context
+                .membership_record_syncs
+                .needs_packet_capability_refresh(
+                    peer,
+                    context.local_capabilities,
+                    context.forwarder,
+                    now,
+                )
+            && context
                 .negotiator
-                .take_capability_refresh(overlay_peer, Instant::now())
+                .take_capability_refresh(overlay_peer, now)
         {
             send_control_capabilities(
                 context.swarm,
