@@ -1052,12 +1052,17 @@ impl BrowserVpn {
     }
 
     pub async fn connect(&mut self) -> Result<String, JsError> {
-        self.connect_inner(None).await
+        self.connect_inner(None, true).await
     }
 
     /// Execute a recovery dial. The caller installs the admitted endpoint first.
+    /// A freshly issued lease may briefly lack a reservation at the remote end.
     /// Incoming listeners and initial enrollment use their existing entry points.
-    pub async fn connect_with_budget(&mut self, budget_ms: u32) -> Result<String, JsError> {
+    pub async fn connect_with_budget(
+        &mut self,
+        budget_ms: u32,
+        fresh_lease: bool,
+    ) -> Result<String, JsError> {
         self.path_recovery_needed = false;
         #[cfg(feature = "relay-client")]
         if self.relay_reservation.is_some() {
@@ -1073,17 +1078,21 @@ impl BrowserVpn {
                 "Recovery requires one outbound member endpoint",
             ));
         }
-        let budget = Duration::from_millis(u64::from(budget_ms)).min(CONNECT_TIMEOUT);
+        let budget = Duration::from_millis(u64::from(budget_ms));
         if budget.is_zero() {
             return Err(self.connection_timeout());
         }
-        self.connect_inner(Some(Instant::now() + budget)).await
+        self.connect_inner(Some(Instant::now() + budget), fresh_lease)
+            .await
     }
 
     async fn connect_inner(
         &mut self,
         recovery_deadline: Option<Instant>,
+        retry_reservation: bool,
     ) -> Result<String, JsError> {
+        #[cfg(not(feature = "relay-client"))]
+        let _ = retry_reservation;
         if let Some(checkpoint) = &mut self.checkpoint {
             checkpoint.approved_pending_backup = false;
         }
@@ -1142,9 +1151,7 @@ impl BrowserVpn {
             #[cfg(feature = "relay-client")]
             let dial = {
                 let mut dial = dial;
-                if recovery_deadline.is_none()
-                    && let Some(address) = self.endpoints.relay_dial_addr()
-                {
+                if retry_reservation && let Some(address) = self.endpoints.relay_dial_addr() {
                     let pending_checkpoint = self
                         .checkpoint
                         .as_ref()
@@ -1154,7 +1161,8 @@ impl BrowserVpn {
                         // A native peer can be renewing its reservation after a handoff.
                         // Keep the shorter capacity allowance for pending PAKE activation.
                         if !pending_checkpoint && retryable_relay_dial(error, false) {
-                            deadline = started + CONNECT_WITH_FALLBACK_TIMEOUT;
+                            let until = started + CONNECT_WITH_FALLBACK_TIMEOUT;
+                            deadline = recovery_deadline.map_or(until, |limit| limit.min(until));
                         }
                         if !retryable_relay_dial(error, pending_checkpoint && delay <= 800)
                             || Instant::now() + Duration::from_millis(u64::from(delay)) >= deadline
