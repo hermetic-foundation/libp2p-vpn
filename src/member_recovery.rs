@@ -1,10 +1,9 @@
-use std::{
-    collections::HashSet,
-    hash::Hash,
-    time::{Duration, Instant},
-};
+//! Transport-independent member recovery. Adapters report path readiness, admitted
+//! traffic and attempted endpoints; this module owns round budgets and deadlines.
 
-use crate::queue::PacketExpiry;
+use std::{collections::HashSet, hash::Hash, time::Duration};
+
+pub use crate::{queue::PacketExpiry, time::Instant};
 
 const SEARCH_TIME: Duration = Duration::from_secs(75);
 const STABILITY_TIME: Duration = Duration::from_secs(90);
@@ -19,27 +18,34 @@ struct LanQuery {
     grace_until: Instant,
 }
 
+/// Coordinates one LAN discovery pass across overlapping member searches.
 #[derive(Debug, Default, Eq, PartialEq)]
-pub(super) struct MemberLanQueries {
+pub struct MemberLanQueries {
     generation: u64,
     current: Option<LanQuery>,
     promotion_until: Option<Instant>,
 }
 
+/// Change the adapter should apply to its LAN discovery transport.
 #[derive(Debug, Eq, PartialEq)]
-pub(super) enum LanQueryAction {
+pub enum LanQueryAction {
     Unchanged,
     RequestUntil(Instant),
     Cancel,
 }
 
 impl MemberLanQueries {
-    pub(super) fn reset(&mut self) {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn reset(&mut self) {
         self.current = None;
         self.promotion_until = None;
     }
 
-    pub(super) fn promote(&mut self, now: Instant, grace: Duration) -> LanQueryAction {
+    pub fn promote(&mut self, now: Instant, grace: Duration) -> LanQueryAction {
         if let Some(active) = self.current.filter(|query| now < query.grace_until) {
             self.promotion_until = Some(active.grace_until);
             return LanQueryAction::Unchanged;
@@ -60,7 +66,7 @@ impl MemberLanQueries {
         query
     }
 
-    pub(super) fn reconcile<'a, C: Eq + 'a, R: Eq + Hash + 'a>(
+    pub fn reconcile<'a, C: Eq + 'a, R: Eq + Hash + 'a>(
         &mut self,
         now: Instant,
         grace: Duration,
@@ -98,14 +104,15 @@ impl MemberLanQueries {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum RouteClass<R> {
+pub enum RouteClass<R> {
     Lan,
     Direct,
     Relay(R),
 }
 
+/// Recovery for one member, keyed by endpoint `C` and relay identity `R`.
 #[derive(Debug, Eq, PartialEq)]
-pub(super) enum PeerRecovery<C, R> {
+pub enum PeerRecovery<C, R> {
     Ready,
     Searching(RecoveryRound<C, R>),
     Waiting {
@@ -115,7 +122,7 @@ pub(super) enum PeerRecovery<C, R> {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-pub(super) struct RecoveryRound<C, R> {
+pub struct RecoveryRound<C, R> {
     deadline: Instant,
     usable_since: Option<Instant>,
     lan_query: Option<LanQuery>,
@@ -140,14 +147,14 @@ struct DialAttempt<C, R> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum RecoveryDemand {
+pub enum RecoveryDemand {
     None,
     Packet(PacketExpiry),
     OtherWork,
 }
 
 impl RecoveryDemand {
-    pub(super) fn pending_at(self, now: Instant) -> bool {
+    pub fn pending_at(self, now: Instant) -> bool {
         match self {
             Self::None => false,
             Self::Packet(expiry) => expiry.is_fresh_at(now),
@@ -182,7 +189,7 @@ impl<C: Eq, R: Eq + Hash> RecoveryRound<C, R> {
 }
 
 impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
-    pub(super) fn lan_grace_deadline(&self, now: Instant) -> Option<Instant> {
+    pub fn lan_grace_deadline(&self, now: Instant) -> Option<Instant> {
         match self {
             Self::Searching(round) if self.searching_at(now) => {
                 round.lan_query.map(|q| q.grace_until)
@@ -191,7 +198,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
-    pub(super) fn next_deadline(&self) -> Option<Instant> {
+    pub fn next_deadline(&self) -> Option<Instant> {
         match self {
             Self::Ready => None,
             Self::Searching(round) => Some(
@@ -208,7 +215,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
-    pub(super) fn path_lost(&mut self, now: Instant) -> bool {
+    pub fn path_lost(&mut self, now: Instant) -> bool {
         match self {
             Self::Ready => {
                 *self = Self::start(now);
@@ -225,7 +232,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
-    pub(super) fn path_changed(&mut self, now: Instant) {
+    pub fn path_changed(&mut self, now: Instant) {
         match self {
             Self::Ready => {}
             Self::Searching(round) if round.usable_since.is_some() => {}
@@ -237,7 +244,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
-    pub(super) fn lan_scope_changed(&mut self, now: Instant) {
+    pub fn lan_scope_changed(&mut self, now: Instant) {
         if !self.searching_at(now) {
             self.path_changed(now);
             return;
@@ -250,7 +257,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
-    pub(super) fn stand_down(&mut self) {
+    pub fn stand_down(&mut self) {
         if !matches!(self, Self::Waiting { .. }) {
             *self = Self::Waiting {
                 usable_since: None,
@@ -259,7 +266,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
-    pub(super) fn lan_available(&mut self, now: Instant) -> bool {
+    pub fn lan_available(&mut self, now: Instant) -> bool {
         if matches!(
             self,
             Self::Waiting {
@@ -274,11 +281,11 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
-    pub(super) fn start(now: Instant) -> Self {
+    pub fn start(now: Instant) -> Self {
         Self::start_with_discovery_after(now, now)
     }
 
-    pub(super) fn start_with_discovery_after(now: Instant, discovery_after: Instant) -> Self {
+    pub fn start_with_discovery_after(now: Instant, discovery_after: Instant) -> Self {
         Self::start_round(now.max(discovery_after), None)
     }
 
@@ -293,7 +300,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         })
     }
 
-    pub(super) fn observe(&mut self, now: Instant, usable: bool, demand: RecoveryDemand) {
+    pub fn observe(&mut self, now: Instant, usable: bool, demand: RecoveryDemand) {
         if !usable && self.required_demand_expired(now) {
             self.finish(now, false);
         }
@@ -341,7 +348,10 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
-    pub(super) fn observe_queued_demand(&mut self, now: Instant, expiry: PacketExpiry) {
+    /// Report fresh, admitted traffic for a member with no usable packet path.
+    /// An idle member starts searching now; an active retry keeps its backoff.
+    /// Repeated observations in one round do not replenish its attempts.
+    pub fn observe_queued_demand(&mut self, now: Instant, expiry: PacketExpiry) {
         if !matches!(
             self,
             Self::Searching(RecoveryRound {
@@ -353,7 +363,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
-    pub(super) fn finish(&mut self, now: Instant, demand: bool) {
+    pub fn finish(&mut self, now: Instant, demand: bool) {
         if matches!(
             self,
             Self::Searching(RecoveryRound {
@@ -368,7 +378,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
-    pub(super) fn finish_if_known_routes_exhausted(
+    pub fn finish_if_known_routes_exhausted(
         &mut self,
         now: Instant,
         demand: bool,
@@ -391,23 +401,23 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
-    pub(super) fn searching_at(&self, now: Instant) -> bool {
+    pub fn searching_at(&self, now: Instant) -> bool {
         matches!(self, Self::Searching(round) if now < round.deadline
             && round.usable_since.is_none()
             && round.required_demand.is_none_or(|work| work.pending_at(now)))
     }
 
-    pub(super) fn lan_grace_active(&self, now: Instant) -> bool {
+    pub fn lan_grace_active(&self, now: Instant) -> bool {
         self.searching_at(now)
             && matches!(self, Self::Searching(round) if round.lan_query.is_some_and(|query| now < query.grace_until))
     }
 
-    pub(super) fn needs_lan_query(&self, now: Instant) -> bool {
+    pub fn needs_lan_query(&self, now: Instant) -> bool {
         self.searching_at(now)
             && matches!(self, Self::Searching(round) if round.lan_query.is_none())
     }
 
-    pub(super) fn has_usable_path(&self) -> bool {
+    pub fn has_usable_path(&self) -> bool {
         match self {
             Self::Ready => true,
             Self::Searching(round) => round.usable_since.is_some(),
@@ -415,7 +425,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
-    pub(super) fn awaiting_demand(&self, now: Instant) -> bool {
+    pub fn awaiting_demand(&self, now: Instant) -> bool {
         matches!(
             self,
             Self::Waiting {
@@ -425,7 +435,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         ) || self.required_demand_expired(now)
     }
 
-    pub(super) fn retain_first_search_packet(
+    pub fn retain_first_search_packet(
         &self,
         now: Instant,
         can_send: impl FnOnce() -> bool,
@@ -440,7 +450,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
             && round.required_demand.is_some_and(|demand| !demand.pending_at(now)))
     }
 
-    pub(super) fn prefer_relay_next(&self) -> Option<bool> {
+    pub fn prefer_relay_next(&self) -> Option<bool> {
         let Self::Searching(round) = self else {
             return None;
         };
@@ -450,7 +460,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
             .map(|a| !matches!(a.class, RouteClass::Relay(_)))
     }
 
-    pub(super) fn can_dial(&self, now: Instant, class: RouteClass<R>, candidate: &C) -> bool {
+    pub fn can_dial(&self, now: Instant, class: RouteClass<R>, candidate: &C) -> bool {
         let Self::Searching(round) = self else {
             return false;
         };
@@ -461,7 +471,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         self.searching_at(now) && round.has_untried_candidate(candidate, relay)
     }
 
-    pub(super) fn record_dial(&mut self, now: Instant, class: RouteClass<R>, candidate: C) -> bool
+    pub fn record_dial(&mut self, now: Instant, class: RouteClass<R>, candidate: C) -> bool
     where
         R: Copy,
     {
@@ -480,7 +490,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         true
     }
 
-    pub(super) fn missing_relay_reservation(&mut self, endpoint: &C) {
+    pub fn missing_relay_reservation(&mut self, endpoint: &C) {
         if let Self::Searching(round) = self
             && let Some(first) = round.attempted.iter_mut().find(|a| &a.endpoint == endpoint)
             && matches!(first.class, RouteClass::Relay(_))
@@ -490,7 +500,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
-    pub(super) fn member_advertised_relay(&mut self, endpoint: &C) {
+    pub fn member_advertised_relay(&mut self, endpoint: &C) {
         if let Self::Searching(round) = self
             && let Some(first) = round.attempted.iter_mut().find(|a| &a.endpoint == endpoint)
             && first.evidence == RelayEvidence::NoReservation
@@ -500,7 +510,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
-    pub(super) fn release_unstarted_dial(&mut self, candidate: &C, at: Instant) {
+    pub fn release_unstarted_dial(&mut self, candidate: &C, at: Instant) {
         if let Self::Searching(round) = self {
             round
                 .attempted
@@ -508,18 +518,18 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
-    pub(super) fn can_lookup(&self, now: Instant) -> bool {
+    pub fn can_lookup(&self, now: Instant) -> bool {
         matches!(self, Self::Searching(round) if self.searching_at(now) && round.lookups < LOOKUPS_PER_ROUND)
     }
 
-    pub(super) fn lookups_in_round(&self) -> u8 {
+    pub fn lookups_in_round(&self) -> u8 {
         match self {
             Self::Searching(round) => round.lookups,
             _ => LOOKUPS_PER_ROUND,
         }
     }
 
-    pub(super) fn lookup_deadline(&self, now: Instant) -> Option<Instant> {
+    pub fn lookup_deadline(&self, now: Instant) -> Option<Instant> {
         if let Self::Searching(round) = self {
             let slot = round.deadline.min(now + LOOKUP_SLOT_TIME);
             if let Some(RecoveryDemand::Packet(PacketExpiry::At(expiry))) = round.required_demand {
@@ -532,7 +542,7 @@ impl<C: Eq, R: Eq + Hash> PeerRecovery<C, R> {
         }
     }
 
-    pub(super) fn record_lookup(&mut self, now: Instant) -> bool {
+    pub fn record_lookup(&mut self, now: Instant) -> bool {
         if !self.can_lookup(now) {
             return false;
         }
@@ -658,97 +668,6 @@ mod tests {
             queries.reconcile(changed, grace, [&mut peer].into_iter()),
             LanQueryAction::RequestUntil(changed + grace)
         );
-    }
-
-    #[tokio::test]
-    async fn os_lan_reentry_after_grace_queries_once_for_active_searches() {
-        use super::super::{
-            DiscoveredPeerAddresses, Forwarder, PEER_RECOVERY_LAN_FIRST_GRACE,
-            tests::{config_with_peer, membership_sync_test_node},
-        };
-        use crate::{
-            identity::NodeIdentity,
-            runtime::physical_network::{
-                DiscoveryPolicy, PhysicalNetworkKind, PhysicalNetworkSnapshot,
-            },
-        };
-
-        let identity = NodeIdentity::generate_ed25519().unwrap();
-        let first = libp2p::PeerId::random();
-        let second = libp2p::PeerId::random();
-        let mut config = config_with_peer(&identity, first);
-        let mut member = config.peers[0].clone();
-        member.id = second.to_string();
-        config.peers.push(member);
-        let forwarder = Forwarder::from_config(&config).unwrap();
-        let mut node = membership_sync_test_node(identity);
-        node.swarm.behaviour_mut().mdns = Some(
-            libp2p::mdns::tokio::Behaviour::new_on_demand(Default::default(), node.local_peer_id)
-                .unwrap(),
-        )
-        .into();
-        let snapshot = |generation, name: &str, source: &str| PhysicalNetworkSnapshot {
-            generation,
-            kind: PhysicalNetworkKind::Wifi,
-            interface_name: Some(name.into()),
-            addresses: [source.parse().unwrap()].into(),
-            ..Default::default()
-        };
-        let (tx, rx) = tokio::sync::watch::channel(snapshot(1, "wlan0", "192.0.2.1"));
-        let mut policy = DiscoveryPolicy::new(rx);
-        let mut recovery = DiscoveredPeerAddresses::default();
-        let start = Instant::now();
-        let grace = PEER_RECOVERY_LAN_FIRST_GRACE;
-        recovery.add_authorized_member_rounds(&forwarder, start, None);
-        assert!(!recovery.reconcile_lan_policy(
-            Some(&mut policy),
-            &mut node.swarm,
-            &forwarder,
-            true,
-            start
-        ));
-        assert_eq!(recovery.member_lan_queries.generation, 1);
-
-        let changed = start + grace + Duration::from_secs(1);
-        recovery.reconcile_member_lan_queries(&mut node.swarm, &forwarder, changed);
-        for peer in [first, second] {
-            assert!(recovery.member_rounds[&peer].searching_at(changed));
-            assert!(!recovery.member_rounds[&peer].lan_grace_active(changed));
-        }
-        tx.send_replace(snapshot(2, "wlan1", "198.51.100.1"));
-        policy.changed().await;
-        assert!(recovery.reconcile_lan_policy(
-            Some(&mut policy),
-            &mut node.swarm,
-            &forwarder,
-            false,
-            changed
-        ));
-        assert_eq!(
-            recovery.member_lan_queries.generation, 2,
-            "both searches need one new pass"
-        );
-        for peer in [first, second] {
-            assert_eq!(
-                recovery.member_rounds[&peer].lan_grace_deadline(changed),
-                Some(changed + grace)
-            );
-            assert_eq!(
-                recovery.member_rounds[&peer].next_deadline(),
-                Some(start + SEARCH_TIME)
-            );
-        }
-        tx.send_modify(|_| {});
-        policy.changed().await;
-        assert!(!recovery.reconcile_lan_policy(
-            Some(&mut policy),
-            &mut node.swarm,
-            &forwarder,
-            false,
-            changed + grace
-        ));
-        recovery.reconcile_member_lan_queries(&mut node.swarm, &forwarder, changed + grace);
-        assert_eq!(recovery.member_lan_queries.generation, 2);
     }
 
     #[test]

@@ -4,6 +4,95 @@ use super::tests::{config_with_peer, membership_sync_test_node, test_pairing_sta
 use super::*;
 
 #[tokio::test]
+async fn os_lan_reentry_after_grace_queries_once_for_active_searches() {
+    use crate::{
+        identity::NodeIdentity,
+        runtime::physical_network::{
+            DiscoveryPolicy, PhysicalNetworkKind, PhysicalNetworkSnapshot,
+        },
+    };
+
+    let identity = NodeIdentity::generate_ed25519().unwrap();
+    let first = libp2p::PeerId::random();
+    let second = libp2p::PeerId::random();
+    let mut config = config_with_peer(&identity, first);
+    let mut member = config.peers[0].clone();
+    member.id = second.to_string();
+    config.peers.push(member);
+    let forwarder = Forwarder::from_config(&config).unwrap();
+    let mut node = membership_sync_test_node(identity);
+    node.swarm.behaviour_mut().mdns = Some(
+        libp2p::mdns::tokio::Behaviour::new_on_demand(Default::default(), node.local_peer_id)
+            .unwrap(),
+    )
+    .into();
+    let snapshot = |generation, name: &str, source: &str| PhysicalNetworkSnapshot {
+        generation,
+        kind: PhysicalNetworkKind::Wifi,
+        interface_name: Some(name.into()),
+        addresses: [source.parse().unwrap()].into(),
+        ..Default::default()
+    };
+    let (tx, rx) = tokio::sync::watch::channel(snapshot(1, "wlan0", "192.0.2.1"));
+    let mut policy = DiscoveryPolicy::new(rx);
+    let mut recovery = DiscoveredPeerAddresses::default();
+    let start = Instant::now();
+    let grace = PEER_RECOVERY_LAN_FIRST_GRACE;
+    recovery.add_authorized_member_rounds(&forwarder, start, None);
+    let original_deadline = recovery.member_rounds[&first].next_deadline();
+    assert!(!recovery.reconcile_lan_policy(
+        Some(&mut policy),
+        &mut node.swarm,
+        &forwarder,
+        true,
+        start
+    ));
+    assert_eq!(recovery.member_lan_queries.generation(), 1);
+
+    let changed = start + grace + Duration::from_secs(1);
+    recovery.reconcile_member_lan_queries(&mut node.swarm, &forwarder, changed);
+    for peer in [first, second] {
+        assert!(recovery.member_rounds[&peer].searching_at(changed));
+        assert!(!recovery.member_rounds[&peer].lan_grace_active(changed));
+    }
+    tx.send_replace(snapshot(2, "wlan1", "198.51.100.1"));
+    policy.changed().await;
+    assert!(recovery.reconcile_lan_policy(
+        Some(&mut policy),
+        &mut node.swarm,
+        &forwarder,
+        false,
+        changed
+    ));
+    assert_eq!(
+        recovery.member_lan_queries.generation(),
+        2,
+        "both searches need one new pass"
+    );
+    for peer in [first, second] {
+        assert_eq!(
+            recovery.member_rounds[&peer].lan_grace_deadline(changed),
+            Some(changed + grace)
+        );
+        assert_eq!(
+            recovery.member_rounds[&peer].next_deadline(),
+            original_deadline
+        );
+    }
+    tx.send_modify(|_| {});
+    policy.changed().await;
+    assert!(!recovery.reconcile_lan_policy(
+        Some(&mut policy),
+        &mut node.swarm,
+        &forwarder,
+        false,
+        changed + grace
+    ));
+    recovery.reconcile_member_lan_queries(&mut node.swarm, &forwarder, changed + grace);
+    assert_eq!(recovery.member_lan_queries.generation(), 2);
+}
+
+#[tokio::test]
 async fn lan_promotion_connects_while_another_peer_dial_is_pending() {
     let mut remote = membership_sync_test_node(NodeIdentity::generate_ed25519().unwrap());
     let peer = remote.local_peer_id;
@@ -4201,6 +4290,88 @@ async fn retired_connection_close_retries_unvalidated_capabilities_once() {
             "duplicate close must not retry again: {scenario}"
         );
     }
+}
+
+#[tokio::test]
+async fn member_recovery_last_path_loss_exhausts_alternatives_then_wakes_on_queued_traffic() {
+    let peer = Libp2pPeerId::random();
+    let overlay = PeerId::from_libp2p(peer);
+    let mut f = EventFixture::new(peer);
+    let id = ConnectionId::new_unchecked(81);
+    let endpoint = establish_reliable_binding(
+        &mut f,
+        peer,
+        id,
+        "/ip4/127.0.0.1/tcp/4001".parse().unwrap(),
+        1,
+    )
+    .await;
+    assert!(f.paths.best_for(overlay).is_some());
+    f.discovered
+        .member_rounds
+        .insert(peer, peer_recovery::PeerRecovery::Ready);
+    f.dispatch(SwarmEvent::ConnectionClosed {
+        peer_id: peer,
+        connection_id: id,
+        endpoint,
+        num_established: 0,
+        cause: None,
+    })
+    .await;
+    assert!(f.paths.best_for(overlay).is_none());
+    let lost = Instant::now();
+    assert!(f.discovered.member_rounds[&peer].searching_at(lost));
+
+    let routes = ["/memory/2", "/memory/3"].map(|addr| (peer, addr.parse::<Multiaddr>().unwrap()));
+    for (_, addr) in &routes {
+        assert!(
+            f.discovered
+                .should_attempt_recovery_dial_at(peer, addr, lost)
+        );
+        f.discovered
+            .record_recovery_dial_failure_at(peer, addr, lost);
+    }
+    let idle = lost + REDIAL_INTERVAL;
+    f.discovered.reconcile_member_rounds(
+        &f.forwarder,
+        idle,
+        Some(&routes),
+        std::iter::empty(),
+        |_| false,
+        |_, _| peer_recovery::RecoveryDemand::None,
+    );
+    let round = &f.discovered.member_rounds[&peer];
+    assert!(round.awaiting_demand(idle));
+    assert_eq!(round.next_deadline(), None);
+    assert!(!round.can_lookup(idle));
+
+    let mut queues = PeerQueues::new(4, 4096);
+    let wake = idle + Duration::from_secs(60);
+    assert!(
+        !f.discovered
+            .observe_queued_member_packet(&f.forwarder, &queues, overlay, wake)
+    );
+    let payload = reliable_ipv4_packet(PeerId::from_libp2p(f.node.local_peer_id), peer);
+    queues
+        .enqueue(crate::queue::Packet::new_at(overlay, 1, payload, wake))
+        .unwrap();
+    assert!(
+        f.discovered
+            .observe_queued_member_packet(&f.forwarder, &queues, overlay, wake)
+    );
+    assert!(
+        f.discovered
+            .should_attempt_recovery_dial_at(peer, &routes[0].1, wake)
+    );
+    assert!(
+        !f.discovered
+            .observe_queued_member_packet(&f.forwarder, &queues, overlay, wake)
+    );
+    assert!(!f.discovered.member_rounds[&peer].can_dial(
+        wake,
+        peer_recovery::RouteClass::Direct,
+        &peer_dial_address(peer, routes[0].1.clone()),
+    ));
 }
 
 #[tokio::test]

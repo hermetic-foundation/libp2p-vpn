@@ -324,13 +324,14 @@ impl PeerQueue {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) enum PacketExpiry {
+pub enum PacketExpiry {
     At(Instant),
     BeyondClockRange,
 }
 
 impl PacketExpiry {
-    pub(crate) fn is_fresh_at(self, now: Instant) -> bool {
+    #[must_use]
+    pub fn is_fresh_at(self, now: Instant) -> bool {
         match self {
             Self::At(deadline) => now <= deadline,
             Self::BeyondClockRange => true,
@@ -516,7 +517,9 @@ impl PeerQueues {
         self.peer_has_ready_packet_at(peer, now, |_| true)
     }
 
-    pub(crate) fn latest_packet_expiry(&self, peer: PeerId, now: Instant) -> Option<PacketExpiry> {
+    /// Latest inclusive deadline among the peer's packets that are still fresh.
+    #[must_use]
+    pub fn latest_packet_expiry(&self, peer: PeerId, now: Instant) -> Option<PacketExpiry> {
         let queue = self.queues.get(&peer)?;
         queue
             .fresh_packets(now)

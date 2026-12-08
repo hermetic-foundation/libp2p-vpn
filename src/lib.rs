@@ -3,6 +3,7 @@ pub mod dns;
 pub mod hostname;
 pub mod identity;
 pub mod invite;
+pub mod member_recovery;
 pub mod membership;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod metrics;

@@ -193,7 +193,7 @@ mod dormant_paths;
 mod idle_infrastructure;
 mod incoming_anchor;
 mod incoming_recovery;
-mod peer_recovery;
+use crate::member_recovery as peer_recovery;
 mod quiet_discovery;
 mod recovery_snapshot;
 mod redial_schedule;
@@ -2908,7 +2908,6 @@ where
                     RuntimeDataEvent::Tun(Some(packet)) => {
                         processed_runtime_data = true;
                         let members = &queue_runtime.discovered_peer_addresses.member_rounds;
-                        let mut wakes_member = false;
                         let mut demand_peer = None;
                         let expired_before = queues.expired_packet_count();
                         let enqueue = forwarder.enqueue_tun_packet_with_recovery(&mut queues, packet, |forwarder, peer| {
@@ -2916,8 +2915,7 @@ where
                             demand_peer = Some(overlay);
                             let Some(round) = members.get(&peer) else { return false };
                             let now = Instant::now();
-                            wakes_member = round.awaiting_demand(now);
-                            wakes_member || round.retain_first_search_packet(now, || {
+                            round.awaiting_demand(now) || round.retain_first_search_packet(now, || {
                                 packet_transport_decision_with_stream(
                                     &paths, &peer_capabilities, Some(&packet_plane),
                                     packet_plane_quic.as_ref(), overlay,
@@ -2927,15 +2925,9 @@ where
                         });
                         match enqueue {
                             Ok(peer) => {
-                                let now = Instant::now();
-                                if let Some(transport) = forwarder.transport_peer_for_overlay(peer)
-                                    && let Some(round) = queue_runtime.discovered_peer_addresses.member_rounds.get_mut(&transport)
-                                    && !round.has_usable_path()
-                                    && let Some(expiry) = queues.latest_packet_expiry(peer, now)
-                                {
-                                    round.observe_queued_demand(now, expiry);
-                                }
-                                if wakes_member {
+                                if queue_runtime.discovered_peer_addresses.observe_queued_member_packet(
+                                    &forwarder, &queues, peer, Instant::now(),
+                                ) {
                                     queue_runtime.last_blocked_queue_redial = None;
                                     redial_requested = true;
                                 }
@@ -13489,6 +13481,31 @@ impl DiscoveredPeerAddresses {
             !starting.contains(peer)
                 || !matches!(target, RecoveryDialTarget::Endpoint(address) if local(address))
         });
+    }
+
+    /// Returns true when admitted traffic opened a round that needs driving now.
+    fn observe_queued_member_packet(
+        &mut self,
+        forwarder: &Forwarder,
+        queues: &PeerQueues,
+        peer: PeerId,
+        now: Instant,
+    ) -> bool {
+        let Some(round) = forwarder
+            .transport_peer_for_overlay(peer)
+            .and_then(|transport| self.member_rounds.get_mut(&transport))
+        else {
+            return false;
+        };
+        if round.has_usable_path() {
+            return false;
+        }
+        let Some(expiry) = queues.latest_packet_expiry(peer, now) else {
+            return false;
+        };
+        let searching = round.searching_at(now);
+        round.observe_queued_demand(now, expiry);
+        !searching && round.searching_at(now)
     }
 
     fn add_authorized_member_rounds(
