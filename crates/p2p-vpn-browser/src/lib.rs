@@ -21,6 +21,8 @@ mod file_inviter_core;
 #[cfg(any(target_arch = "wasm32", test))]
 mod legacy_approval;
 #[cfg(any(target_arch = "wasm32", test))]
+mod member_recovery;
+#[cfg(any(target_arch = "wasm32", test))]
 mod member_sessions;
 #[cfg(target_arch = "wasm32")]
 mod membership_store;
@@ -42,3 +44,5 @@ pub use browser_pairing::{
 };
 #[cfg(all(target_arch = "wasm32", feature = "relay-client"))]
 pub use code_inviter::BrowserCodeInviter;
+#[cfg(target_arch = "wasm32")]
+pub use member_recovery::BrowserMemberRecovery;

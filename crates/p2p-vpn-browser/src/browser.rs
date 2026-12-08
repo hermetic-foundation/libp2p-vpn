@@ -922,16 +922,24 @@ impl BrowserVpn {
     }
 
     /// Replace all hints after path loss without replacing the retained authority.
-    #[cfg(feature = "relay-client")]
     pub async fn replace_discovered_paths(
         &mut self,
         addresses_json: &str,
         relay_address: Option<String>,
     ) -> Result<(), JsError> {
+        #[cfg(feature = "relay-client")]
         if self.checkpoint_code_is_scoped() {
             return Err(JsError::new("Scoped checkpoint ingress cannot be replaced"));
         }
         let direct = parse_member_endpoints(addresses_json, self.peer)?;
+        if direct.is_empty() && relay_address.is_none() {
+            return Err(JsError::new("No usable member endpoints"));
+        }
+        #[cfg(not(feature = "relay-client"))]
+        if relay_address.is_some() {
+            return Err(JsError::new("Relay support is disabled"));
+        }
+        #[cfg(feature = "relay-client")]
         let relay = relay_address
             .as_deref()
             .map(|address| {
@@ -944,10 +952,11 @@ impl BrowserVpn {
                 Ok(endpoints.relay.expect("validated relay endpoint"))
             })
             .transpose()?;
-        if direct.is_empty() && relay.is_none() {
-            return Err(JsError::new("No usable member endpoints"));
-        }
-        self.endpoints = MemberEndpoints { direct, relay };
+        self.endpoints = MemberEndpoints {
+            direct,
+            #[cfg(feature = "relay-client")]
+            relay,
+        };
         self.reset_connection().await
     }
 
@@ -967,6 +976,15 @@ impl BrowserVpn {
             "membership_snapshot": self.synced_snapshot,
             "checkpoint": self.checkpoint.as_ref().and_then(|_| self.capabilities().ok()?.checkpoint),
             "counters": self.counters,
+        })
+        .to_string()
+    }
+
+    /// Read before replacing paths so the caller can retain all known candidates.
+    pub fn recovery_hints(&self) -> String {
+        serde_json::json!({
+            "direct": &self.endpoints.direct,
+            "relay": self.endpoints.credential_relay_addr(),
         })
         .to_string()
     }
@@ -1034,6 +1052,38 @@ impl BrowserVpn {
     }
 
     pub async fn connect(&mut self) -> Result<String, JsError> {
+        self.connect_inner(None).await
+    }
+
+    /// Execute a recovery dial. The caller installs the admitted endpoint first.
+    /// Incoming listeners and initial enrollment use their existing entry points.
+    pub async fn connect_with_budget(&mut self, budget_ms: u32) -> Result<String, JsError> {
+        self.path_recovery_needed = false;
+        #[cfg(feature = "relay-client")]
+        if self.relay_reservation.is_some() {
+            return Err(JsError::new(
+                "Recovery does not accept incoming relay sessions",
+            ));
+        }
+        if self.endpoints.direct.len()
+            + usize::from(self.endpoints.credential_relay_addr().is_some())
+            != 1
+        {
+            return Err(JsError::new(
+                "Recovery requires one outbound member endpoint",
+            ));
+        }
+        let budget = Duration::from_millis(u64::from(budget_ms)).min(CONNECT_TIMEOUT);
+        if budget.is_zero() {
+            return Err(self.connection_timeout());
+        }
+        self.connect_inner(Some(Instant::now() + budget)).await
+    }
+
+    async fn connect_inner(
+        &mut self,
+        recovery_deadline: Option<Instant>,
+    ) -> Result<String, JsError> {
         if let Some(checkpoint) = &mut self.checkpoint {
             checkpoint.approved_pending_backup = false;
         }
@@ -1065,6 +1115,12 @@ impl BrowserVpn {
         };
         let started = Instant::now();
         let mut deadline = started + budget;
+        if let Some(limit) = recovery_deadline {
+            deadline = deadline.min(limit);
+            if started >= deadline {
+                return Err(self.connection_timeout());
+            }
+        }
         if !self.swarm.is_connected(&self.peer) {
             self.clear_session();
             let addresses = if self.endpoints.direct.is_empty() {
@@ -1086,7 +1142,9 @@ impl BrowserVpn {
             #[cfg(feature = "relay-client")]
             let dial = {
                 let mut dial = dial;
-                if let Some(address) = self.endpoints.relay_dial_addr() {
+                if recovery_deadline.is_none()
+                    && let Some(address) = self.endpoints.relay_dial_addr()
+                {
                     let pending_checkpoint = self
                         .checkpoint
                         .as_ref()
@@ -1122,7 +1180,8 @@ impl BrowserVpn {
         if self.checkpoint.is_some() {
             // Transport fallback keeps the parent's dial budget. Snapshot
             // synchronization gets its own foreground budget after the dial.
-            deadline = Instant::now() + CHECKPOINT_SYNC_TIMEOUT;
+            let sync_deadline = Instant::now() + CHECKPOINT_SYNC_TIMEOUT;
+            deadline = recovery_deadline.map_or(sync_deadline, |limit| limit.min(sync_deadline));
         }
         while self.stream_mtu().is_none() || self.membership_sync.is_some() {
             if Instant::now() >= deadline {
