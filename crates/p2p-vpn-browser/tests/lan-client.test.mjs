@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFile, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
@@ -8,10 +9,8 @@ import { get } from 'node:http';
 
 test('portable server binds loopback and refuses unexpected hosts, methods and files', async t => {
   const source = dirname(fileURLToPath(import.meta.url));
-  const parent = resolve(source, '../../../target');
-  await mkdir(parent, { recursive: true });
-  // Preserve synthetic test files under target for inspection. No real keys.
-  const root = await mkdtemp(resolve(parent, 'browser-client-server-test-'));
+  const root = await mkdtemp(resolve(tmpdir(), 'browser-client-server-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
   await mkdir(resolve(root, 'pkg'));
   await copyFile(resolve(source, 'lan-client.mjs'), resolve(root, 'client.mjs'));
   await writeFile(resolve(root, 'index.html'), 'synthetic page');
