@@ -36,7 +36,8 @@ for artifact in p2p_vpn_browser.js p2p_vpn_browser.d.ts p2p_vpn_browser_bg.wasm 
 done
 install -m644 -- "$logo" "$P2P_VPN_APP_ASSETS/pkg/logo.svg"
 
-export P2P_VPN_TEST_NETNS=$(readlink /proc/self/ns/net)
+P2P_VPN_TEST_NETNS=$(readlink /proc/self/ns/net)
+export P2P_VPN_TEST_NETNS
 unshare --user --map-root-user --mount --net --pid --fork \
     --kill-child=SIGKILL --mount-proc \
     node --test --test-concurrency=1 \
