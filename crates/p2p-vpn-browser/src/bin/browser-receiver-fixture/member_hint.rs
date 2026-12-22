@@ -3,7 +3,7 @@ use libp2p::{
     core::transport::ListenerId,
     kad::{self, store::RecordStore},
 };
-use p2p_vpn::runtime::p2p::kademlia_peer_addresses_key;
+use p2p_vpn::runtime::test_fixtures::kademlia_peer_addresses_key;
 
 pub(super) fn initial_authority(
     config: &mut Config,

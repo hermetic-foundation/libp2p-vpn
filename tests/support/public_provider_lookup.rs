@@ -11,9 +11,11 @@ use p2p_vpn::{
     config::PUBLIC_IPFS_KADEMLIA_PROTOCOL,
     runtime::{
         forward::Forwarder,
-        p2p::{HostConfig, build_node, kademlia_rendezvous_key},
         packet_plane::PacketPlaneRuntime,
-        runner::{OverlayMembership, run_node_until_with_packet_io},
+        runner::OverlayMembership,
+        test_fixtures::{
+            HostConfig, build_node, kademlia_rendezvous_key, run_node_until_with_packet_io,
+        },
     },
 };
 use std::{env, fs, path::PathBuf, process::Command};

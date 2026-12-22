@@ -27,6 +27,7 @@ use crate::{
             kademlia_membership_records_key,
         },
     },
+    transport::first_peer_id as address_peer,
 };
 
 pub const PUBLIC_RELAY_CANDIDATE_LIMIT: usize = 8;
@@ -1801,13 +1802,6 @@ async fn wait_for_external_relay_reservation(
         listen_addr_reported,
         last_error,
     ))
-}
-
-fn address_peer(address: &Multiaddr) -> Option<Libp2pPeerId> {
-    address.iter().find_map(|protocol| match protocol {
-        Protocol::P2p(peer) => Some(peer),
-        _ => None,
-    })
 }
 
 fn relay_probe_discovery() -> DiscoveryConfig {

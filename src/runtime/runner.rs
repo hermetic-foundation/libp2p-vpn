@@ -1568,7 +1568,7 @@ impl ShutdownReason {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "test-fixtures"))]
 pub async fn run_node(
     node: P2pNode,
     forwarder: Forwarder,
@@ -1587,6 +1587,7 @@ pub async fn run_node(
     .await
 }
 
+#[cfg(feature = "test-fixtures")]
 pub async fn run_node_with_packet_io(
     node: P2pNode,
     forwarder: Forwarder,
@@ -1605,6 +1606,7 @@ pub async fn run_node_with_packet_io(
     .await
 }
 
+#[cfg(feature = "test-fixtures")]
 pub async fn run_node_with_platform(
     node: P2pNode,
     forwarder: Forwarder,
@@ -1639,6 +1641,7 @@ pub async fn run_node_with_platform(
     .await
 }
 
+#[cfg(feature = "test-fixtures")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RuntimeNodeOptions {
     pub mtu: u16,
@@ -1650,7 +1653,7 @@ pub struct RuntimeNodeOptions {
     pub auto_relay: AutoRelayConfig,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "test-fixtures"))]
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_node_until<Shutdown>(
@@ -1704,6 +1707,7 @@ where
     .await
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_node_until_with_packet_io<Shutdown>(
@@ -1757,6 +1761,7 @@ where
     .await
 }
 
+#[cfg(any(test, feature = "test-fixtures"))]
 #[allow(clippy::too_many_lines)]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_node_until_with_platform<Shutdown>(
@@ -26743,10 +26748,7 @@ fn record_path_established(
         PeerId::from_libp2p(peer),
         kind,
         relay_peer,
-        Some(initial_path_mtu(
-            kind,
-            u16::try_from(forwarder.mtu()).unwrap_or(u16::MAX),
-        )),
+        Some(kind.initial_mtu(u16::try_from(forwarder.mtu()).unwrap_or(u16::MAX))),
         path_origin_for_endpoint(endpoint),
         path_connection_role_for_endpoint(endpoint),
         endpoint.is_relayed(),
@@ -27130,21 +27132,7 @@ fn path_kind_for_endpoint(endpoint: &ConnectedPoint) -> PathKind {
         ConnectedPoint::Listener { local_addr, .. } => local_addr,
     };
 
-    if address
-        .iter()
-        .any(|protocol| matches!(protocol, Protocol::WebRTCDirect | Protocol::WebRTC))
-    {
-        return PathKind::DirectWebRtcStream;
-    }
-
-    if address
-        .iter()
-        .any(|protocol| matches!(protocol, Protocol::Quic | Protocol::QuicV1))
-    {
-        PathKind::DirectQuicStream
-    } else {
-        PathKind::DirectTcpStream
-    }
+    crate::transport::stream_path_kind(address)
 }
 
 // A simultaneous-open socket is outbound at both ends; use its negotiated role.
@@ -30088,23 +30076,6 @@ fn maybe_confirm_path_mtu_probe(
                 ("mtu", &mtu.to_string()),
             ],
         );
-    }
-}
-
-const fn initial_path_mtu(kind: PathKind, local_mtu: u16) -> u16 {
-    match kind {
-        PathKind::CircuitRelay => {
-            if local_mtu < 1_200 {
-                local_mtu
-            } else {
-                1_200
-            }
-        }
-        PathKind::DirectUdpDatagram
-        | PathKind::DirectQuicDatagram
-        | PathKind::DirectQuicStream
-        | PathKind::DirectTcpStream
-        | PathKind::DirectWebRtcStream => local_mtu,
     }
 }
 

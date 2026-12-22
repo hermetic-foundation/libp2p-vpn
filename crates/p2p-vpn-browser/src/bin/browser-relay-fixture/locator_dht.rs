@@ -5,7 +5,9 @@ use libp2p::{
     Multiaddr, PeerId, StreamProtocol, SwarmBuilder, kad, multiaddr::Protocol, noise,
     swarm::SwarmEvent, tcp, yamux,
 };
-use p2p_vpn::{config::PUBLIC_IPFS_KADEMLIA_PROTOCOL, runtime::p2p::kademlia_pairing_code_v2_key};
+use p2p_vpn::{
+    config::PUBLIC_IPFS_KADEMLIA_PROTOCOL, runtime::test_fixtures::kademlia_pairing_code_v2_key,
+};
 
 pub(super) type Wire = kad::Behaviour<kad::store::MemoryStore>;
 

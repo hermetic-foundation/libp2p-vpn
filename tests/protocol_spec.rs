@@ -8,7 +8,6 @@ use p2p_vpn::{
     route::{builtin_ipv4, builtin_ipv6},
     runtime::{
         control::{CONTROL_PROTOCOL, ControlCodec, ControlRequest, validate_capabilities},
-        p2p::{kademlia_peer_addresses_key, kademlia_rendezvous_key},
         packet::{PACKET_PROTOCOL, PacketCodec, PacketRejectionReason, PacketResponse},
     },
     wire::Frame,
@@ -27,8 +26,6 @@ struct Vectors {
     overlay_id: String,
     ipv4: String,
     ipv6: String,
-    provider_key: String,
-    address_key: String,
     pairing_test_code: String,
     locator_v1: String,
     locator_v2: String,
@@ -119,15 +116,6 @@ fn identity_and_discovery_vectors() {
     assert_eq!(overlay.to_string(), v.overlay_id);
     assert_eq!(builtin_ipv4(overlay).to_string(), v.ipv4);
     assert_eq!(builtin_ipv6(overlay).to_string(), v.ipv6);
-    assert_eq!(
-        kademlia_rendezvous_key(&v.network, None).as_ref(),
-        v.provider_key.as_bytes()
-    );
-    assert_eq!(
-        kademlia_peer_addresses_key(&v.network, None, peer).as_ref(),
-        v.address_key.as_bytes()
-    );
-
     let code: PairingCode = v.pairing_test_code.parse().unwrap();
     assert_eq!(code.locator(&v.network).unwrap(), v.locator_v1);
     assert_eq!(code.global_locator(), v.locator_v2);

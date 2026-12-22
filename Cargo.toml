@@ -56,6 +56,7 @@ allocation-review = []
 allocation-sizes = ["allocation-review", "stats_alloc/size-inventory"]
 battery-diagnostics = []
 demand-lifecycle-trial = []
+test-fixtures = []
 
 [lints.rust]
 unsafe_code = "forbid"

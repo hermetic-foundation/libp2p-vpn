@@ -44,10 +44,13 @@ use crate::{
         pinned_packet_stream,
         service::{self, ServiceCodec},
     },
+    transport::is_relayed as is_relayed_address,
 };
 
 #[cfg(test)]
 mod public_provider_tests;
+#[cfg(test)]
+mod record_key_vectors;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) mod managed_tcp;
@@ -714,12 +717,6 @@ fn should_seed_kademlia_address_book(discovery: &DiscoveryConfig, address: &Mult
 
 fn relay_reservation_listen_address(address: Multiaddr) -> Multiaddr {
     address
-}
-
-fn is_relayed_address(address: &Multiaddr) -> bool {
-    address
-        .iter()
-        .any(|protocol| matches!(protocol, Protocol::P2pCircuit))
 }
 
 fn relay_peer_addresses_from_reservations(reservations: &[Multiaddr]) -> Vec<(PeerId, Multiaddr)> {

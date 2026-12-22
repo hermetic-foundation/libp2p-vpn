@@ -45,7 +45,8 @@ console_error_panic_hook = "0.1"
 web-sys = { version = "0.3", features = ["AbortSignal", "BinaryType", "Event", "EventTarget", "Headers", "Location", "MessageEvent", "Navigator", "Request", "RequestInit", "RequestMode", "Response", "Storage", "WebSocket", "Window"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-p2p-vpn = { package = "libp2p-vpn", path = "../..", features = ["webrtc"] }
+# Native builds include the standalone browser test fixture binaries.
+p2p-vpn = { package = "libp2p-vpn", path = "../..", features = ["webrtc", "test-fixtures"] }
 libp2p-webrtc = { version = "=0.9.0-alpha.1", path = "../../vendor/libp2p-webrtc-0.9.0-alpha.1", features = ["tokio"] }
 rand = "0.8"
 tokio = { version = "1.53.1", features = ["full"] }

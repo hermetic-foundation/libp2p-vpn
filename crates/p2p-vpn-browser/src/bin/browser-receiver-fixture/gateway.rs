@@ -11,8 +11,9 @@ use libp2p::{
 use p2p_vpn::{
     config::PUBLIC_IPFS_KADEMLIA_PROTOCOL,
     identity::NodeIdentity,
-    peer_address_record,
-    runtime::p2p::{kademlia_peer_addresses_key, kademlia_rendezvous_key},
+    runtime::test_fixtures::{
+        kademlia_peer_addresses_key, kademlia_rendezvous_key, signed_peer_addresses_record,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -99,8 +100,9 @@ impl SignedRecord {
         Ok(Self {
             network: network.into(),
             member: member.peer_id.clone(),
-            value: peer_address_record::encode(network, None, member, addresses, now)
-                .map_err(debug_error)?,
+            value: signed_peer_addresses_record(network, member, addresses, now)
+                .map_err(debug_error)?
+                .value,
         })
     }
 }

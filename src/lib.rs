@@ -22,6 +22,7 @@ pub mod runtime;
 #[path = "runtime/browser_core.rs"]
 pub mod runtime;
 mod time;
+pub mod transport;
 pub mod wire;
 
 #[cfg(all(test, feature = "allocation-review"))]
@@ -119,6 +120,16 @@ pub enum PathKind {
 }
 
 impl PathKind {
+    /// Initial path MTU before any peer or path-specific measurements.
+    #[must_use]
+    pub const fn initial_mtu(self, local_mtu: u16) -> u16 {
+        if matches!(self, Self::CircuitRelay) && local_mtu > 1_200 {
+            1_200
+        } else {
+            local_mtu
+        }
+    }
+
     #[must_use]
     pub const fn default_score(self) -> u16 {
         match self {

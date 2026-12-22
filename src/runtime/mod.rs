@@ -1,3 +1,10 @@
+//! Native runtime entry points. Embedders start the runner with a VPN config,
+//! not an SDK-owned swarm.
+//!
+//! ```compile_fail
+//! use p2p_vpn::runtime::p2p::build_node;
+//! ```
+
 mod address_retention;
 pub mod bootstrap_check;
 #[cfg(target_os = "linux")]
@@ -18,7 +25,7 @@ pub mod lifecycle;
 pub mod membership_migration;
 pub mod membership_store;
 mod membership_sync_history;
-pub mod p2p;
+mod p2p;
 pub mod packet;
 pub mod packet_plane;
 pub mod pairing;
@@ -33,6 +40,8 @@ pub mod pinned_packet_stream;
 pub mod preferred_handoff;
 #[cfg(feature = "battery-diagnostics")]
 mod probe_diagnostics;
+#[cfg(test)]
+mod public_discovery_demand_tests;
 mod recovery_queries;
 pub mod remote;
 pub mod runner;
@@ -44,6 +53,8 @@ mod state_write_cleanup;
 mod state_write_cleanup;
 pub mod stream;
 pub mod stream_admission;
+#[cfg(feature = "test-fixtures")]
+pub mod test_fixtures;
 #[cfg(test)]
 mod test_io;
 pub mod tun;

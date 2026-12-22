@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use p2p_vpn::{
+use crate::{
     config::{Config, PUBLIC_IPFS_KADEMLIA_PROTOCOL},
     identity::NodeIdentity,
     runtime::{

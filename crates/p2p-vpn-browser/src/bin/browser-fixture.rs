@@ -13,9 +13,9 @@ use p2p_vpn::{
     membership::{MembershipRecordOptions, MembershipRole, issue_membership_record_at},
     runtime::{
         forward::Forwarder,
-        p2p::{HostConfig, build_node},
         packet_plane::PacketPlaneRuntime,
-        runner::{OverlayMembership, ShutdownReason, run_node_until_with_packet_io},
+        runner::{OverlayMembership, ShutdownReason},
+        test_fixtures::{HostConfig, build_node, run_node_until_with_packet_io},
         tun::{TunDevice, TunRuntimeConfig},
     },
 };

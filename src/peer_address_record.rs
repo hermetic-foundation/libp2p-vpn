@@ -2,6 +2,10 @@
 //!
 //! Verification authenticates address hints. Hosts still enforce their own
 //! transport, network egress, and dialing policies.
+//!
+//! ```compile_fail
+//! use p2p_vpn::peer_address_record::encode;
+//! ```
 
 use libp2p::{Multiaddr, PeerId, identity::PublicKey, multiaddr::Protocol};
 use serde::{Deserialize, Serialize};
@@ -72,7 +76,8 @@ impl std::fmt::Display for KademliaPeerAddressRecordError {
 }
 
 /// Encodes a version-1 record from addresses selected for publication by the caller.
-pub fn encode(
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) fn encode(
     network_name: &str,
     membership_tag: Option<&str>,
     identity: &NodeIdentity,
@@ -129,7 +134,7 @@ fn encode_until(
 /// The peer ID passed to `authorized` is not yet authenticated; a successful
 /// return also requires the public key to bind that ID and verify the signature.
 /// Unparseable addresses and addresses targeting a different peer are discarded.
-pub fn decode(
+pub(crate) fn decode(
     expected_network_name: &str,
     current_membership_tag: Option<&str>,
     previous_membership_tags: &[String],
