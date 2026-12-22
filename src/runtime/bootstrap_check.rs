@@ -610,7 +610,7 @@ fn diagnose_dcutr_failure(bootstrap: &BootstrapCheckReport) -> PublicRelayCandid
 struct PublicRelayProbeFailure {
     stage: PublicRelayCandidateFailureStage,
     message: String,
-    bootstrap: Option<BootstrapCheckReport>,
+    bootstrap: Option<Box<BootstrapCheckReport>>,
 }
 
 impl PublicRelayProbeFailure {
@@ -637,7 +637,7 @@ impl PublicRelayProbeFailure {
         Self {
             stage,
             message: message.into(),
-            bootstrap: Some(bootstrap),
+            bootstrap: Some(Box::new(bootstrap)),
         }
     }
 
@@ -1263,7 +1263,7 @@ pub async fn check_public_relay_candidates(
                 succeeded: false,
                 failure_stage: failure.stage,
                 error: Some(failure.message),
-                bootstrap: failure.bootstrap,
+                bootstrap: failure.bootstrap.map(|report| *report),
                 elapsed_millis,
             },
         };
