@@ -253,6 +253,22 @@ methods used by strict Linux routes. The SDK's lockfile already used 0.6.5.
 
 ## Acceptance checks
 
+On Linux, use the SDK Git object directory and a full SDK commit ID to
+exercise both sides of the extraction boundary:
+
+```sh
+bash scripts/test-sdk-native-consumer.sh "$(jj git root)" "$(jj log --no-graph -r @- -T commit_id)"
+```
+
+Use a clean Jujutsu workspace with the revision to test at `@-`. The
+[fixture](../../tests/native-sdk-consumer/main.rs) builds offline from
+two archives. Cache the locked dependencies for both revisions first.
+Each revision invites the other via signed files, restores the other
+revision's identity and checkpoint, and exchanges packets in both
+directions over direct TCP and a local circuit relay. The consumer
+uses neither the CLI nor transport fixture APIs. Run live offer
+acceptance separately with the app's namespace tests.
+
 Use the [standalone Android AAR smoke test](../../tests/android-aar/smoke/README.md)
 to check JNI loading and profile identity without the first-party app.
 The smoke test checks shared TUN planning without starting a tunnel.
