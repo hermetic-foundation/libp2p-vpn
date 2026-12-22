@@ -25,7 +25,7 @@ pub mod lifecycle;
 pub mod membership_migration;
 pub mod membership_store;
 mod membership_sync_history;
-mod p2p;
+pub(crate) mod p2p;
 pub mod packet;
 pub mod packet_plane;
 pub mod pairing;
