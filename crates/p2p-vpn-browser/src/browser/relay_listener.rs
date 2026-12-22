@@ -77,6 +77,28 @@ impl BrowserVpn {
             .map(|(reservation, _)| reservation.address.to_string())
     }
 
+    /// List effective legacy overlay members eligible for the additional slot.
+    pub async fn eligible_incoming_relay_members(&mut self) -> Result<String, JsError> {
+        if self.checkpoint.is_some() {
+            return Ok("[]".into());
+        }
+        self.open_membership_store().await?;
+        self.refresh_relay_authorization()?;
+        let Some((reservation, _)) = self.confirmed_reservation() else {
+            return Ok("[]".into());
+        };
+        let mut peers: Vec<_> = self
+            .forwarder
+            .effective_membership()
+            .overlay_members()
+            .map(|member| member.transport_peer)
+            .filter(|peer| self.eligible_relay_slot(reservation, *peer))
+            .map(|peer| peer.to_string())
+            .collect();
+        peers.sort_unstable();
+        Ok(serde_json::json!(peers).to_string())
+    }
+
     /// Opt in to one additional legacy member on the existing reservation.
     /// The exact peer must already be authorized by the committed membership.
     pub async fn allow_incoming_relay_member(&mut self, peer: &str) -> Result<(), JsError> {
@@ -91,13 +113,7 @@ impl BrowserVpn {
         let (reservation, _) = self
             .confirmed_reservation()
             .ok_or_else(|| JsError::new("No confirmed explicit relay reservation"))?;
-        if peer == self.peer
-            || peer == reservation.relay
-            || peer == *self.swarm.local_peer_id()
-            || reservation
-                .additional
-                .is_some_and(|current| current != peer)
-            || !self.forwarder.is_configured_transport_peer(peer)
+        if !self.eligible_relay_slot(reservation, peer)
             || !self
                 .forwarder
                 .effective_membership()
@@ -115,6 +131,14 @@ impl BrowserVpn {
         self.sessions.set_limit(2);
         self.additional_inbound.set(Some(peer));
         Ok(())
+    }
+
+    fn eligible_relay_slot(&self, reservation: &RelayReservation, peer: PeerId) -> bool {
+        peer != self.peer
+            && peer != reservation.relay
+            && peer != *self.swarm.local_peer_id()
+            && reservation.additional.is_none_or(|current| current == peer)
+            && self.forwarder.is_configured_transport_peer(peer)
     }
 
     #[cfg(feature = "test-hooks")]

@@ -201,14 +201,16 @@ test('two authorized native members share one reservation across a remote gracef
       await init();
       window.vpn = BrowserVpn.with_relay(JSON.stringify(session.config), '', session.route);
       const reservation = await window.vpn.reserve_relay();
+      const eligible = JSON.parse(await window.vpn.eligible_incoming_relay_members());
       let rejection;
       try {
         await window.vpn.allow_incoming_relay_member(session.outsider);
       } catch (error) {
         rejection = error.message;
       }
-      return { reservation, rejection };
+      return { reservation, rejection, eligible };
     }, { session, path: `/${glue}` });
+    assert.deepEqual(reservation.eligible, [session.additional_peer]);
     assert.match(reservation.rejection ?? '', /not authorized/);
     assert.equal(reservation.reservation,
       `${entrance}/p2p-circuit/p2p/${session.config.network.local_peer}`);
