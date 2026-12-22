@@ -40,6 +40,7 @@ export class BrowserClient {
     source?: string;
   }>;
   memberPlan(peer: Wasm.BrowserVpn): string | undefined;
+  memberFailureAction(peer: Wasm.BrowserVpn, options?: { incoming?: boolean }): 'keep' | 'close' | 'listen' | 'recover';
   connectMember(peer: Wasm.BrowserVpn, options?: {
     plan?: string;
     discover?: boolean;

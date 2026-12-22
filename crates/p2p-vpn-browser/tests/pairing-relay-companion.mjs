@@ -82,13 +82,13 @@ async function exercise(t, pinned) {
       const recovered = await page.evaluate(async ({ ip, port }) => {
         const { client, peer } = window;
         const deadline = performance.now() + 20_000;
-        while (!JSON.parse(peer.snapshot()).path_recovery_needed) {
+        while (client.memberFailureAction(peer) !== 'recover') {
           if (performance.now() >= deadline) throw Error('Expected actual member path loss');
           try {
             await peer.wait_foreground(new AbortController().signal, false, 500);
           } catch (error) {
             // A queued rejection can arrive before the close event; it is not path-loss proof.
-            if (!JSON.parse(peer.snapshot()).path_recovery_needed && error.message !== 'Rejected(UnexpectedPayload)') {
+            if (client.memberFailureAction(peer) !== 'recover' && error.message !== 'Rejected(UnexpectedPayload)') {
               throw error;
             }
           }

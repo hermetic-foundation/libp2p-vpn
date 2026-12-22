@@ -43,6 +43,11 @@ requests and prevent starting new calls, but a WASM operation already
 in flight must finish before the host closes or frees the peer.
 
 Trial dial budgets and transport handoff decisions remain in WASM.
+After a failed request or foreground wait, call
+`client.memberFailureAction(peer, { incoming })`. Set `incoming` for a local
+relay reservation. Only `recover` calls for outbound recovery. On `listen`,
+keep the reservation and read `authorized_incoming_members` from the snapshot
+for a shared listener. On `keep`, leave the session alone; on `close`, release it.
 `recover` neither replays an HTTP request nor treats admission denial as
 path loss. The host retains the decision to send a new request, to approve
 or retain credentials, to select a relay, and to publish a reservation.

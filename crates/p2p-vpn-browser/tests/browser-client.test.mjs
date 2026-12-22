@@ -8,6 +8,26 @@ const oldId = 'A'.repeat(32);
 const newId = 'B'.repeat(32);
 const json = (body, status = 200) => Response.json(body, { status });
 
+test('only lost outbound paths need recovery, never rejected requests or incoming members', () => {
+  const client = new BrowserClient({});
+  const peer = {
+    snapshot: () => JSON.stringify(state),
+    relay_reservation_address: () => reservation,
+  };
+  let reservation = relay;
+  let state = { authorized: true, path_recovery_needed: false };
+  assert.equal(client.memberFailureAction(peer), 'keep');
+  state.authorized = false;
+  assert.equal(client.memberFailureAction(peer), 'close');
+  state.path_recovery_needed = true;
+  assert.equal(client.memberFailureAction(peer), 'recover');
+  assert.equal(client.memberFailureAction(peer, { incoming: true }), 'listen');
+  state = { authorized: false, authorized_incoming_members: ['survivor'] };
+  assert.equal(client.memberFailureAction(peer, { incoming: true }), 'listen');
+  reservation = undefined;
+  assert.equal(client.memberFailureAction(peer, { incoming: true }), 'close');
+});
+
 test('code enrollment retries candidate misses, hands off the circuit and releases both leases', async () => {
   const events = [];
   class BrowserPairing {

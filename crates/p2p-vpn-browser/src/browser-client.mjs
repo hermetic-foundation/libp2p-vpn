@@ -212,6 +212,16 @@ export class BrowserClient {
     return this.#discovery ? peer.member_discovery_query?.() : undefined;
   }
 
+  memberFailureAction(peer, { incoming = false } = {}) {
+    const session = JSON.parse(peer.snapshot());
+    if (incoming) {
+      if (!peer.relay_reservation_address()) return 'close';
+      if (session.authorized_incoming_members || session.path_recovery_needed) return 'listen';
+    }
+    if (session.path_recovery_needed) return 'recover';
+    return session.authorized ? 'keep' : 'close';
+  }
+
   async *#pairingCandidates(address, locator, scoped, signal) {
     if (address) {
       yield { endpoint: address };
@@ -313,7 +323,7 @@ export class BrowserClient {
     try {
       session = await peer.connect();
     } catch (error) {
-      if (!JSON.parse(peer.snapshot()).path_recovery_needed) throw error;
+      if (this.memberFailureAction(peer) !== 'recover') throw error;
       const query = plan ?? (discover ? this.memberPlan(peer) : undefined);
       if (!query) throw error;
       session = await this.recover(peer, 'demand', query, { attemptedSource: source, signal, onFailure });
@@ -406,7 +416,7 @@ export class BrowserClient {
               if (remaining < 1) break;
               session = await peer.connect_with_budget(remaining, offered.has(relay));
             } catch (error) {
-              if (!JSON.parse(peer.snapshot()).path_recovery_needed) throw error;
+              if (this.memberFailureAction(peer) !== 'recover') throw error;
               failure = error;
               break;
             }
