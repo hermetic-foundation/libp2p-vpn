@@ -64,6 +64,8 @@ public final class NativeBridge {
 
     public static native String nativeResignMembership(String networkId);
 
+    static native String nativeFreshPairingOperationId();
+
     static native String nativePairRpc(String requestJson);
 
     public static native String nativePairRpcForNetwork(String networkId, String requestJson);

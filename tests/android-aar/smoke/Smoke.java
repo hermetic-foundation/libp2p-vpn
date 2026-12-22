@@ -6,8 +6,10 @@ import android.os.Bundle;
 import java.io.File;
 import java.net.InetAddress;
 import java.util.Arrays;
+import java.util.Base64;
 import org.hermeticfoundation.p2pvpn.AndroidTunPlan;
 import org.hermeticfoundation.p2pvpn.NativeBridge;
+import org.hermeticfoundation.p2pvpn.PairingOperationId;
 import org.json.JSONObject;
 
 public final class Smoke extends Instrumentation {
@@ -27,6 +29,12 @@ public final class Smoke extends Instrumentation {
         try {
             String phase = value("status", NativeBridge.nativeStatus()).getString("phase");
             require("stopped".equals(phase), "cold status is " + phase);
+
+            String operation = PairingOperationId.generate();
+            byte[] decoded = Base64.getUrlDecoder().decode(operation);
+            require(decoded.length == 16 && Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString(decoded).equals(operation), "invalid pairing operation ID");
+            require(!operation.equals(PairingOperationId.generate()), "reused pairing operation ID");
 
             JSONObject created = value("create", NativeBridge.nativeCreateProfile(NETWORK, ORIGINAL));
             String peer = created.getString("peer_id");

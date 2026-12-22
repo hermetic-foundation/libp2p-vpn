@@ -6,10 +6,15 @@ import org.hermeticfoundation.p2pvpn.AndroidProfile;
 import org.hermeticfoundation.p2pvpn.AndroidTunPlan;
 import org.hermeticfoundation.p2pvpn.ConnectedEnrollment;
 import org.hermeticfoundation.p2pvpn.NativeBridge;
+import org.hermeticfoundation.p2pvpn.PairingOperationId;
 import org.hermeticfoundation.p2pvpn.P2pVpnException;
 import org.hermeticfoundation.p2pvpn.PhysicalNetworkInventory;
 
 final class AndroidSdkConsumer {
+    String newOperation() throws P2pVpnException {
+        return PairingOperationId.generate();
+    }
+
     void profile(String config, String artifacts, String stateDirectory) throws P2pVpnException {
         NativeBridge.nativeCreateProfile("example", "phone");
         AndroidProfile.inspect(config);

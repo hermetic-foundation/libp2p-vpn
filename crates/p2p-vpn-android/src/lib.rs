@@ -1701,6 +1701,17 @@ mod android {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "system" fn Java_org_hermeticfoundation_p2pvpn_NativeBridge_nativeFreshPairingOperationId(
+        mut env: JNIEnv,
+        _class: JClass,
+    ) -> jstring {
+        jni_response(&mut env, |_| {
+            let id = p2p_vpn::runtime::pairing_sessions::fresh_pairing_operation_id();
+            Ok(serde_json::json!({ "operation_id": id }))
+        })
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "system" fn Java_org_hermeticfoundation_p2pvpn_NativeBridge_nativePairRpc(
         mut env: JNIEnv,
         _class: JClass,
