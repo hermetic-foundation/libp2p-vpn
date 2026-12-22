@@ -221,7 +221,7 @@ test('two authorized native members share one reservation across a remote gracef
       await window.vpn.allow_incoming_relay_member(peer);
       return {
         packet: packet && { source: Array.from(packet.slice(12, 16)), size: packet.length },
-        peers: JSON.parse(window.vpn.test_authorized_incoming_members()),
+        peers: JSON.parse(window.vpn.snapshot()).authorized_incoming_members,
       };
     }, session.additional_peer);
     assert.deepEqual(first, {
@@ -236,7 +236,7 @@ test('two authorized native members share one reservation across a remote gracef
         const packet = await window.vpn.receive_relay_packet(100);
         if (packet) packets.push({ source: Array.from(packet.slice(12, 16)), size: packet.length });
       }
-      return { packets, peers: JSON.parse(window.vpn.test_authorized_incoming_members()) };
+      return { packets, peers: JSON.parse(window.vpn.snapshot()).authorized_incoming_members };
     });
     assert.deepEqual(live.peers, [session.first_peer, session.additional_peer]);
     assert.deepEqual(live.packets, [
@@ -249,12 +249,12 @@ test('two authorized native members share one reservation across a remote gracef
       native.next().then(JSON.parse),
       page.evaluate(async first => {
         const deadline = performance.now() + 2_000;
-        while (JSON.parse(window.vpn.test_authorized_incoming_members()).includes(first)
+        while (JSON.parse(window.vpn.snapshot()).authorized_incoming_members.includes(first)
           && performance.now() < deadline) {
           await window.vpn.receive_relay_packet(25);
         }
         return {
-          peers: JSON.parse(window.vpn.test_authorized_incoming_members()),
+          peers: JSON.parse(window.vpn.snapshot()).authorized_incoming_members,
           reservation: window.vpn.relay_reservation_address(),
         };
       }, session.first_peer),
@@ -492,11 +492,10 @@ test('the browser app receives from two nominated relay members and keeps the su
     assert.equal(await page.locator('#relay-address').textContent(), reservation);
     await picker.selectOption(session.additional_peer);
     await allow.click();
-    await status.filter({ hasText: /^(Listening on relay|Waiting for peers)$/ }).waitFor();
-    const reportsBothMembers = await status.textContent() === 'Waiting for peers';
+    await status.filter({ hasText: /^Waiting for peers$/ }).waitFor();
     assert.equal(await picker.isVisible(), false);
     assert.equal(await page.locator('#additional-incoming-peer').textContent(), session.additional_peer);
-    assert.equal(await additional.textContent(), reportsBothMembers ? 'Waiting for peer' : 'Selected');
+    assert.equal(await additional.textContent(), 'Waiting for peer');
     await page.waitForFunction(() => {
       const { active } = window.foregroundWaits;
       return active?.deadline === null && performance.now() - active.since > 350;
@@ -515,9 +514,9 @@ test('the browser app receives from two nominated relay members and keeps the su
     await received.filter({ hasText: /^1$/ }).waitFor();
     assert.equal(await send.isEnabled(), true);
     native.child.stdin.write('start-second\n');
-    await waitStatus(reportsBothMembers ? '2 members connected' : 'Connected');
+    await waitStatus('2 members connected');
     await received.filter({ hasText: /^3$/ }).waitFor();
-    assert.equal(await additional.textContent(), reportsBothMembers ? 'Connected' : 'Selected');
+    assert.equal(await additional.textContent(), 'Connected');
 
     native.child.stdin.write('close-first\n');
     assert.deepEqual(JSON.parse(await native.next()), { first_closed: true });
@@ -533,11 +532,11 @@ test('the browser app receives from two nominated relay members and keeps the su
       };
       window.dispatchEvent(new Event('online'));
     }, session.first_peer);
-    await waitStatus(reportsBothMembers ? '1 member connected' : 'Listening on relay');
+    await waitStatus('1 member connected');
     assert.equal(await primary.textContent(), 'Waiting for peer');
-    assert.equal(await additional.textContent(), reportsBothMembers ? 'Connected' : 'Selected');
+    assert.equal(await additional.textContent(), 'Connected');
     assert.equal(await send.isDisabled(), true);
-    assert.equal(await status.getAttribute('data-connected'), String(reportsBothMembers));
+    assert.equal(await status.getAttribute('data-connected'), 'true');
     assert.equal(await page.locator('#relay-address').textContent(), reservation);
     native.child.stdin.end('send-second\n');
     assert.deepEqual(JSON.parse(await native.next()), { second_used_original_connection: true });

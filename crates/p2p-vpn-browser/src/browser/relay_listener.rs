@@ -142,17 +142,6 @@ impl BrowserVpn {
     }
 
     #[cfg(feature = "test-hooks")]
-    pub fn test_authorized_incoming_members(&self) -> String {
-        let peers: Vec<_> = std::iter::once(self.peer)
-            .chain(self.additional_relay_peer())
-            .filter_map(|peer| self.sessions.outbound(peer))
-            .filter(|selected| self.owns_shared_relay_binding(selected.binding))
-            .map(|selected| selected.binding.peer.to_string())
-            .collect();
-        serde_json::json!(peers).to_string()
-    }
-
-    #[cfg(feature = "test-hooks")]
     pub fn test_close_incoming_member(&mut self, peer: &str) -> Result<bool, JsError> {
         let peer = peer.parse::<PeerId>().map_err(debug_error)?;
         let binding = self
@@ -333,6 +322,15 @@ impl BrowserVpn {
             additional: None,
         });
         Ok(())
+    }
+
+    pub(super) fn authorized_incoming_members(&self) -> Vec<String> {
+        std::iter::once(self.peer)
+            .chain(self.additional_relay_peer())
+            .filter_map(|peer| self.sessions.outbound(peer))
+            .filter(|selected| self.owns_shared_relay_binding(selected.binding))
+            .map(|selected| selected.binding.peer.to_string())
+            .collect()
     }
 
     pub(super) fn additional_relay_peer(&self) -> Option<PeerId> {

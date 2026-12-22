@@ -961,7 +961,7 @@ impl BrowserVpn {
     }
 
     pub fn snapshot(&self) -> String {
-        serde_json::json!({
+        let snapshot = serde_json::json!({
             "local_peer_id": self.local_peer_id(),
             "remote_peer_id": self.peer.to_string(),
             "transport": match self.member_path() {
@@ -976,8 +976,15 @@ impl BrowserVpn {
             "membership_snapshot": self.synced_snapshot,
             "checkpoint": self.checkpoint.as_ref().and_then(|_| self.capabilities().ok()?.checkpoint),
             "counters": self.counters,
-        })
-        .to_string()
+        });
+        #[cfg(feature = "relay-client")]
+        if self.shared_relay() {
+            let mut snapshot = snapshot;
+            snapshot["authorized_incoming_members"] =
+                serde_json::json!(self.authorized_incoming_members());
+            return snapshot.to_string();
+        }
+        snapshot.to_string()
     }
 
     /// Read before replacing paths so the caller can retain all known candidates.
