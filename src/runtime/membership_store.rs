@@ -2,11 +2,10 @@
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::{
     fs::{self, File},
-    io::{self, Read as _, Write as _},
+    io::{self, Read as _},
     path::{Path, PathBuf},
 };
 
-use rand_core::{OsRng, RngCore as _};
 use serde::{Deserialize, Serialize};
 
 use crate::hostname::{
@@ -139,32 +138,15 @@ impl MembershipStateStore {
         }
         let _write_owner = super::state_write_cleanup::lock_and_retire(&self.path)?;
 
-        let file_name = self
-            .path
+        self.path
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(MembershipStateStoreError::InvalidFileName)?;
-        let mut nonce = [0_u8; 8];
-        OsRng.fill_bytes(&mut nonce);
-        let temporary_path = parent.join(format!(
-            ".{file_name}.{}.{}",
-            std::process::id(),
-            u64::from_be_bytes(nonce)
-        ));
-        let mut temporary = crate::private_fs::create_private_file(&temporary_path)?;
-        if let Err(error) = temporary
-            .write_all(bytes)
-            .and_then(|()| temporary.sync_all())
-        {
-            drop(temporary);
-            let _ = fs::remove_file(&temporary_path);
-            return Err(MembershipStateStoreError::Io(error));
-        }
-        drop(temporary);
-        if let Err(error) = fs::rename(&temporary_path, &self.path) {
-            let _ = fs::remove_file(&temporary_path);
-            return Err(MembershipStateStoreError::Io(error));
-        }
+        crate::private_fs::write_private(
+            &self.path,
+            bytes,
+            crate::private_fs::PrivateWrite::Replace,
+        )?;
         sync_parent(parent)?;
         Ok(())
     }

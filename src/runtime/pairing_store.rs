@@ -2,7 +2,7 @@
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::{
     fs::{self, File},
-    io::{self, Read as _, Write as _},
+    io::{self, Read as _},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
 };
@@ -185,32 +185,15 @@ impl PairingStateStore {
         }
         let stored = self.seal(bytes)?;
 
-        let file_name = self
-            .path
+        self.path
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or(PairingStateStoreError::InvalidFileName)?;
-        let mut nonce = [0_u8; 8];
-        OsRng.fill_bytes(&mut nonce);
-        let temporary_path = parent.join(format!(
-            ".{file_name}.{}.{}",
-            std::process::id(),
-            u64::from_be_bytes(nonce)
-        ));
-        let mut temporary = crate::private_fs::create_private_file(&temporary_path)?;
-        if let Err(error) = temporary
-            .write_all(&stored)
-            .and_then(|()| temporary.sync_all())
-        {
-            drop(temporary);
-            let _ = fs::remove_file(&temporary_path);
-            return Err(PairingStateStoreError::Io(error));
-        }
-        if let Err(error) = fs::rename(&temporary_path, &self.path) {
-            drop(temporary);
-            let _ = fs::remove_file(&temporary_path);
-            return Err(PairingStateStoreError::Io(error));
-        }
+        let temporary = crate::private_fs::publish_private(
+            &self.path,
+            &stored,
+            crate::private_fs::PrivateWrite::Replace,
+        )?;
         let parent_synced = sync_parent(parent)?;
         if parent_synced && let (Some(directory), Ok(metadata)) = (directory, temporary.metadata())
         {

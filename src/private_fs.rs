@@ -1,5 +1,98 @@
 //! Creation of private files. Windows uses protected DACLs, never Unix mode emulation.
-use std::{fs::File, io, path::Path};
+use std::{
+    ffi::OsString,
+    fs::{self, File},
+    io::{self, Read as _, Write as _},
+    path::Path,
+};
+
+use rand_core::{OsRng, RngCore as _};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivateWrite {
+    CreateNew,
+    Replace,
+}
+
+/// Publish a complete private file without writing through an existing link.
+/// Callers that require crash durability must also sync the containing directory.
+pub fn write_private(path: &Path, bytes: &[u8], mode: PrivateWrite) -> io::Result<()> {
+    publish_private(path, bytes, mode).map(drop)
+}
+
+// The pairing store uses the open handle to identify the exact file it committed.
+pub(crate) fn publish_private(path: &Path, bytes: &[u8], mode: PrivateWrite) -> io::Result<File> {
+    let mut name = OsString::from(".");
+    name.push(path.file_name().ok_or(io::ErrorKind::InvalidInput)?);
+    name.push(format!(".{}.{}", std::process::id(), OsRng.next_u64()));
+    let staging = path.with_file_name(name);
+    let mut file = create_private_file(&staging)?;
+    let result = (|| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        match mode {
+            PrivateWrite::CreateNew => fs::hard_link(&staging, path),
+            PrivateWrite::Replace => fs::rename(&staging, path),
+        }
+    })();
+    if result.is_err() || mode == PrivateWrite::CreateNew {
+        let _ = fs::remove_file(&staging);
+    }
+    result.map(|()| file)
+}
+
+#[cfg(unix)]
+pub fn ensure_private_directory(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::other("expected a real owner-only directory"));
+    }
+    Ok(())
+}
+
+/// Read an existing secret or report its absence. Never accept a symlink as a secret.
+pub fn read_private(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file() {
+        return Err(io::Error::other("secret file must be a regular file"));
+    }
+    #[cfg(unix)]
+    let mut file = {
+        use rustix::fs::{Mode, OFlags, open};
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+        let file = File::from(open(path, flags, Mode::empty())?);
+        let opened = file.metadata()?;
+        if metadata.dev() != opened.dev() || metadata.ino() != opened.ino() {
+            return Err(io::Error::other("secret file changed while opening"));
+        }
+        if opened.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::other("expected an owner-only file"));
+        }
+        file
+    };
+    #[cfg(windows)]
+    let mut file = {
+        let file = File::open(path)?;
+        validate_private(path)?;
+        if same_file::Handle::from_file(file.try_clone()?)? != same_file::Handle::from_path(path)? {
+            return Err(io::Error::other("secret file changed while opening"));
+        }
+        file
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
 
 #[cfg(unix)]
 pub fn create_private_file(path: &Path) -> io::Result<File> {
@@ -15,6 +108,35 @@ pub fn create_private_file(path: &Path) -> io::Result<File> {
 
 #[cfg(windows)]
 pub use windows::{create_private_file, ensure_private_directory, validate_private};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_publish_is_no_clobber_unless_explicitly_replaced() {
+        let root = std::env::temp_dir().join(format!("private-output-{}", OsRng.next_u64()));
+        ensure_private_directory(&root).unwrap();
+        let path = root.join("identity");
+        assert_eq!(read_private(&path).unwrap(), None);
+        write_private(&path, b"initial", PrivateWrite::CreateNew).unwrap();
+        assert_eq!(
+            write_private(&path, b"unexpected", PrivateWrite::CreateNew)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(read_private(&path).unwrap().unwrap(), b"initial");
+        write_private(&path, b"replacement", PrivateWrite::Replace).unwrap();
+        assert_eq!(read_private(&path).unwrap().unwrap(), b"replacement");
+        let directory = root.join("do-not-replace");
+        fs::create_dir(&directory).unwrap();
+        assert!(write_private(&directory, b"failure", PrivateWrite::Replace).is_err());
+        assert!(directory.is_dir());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
 
 #[cfg(windows)]
 pub(crate) mod windows {
