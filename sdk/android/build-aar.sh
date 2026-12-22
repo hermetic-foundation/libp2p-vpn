@@ -11,6 +11,12 @@ output="$1"
 native_lib_dir="$(realpath -- "$2")"
 shift 2
 
+platform="${ANDROID_HOME:?Set ANDROID_HOME to an installed Android SDK}/platforms/android-${ANDROID_COMPILE_SDK:-37.0}/android.jar"
+if [[ ! -f "$platform" ]]; then
+  echo "missing Android compile platform: $platform" >&2
+  exit 1
+fi
+
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 stage="$work/aar"
@@ -33,11 +39,17 @@ for abi in "$@"; do
   entries+=(-C "$stage" "$entry")
 done
 
-bridge=org/hermeticfoundation/p2pvpn/NativeBridge
-javac --release 8 -d "$work/classes" "$sdk_dir/java/$bridge.java"
+export LC_ALL=C
+mapfile -d '' sources < <(find "$sdk_dir/java" -name '*.java' -type f -print0 | sort -z)
+javac --release 8 -Xlint:all -Werror -classpath "$platform" -d "$work/classes" "${sources[@]}"
+mapfile -d '' classes < <(cd "$work/classes" && find . -name '*.class' -type f -printf '%P\0' | sort -z)
+class_entries=()
+for class in "${classes[@]}"; do
+  class_entries+=(-C "$work/classes" "$class")
+done
 export TZ=UTC
 jar_flags=(--create --no-manifest --date=2000-01-01T00:00:00Z)
-jar "${jar_flags[@]}" --file "$stage/classes.jar" -C "$work/classes" "$bridge.class"
+jar "${jar_flags[@]}" --file "$stage/classes.jar" "${class_entries[@]}"
 : > "$stage/R.txt"
 
 jar "${jar_flags[@]}" --file "$work/sdk.aar" \

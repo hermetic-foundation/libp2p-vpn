@@ -2,6 +2,7 @@ package example.consumer;
 
 import android.net.LinkProperties;
 import java.util.Arrays;
+import org.hermeticfoundation.p2pvpn.AndroidProfile;
 import org.hermeticfoundation.p2pvpn.AndroidTunPlan;
 import org.hermeticfoundation.p2pvpn.ConnectedEnrollment;
 import org.hermeticfoundation.p2pvpn.NativeBridge;
@@ -9,9 +10,9 @@ import org.hermeticfoundation.p2pvpn.P2pVpnException;
 import org.hermeticfoundation.p2pvpn.PhysicalNetworkInventory;
 
 final class AndroidSdkConsumer {
-    void profile(String config, String artifacts, String stateDirectory) {
+    void profile(String config, String artifacts, String stateDirectory) throws P2pVpnException {
         NativeBridge.nativeCreateProfile("example", "phone");
-        NativeBridge.nativeInspectProfile(config);
+        AndroidProfile.inspect(config);
         NativeBridge.nativeRenameProfile(config, "other-phone");
         NativeBridge.nativeApplyPairingArtifacts(config, artifacts, stateDirectory);
     }
@@ -24,6 +25,24 @@ final class AndroidSdkConsumer {
         NativeBridge.nativeNetworkChanged();
         NativeBridge.nativeStatus();
         NativeBridge.nativeStop();
+    }
+
+    void startWithLifecycle(String request, int detachedTunFd, Runnable onStatusChanged) {
+        NativeBridge.nativeStartNetworksWithListener(
+                request, detachedTunFd, new LifecycleListener(onStatusChanged));
+    }
+
+    private static final class LifecycleListener implements Runnable {
+        private final Runnable onStatusChanged;
+
+        LifecycleListener(Runnable onStatusChanged) {
+            this.onStatusChanged = onStatusChanged;
+        }
+
+        @Override
+        public void run() {
+            onStatusChanged.run();
+        }
     }
 
     void membership(String networkId, String request, String memberPeer, String code) {

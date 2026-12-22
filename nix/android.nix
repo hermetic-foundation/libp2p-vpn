@@ -79,6 +79,20 @@ let
   androidNdkRoot = "${androidHome}/ndk/${ndkVersion}";
 
   androidBindings = src + "/sdk/android";
+  androidJvmTestDependencies = [
+    (pkgs.fetchurl {
+      url = "https://repo.maven.apache.org/maven2/junit/junit/4.13.2/junit-4.13.2.jar";
+      hash = "sha256-jklbY0Rp1k+4rPo0laBly6zIoP/1XOHjEAe+TBbcV9M=";
+    })
+    (pkgs.fetchurl {
+      url = "https://repo.maven.apache.org/maven2/org/hamcrest/hamcrest-core/1.3/hamcrest-core-1.3.jar";
+      hash = "sha256-Zv3vkelzk0jfeglqo4SlaF9Oh1WEzOiThqekclHE2Ok=";
+    })
+    (pkgs.fetchurl {
+      url = "https://repo.maven.apache.org/maven2/org/json/json/20250517/json-20250517.jar";
+      hash = "sha256-PqYbKgbjHt8ckRNP6RBrDrsWYovhafPbdbx6Kwa0V5Y=";
+    })
+  ];
   rootManifest = src + "/Cargo.toml";
   rootLock = src + "/Cargo.lock";
   rootRustSource = src + "/src";
@@ -299,6 +313,7 @@ let
       pkgs.runCommand "libp2p-vpn-android-aar-${version}"
         {
           nativeBuildInputs = [ jdk ];
+          ANDROID_HOME = androidHome;
           passthru = {
             available = true;
             aarName = "libp2p-vpn-android.aar";
@@ -366,7 +381,10 @@ let
   androidCheck =
     pkgs.runCommand "${pname}-check"
       {
-        nativeBuildInputs = [ pkgs.binutils ];
+        nativeBuildInputs = [ jdk pkgs.binutils pkgs.unzip ];
+        ANDROID_HOME = androidHome;
+        ANDROID_BUILD_TOOLS = buildToolsVersion;
+        ANDROID_JVM_TEST_CLASSPATH = lib.concatMapStringsSep ":" toString androidJvmTestDependencies;
       }
       ''
         test -e ${androidRustTests}
@@ -425,9 +443,12 @@ let
         esac
         check_load_alignment "$x86_64_native" ${lib.escapeShellArg x86_64Abi}
 
+        bash ${src}/tests/android-aar/check.sh "${androidAar}/${androidAar.aarName}" \
+          "${androidNative}/lib" ${lib.escapeShellArgs abis}
+
         mkdir -p "$out"
         printf '%s\n' "$arm64_description" "$x86_64_description" > "$out/native-abi.txt"
-        printf '%s\n' native-only > "$out/scope.txt"
+        printf '%s\n' native-and-aar > "$out/scope.txt"
       '';
 in
 {
