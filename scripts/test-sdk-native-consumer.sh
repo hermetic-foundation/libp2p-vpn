@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Usage: bash scripts/test-sdk-native-consumer.sh GIT_DIR SDK_COMMIT [BASELINE_COMMIT]
+# Requires Linux, a Rust toolchain and the locked registry dependencies cached locally.
+set -euo pipefail
+umask 077
+
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+    echo "usage: $0 GIT_DIR SDK_COMMIT [BASELINE_COMMIT]" >&2
+    exit 2
+fi
+repo=$(realpath "$1")
+sdk=$2
+baseline=${3:-8938e991288438ab0ac7ffc91da05c003b9f923c}
+for rev in "$sdk" "$baseline"; do
+    if [[ ! "$rev" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "expected a full commit ID: $rev" >&2
+        exit 2
+    fi
+    git --git-dir="$repo" cat-file -e "$rev^{commit}"
+done
+
+fixture=$(realpath "$(dirname "$0")/../tests/native-sdk-consumer")
+scratch=$(mktemp -d /tmp/vpn-sdk.XXXXXXXX)
+if [[ ${SDK_CONSUMER_KEEP_SCRATCH:-0} == 1 ]]; then
+    printf 'Scratch workspace: %s\n' "$scratch"
+else
+    trap 'rm -rf -- "$scratch"' EXIT
+fi
+target=$(realpath -m "${CARGO_TARGET_DIR:-$scratch/target}")
+export CARGO_NET_OFFLINE=true
+export CARGO_TARGET_DIR="$target"
+
+mkdir -p "$scratch/consumer/sdk" "$scratch/baseline/examples"
+git --git-dir="$repo" archive "$sdk" | tar -x -C "$scratch/consumer/sdk"
+git --git-dir="$repo" archive "$baseline" | tar -x -C "$scratch/baseline"
+cp "$fixture/main.rs" "$fixture/Cargo.toml" "$scratch/consumer/"
+cp "$fixture/main.rs" "$scratch/baseline/examples/extraction_acceptance.rs"
+cp "$scratch/consumer/sdk/Cargo.lock" "$scratch/consumer/Cargo.lock"
+
+printf 'SDK commit: %s\nBaseline commit: %s\n' "$sdk" "$baseline"
+(
+    cd "$scratch/baseline"
+    cargo test --offline --locked --test protocol_spec
+    cargo build --offline --locked --example extraction_acceptance
+)
+(
+    cd "$scratch/consumer/sdk"
+    cargo test --offline --locked --test protocol_spec
+)
+(
+    cd "$scratch/consumer"
+    cargo build --offline
+)
+new="$target/debug/extraction-acceptance"
+old="$target/debug/examples/extraction_acceptance"
+for direction in current-invites baseline-invites; do
+    for route in direct relay; do
+        inviter=$new joiner=$old
+        if [[ "$direction" == baseline-invites ]]; then
+            inviter=$old joiner=$new
+        fi
+        mkdir "$scratch/$direction-$route"
+        (
+            cd "$scratch/$direction-$route"
+            printf '%s / %s\n' "$direction" "$route"
+            timeout 90s "$new" exercise "$inviter" "$joiner" "$route"
+        )
+    done
+done
