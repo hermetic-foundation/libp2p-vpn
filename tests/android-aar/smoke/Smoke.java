@@ -3,6 +3,10 @@ package example.aarsmoke;
 import android.app.Activity;
 import android.app.Instrumentation;
 import android.os.Bundle;
+import java.io.File;
+import java.net.InetAddress;
+import java.util.Arrays;
+import org.hermeticfoundation.p2pvpn.AndroidTunPlan;
 import org.hermeticfoundation.p2pvpn.NativeBridge;
 import org.json.JSONObject;
 
@@ -37,12 +41,34 @@ public final class Smoke extends Instrumentation {
                     NativeBridge.nativeInspectProfile(renamed.getString("config_json")));
             checkProfile("reinspect", reopened, RENAMED, peer);
 
-            result.putString("stream", "\nPASS Android AAR preserves peer identity across rename\n");
+            JSONObject second = value("create second overlay",
+                    NativeBridge.nativeCreateProfile("second-overlay", "second"));
+            String request = AndroidTunPlan.encodeRequest("10.42.0.9", "fd42::9", Arrays.asList(
+                    network("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", reopened),
+                    network("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", second)));
+            AndroidTunPlan plan = AndroidTunPlan.preflight(request);
+            require(plan.mtu == Math.min(reopened.getInt("mtu"), second.getInt("mtu")), "wrong TUN MTU");
+            require(plan.addresses.size() == 2, "unexpected TUN addresses");
+            require(plan.addresses.get(0).inetAddress.equals(InetAddress.getByName("10.42.0.9"))
+                    && plan.addresses.get(0).prefixLength == 32, "wrong presentation IPv4");
+            require(plan.addresses.get(1).inetAddress.equals(InetAddress.getByName("fd42::9"))
+                    && plan.addresses.get(1).prefixLength == 128, "wrong presentation IPv6");
+            require(plan.routes.size() == 2, "wrong shared TUN routes");
+
+            result.putString("stream", "\nPASS Android AAR preserves peer identity across rename"
+                    + "\nPASS Android AAR preflights a shared TUN for two overlays\n");
             finish(Activity.RESULT_OK, result);
         } catch (Exception | AssertionError | LinkageError failure) {
             result.putString("stream", "\nFAIL " + failure + "\n");
             finish(Activity.RESULT_CANCELED, result);
         }
+    }
+
+    private AndroidTunPlan.Network network(String id, JSONObject profile) throws Exception {
+        File directory = new File(getTargetContext().getNoBackupFilesDir(), id);
+        return new AndroidTunPlan.Network(id, profile.getString("config_json"),
+                new File(directory, "pairing-state.json").getAbsolutePath(),
+                new File(directory, "membership-state.json").getAbsolutePath());
     }
 
     private static JSONObject value(String operation, String json) throws Exception {

@@ -171,6 +171,8 @@ struct PreparedAndroidRuntimeNetwork {
 struct AndroidRuntimeValidation {
     networks: usize,
     mtu: u16,
+    addresses: Vec<AndroidCidr>,
+    routes: Vec<AndroidCidr>,
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -294,6 +296,15 @@ fn prepare_android_runtime_start(
 fn validate_android_runtime_start(request_json: &str) -> Result<AndroidRuntimeValidation, String> {
     let prepared = prepare_android_runtime_start(request_json)?;
     let network_count = prepared.networks.len();
+    let mut addresses =
+        android_primary_addresses(prepared.presentation.ipv4, prepared.presentation.ipv6);
+    let mut routes = android_builtin_routes();
+    for network in &prepared.networks {
+        for address in &network.tun.additional_addresses {
+            push_unique(&mut addresses, AndroidCidr::from(*address));
+        }
+        extend_android_routes(&mut routes, &network.tun);
+    }
     let network_specs = prepared
         .networks
         .into_iter()
@@ -312,6 +323,8 @@ fn validate_android_runtime_start(request_json: &str) -> Result<AndroidRuntimeVa
     Ok(AndroidRuntimeValidation {
         networks: network_count,
         mtu: prepared.tun_mtu,
+        addresses,
+        routes,
     })
 }
 
@@ -599,10 +612,7 @@ pub fn inspect_profile(config_json: &str) -> Result<AndroidProfile, String> {
     let tun = TunRuntimeConfig::from_config(&config)
         .map_err(|error| format!("invalid profile routes: {error:?}"))?;
 
-    let mut addresses = vec![
-        AndroidCidr::new(IpAddr::V4(tun.addresses.ipv4), 32),
-        AndroidCidr::new(IpAddr::V6(tun.addresses.ipv6), 128),
-    ];
+    let mut addresses = android_primary_addresses(tun.addresses.ipv4, tun.addresses.ipv6);
     addresses.extend(
         tun.additional_addresses
             .iter()
@@ -610,13 +620,8 @@ pub fn inspect_profile(config_json: &str) -> Result<AndroidProfile, String> {
             .map(AndroidCidr::from),
     );
 
-    let mut routes = vec![
-        AndroidCidr::new(IpAddr::V4(BUILTIN_IPV4_NETWORK), BUILTIN_IPV4_PREFIX),
-        AndroidCidr::new(IpAddr::V6(BUILTIN_IPV6_NETWORK), BUILTIN_IPV6_PREFIX),
-    ];
-    for route in tun.routes {
-        push_unique(&mut routes, AndroidCidr::from(route.prefix));
-    }
+    let mut routes = android_builtin_routes();
+    extend_android_routes(&mut routes, &tun);
 
     Ok(AndroidProfile {
         config_json: serde_json::to_string(&config)
@@ -629,6 +634,26 @@ pub fn inspect_profile(config_json: &str) -> Result<AndroidProfile, String> {
         addresses,
         routes,
     })
+}
+
+fn android_primary_addresses(ipv4: Ipv4Addr, ipv6: Ipv6Addr) -> Vec<AndroidCidr> {
+    vec![
+        AndroidCidr::new(IpAddr::V4(ipv4), 32),
+        AndroidCidr::new(IpAddr::V6(ipv6), 128),
+    ]
+}
+
+fn android_builtin_routes() -> Vec<AndroidCidr> {
+    vec![
+        AndroidCidr::new(IpAddr::V4(BUILTIN_IPV4_NETWORK), BUILTIN_IPV4_PREFIX),
+        AndroidCidr::new(IpAddr::V6(BUILTIN_IPV6_NETWORK), BUILTIN_IPV6_PREFIX),
+    ]
+}
+
+fn extend_android_routes(routes: &mut Vec<AndroidCidr>, tun: &TunRuntimeConfig) {
+    for route in &tun.routes {
+        push_unique(routes, AndroidCidr::from(route.prefix));
+    }
 }
 
 fn default_android_hostname(peer_id: &str) -> Result<String, String> {
@@ -3037,13 +3062,8 @@ mod tests {
             validate_android_runtime_start(&request.to_string()).expect("runtime preflight");
 
         assert_eq!(prepared.networks.len(), 2);
-        assert_eq!(
-            validation,
-            AndroidRuntimeValidation {
-                networks: 2,
-                mtu: 1_200,
-            }
-        );
+        assert_eq!(validation.networks, 2);
+        assert_eq!(validation.mtu, 1_200);
         assert_eq!(prepared.networks[0].id, ALPHA_NETWORK_ID);
         assert_eq!(prepared.networks[0].config.network.name, "alpha");
         assert_eq!(prepared.networks[1].id, BETA_NETWORK_ID);
@@ -3068,6 +3088,77 @@ mod tests {
                 .parse::<Ipv6Addr>()
                 .expect("presentation IPv6")
         );
+    }
+
+    #[test]
+    fn runtime_preflight_returns_the_shared_tun_configuration() {
+        let mut alpha: Config =
+            serde_json::from_str(&create_profile("alpha").unwrap().config_json).unwrap();
+        let mut beta: Config =
+            serde_json::from_str(&create_profile("beta").unwrap().config_json).unwrap();
+        alpha.network.vpn_ip = Some("192.0.2.10".to_owned());
+        beta.network.vpn_ip = Some("192.0.2.11".to_owned());
+        let alpha_peer = route_peer("10.60.0.0/16");
+        let beta_peer = route_peer("10.61.0.0/16");
+        let host_routes = |peer: &PeerConfig| {
+            p2p_vpn::runtime::tun::TunAddresses::for_peer(peer.id.parse().unwrap())
+        };
+        let alpha_peer_addresses = host_routes(&alpha_peer);
+        let beta_peer_addresses = host_routes(&beta_peer);
+        alpha.peers.push(alpha_peer);
+        beta.peers.push(beta_peer);
+        beta.interface.mtu = 1_200;
+        let request = runtime_start_request(vec![
+            runtime_network(
+                ALPHA_NETWORK_ID,
+                &serde_json::to_string(&alpha).unwrap(),
+                ALPHA_NETWORK_ID,
+            ),
+            runtime_network(
+                BETA_NETWORK_ID,
+                &serde_json::to_string(&beta).unwrap(),
+                BETA_NETWORK_ID,
+            ),
+        ]);
+
+        let preflight = serde_json::to_value(
+            validate_android_runtime_start(&request.to_string()).expect("runtime preflight"),
+        )
+        .unwrap();
+        let cidrs = |values: &[(&str, u8)]| {
+            serde_json::Value::Array(
+                values
+                    .iter()
+                    .map(|(ip, prefix)| serde_json::json!({"address": ip, "prefix_length": prefix}))
+                    .collect(),
+            )
+        };
+        assert_eq!(preflight["networks"], 2);
+        assert_eq!(preflight["mtu"], 1_200);
+        assert_eq!(
+            preflight["addresses"],
+            cidrs(&[
+                ("100.127.255.254", 32),
+                ("fd00:6879:7072:7370:ffff:ffff:ffff:fffe", 128),
+                ("192.0.2.10", 32),
+                ("192.0.2.11", 32),
+            ])
+        );
+        let routes = preflight["routes"].as_array().unwrap();
+        assert_eq!(routes.len(), 8);
+        let expected_routes = cidrs(&[
+            ("100.64.0.0", 16),
+            ("fd00:6879:7072:7370:6163:6500::", 96),
+            (&alpha_peer_addresses.ipv4.to_string(), 32),
+            (&alpha_peer_addresses.ipv6.to_string(), 128),
+            ("10.60.0.0", 16),
+            (&beta_peer_addresses.ipv4.to_string(), 32),
+            (&beta_peer_addresses.ipv6.to_string(), 128),
+            ("10.61.0.0", 16),
+        ]);
+        for route in expected_routes.as_array().unwrap() {
+            assert!(routes.contains(route), "{route}");
+        }
     }
 
     #[test]
