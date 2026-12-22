@@ -1,3 +1,5 @@
+mod enrollment;
+pub use enrollment::{EnrollmentArtifacts, default_pairing_instance_name};
 mod health;
 pub use health::RuntimeHealth;
 
@@ -207,12 +209,7 @@ impl fmt::Debug for PairRpcRequest {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PairRpcRoute {
-    pub prefix: String,
-    #[serde(default)]
-    pub metric: u16,
-}
+pub use crate::config::RouteConfig as PairRpcRoute;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -480,12 +477,7 @@ pub struct PairRpcMembershipRecordPayload {
     pub expires_at_unix_seconds: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PairRpcMembershipRole {
-    OverlayMember,
-    RouteAuthority,
-}
+pub use crate::membership::MembershipRole as PairRpcMembershipRole;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PairRpcError {
@@ -1846,6 +1838,25 @@ mod tests {
             artifacts_ready: false,
             failure: None,
         }
+    }
+
+    #[test]
+    fn enrollment_artifacts_preserve_the_v1_wire_and_reject_mismatched_identities() {
+        let original = completion_artifacts();
+        let encoded = serde_json::to_value(&original).unwrap();
+        assert_eq!(
+            encoded["nix"]["member_records"][0]["payload"]["revoked"],
+            false
+        );
+        let enrollment = EnrollmentArtifacts::try_from(original.clone()).unwrap();
+        assert_eq!(enrollment.member_records[0].payload.sequence, 7);
+        assert_eq!(
+            serde_json::to_value(PairRpcCompletionArtifacts::from(enrollment)).unwrap(),
+            encoded
+        );
+        let mut wrong = original;
+        wrong.nix.peer.id.push('x');
+        assert!(EnrollmentArtifacts::try_from(wrong).is_err());
     }
 
     fn completion_artifacts() -> PairRpcCompletionArtifacts {

@@ -99,13 +99,12 @@ use crate::{
             validate_membership_records_page,
         },
         control_socket::{
-            ControlSocket, DnsControlRequest, MAX_PAIR_RPC_RESPONSE_LEN, MembershipMutationResult,
-            PairRpcCandidate, PairRpcCompletionArtifacts, PairRpcDiagnostics,
-            PairRpcDiscoveryStage, PairRpcErrorCode, PairRpcFailure, PairRpcFailureCode,
-            PairRpcJoinStarted, PairRpcMembershipRecordPayload, PairRpcMembershipRole,
-            PairRpcNixPlan, PairRpcOpenStarted, PairRpcOperationStatus, PairRpcPeer, PairRpcPhase,
-            PairRpcReceipt, PairRpcRequest, PairRpcResponseEnvelope, PairRpcResult, PairRpcRole,
-            PairRpcRoute, PairRpcSignedMembershipRecord, PairRpcTransport, RuntimeControlReceiver,
+            ControlSocket, DnsControlRequest, EnrollmentArtifacts, MAX_PAIR_RPC_RESPONSE_LEN,
+            MembershipMutationResult, PairRpcCandidate, PairRpcCompletionArtifacts,
+            PairRpcDiagnostics, PairRpcDiscoveryStage, PairRpcErrorCode, PairRpcFailure,
+            PairRpcFailureCode, PairRpcJoinStarted, PairRpcOpenStarted, PairRpcOperationStatus,
+            PairRpcPeer, PairRpcPhase, PairRpcReceipt, PairRpcRequest, PairRpcResponseEnvelope,
+            PairRpcResult, PairRpcRole, PairRpcRoute, PairRpcTransport, RuntimeControlReceiver,
             RuntimeControlRequest, RuntimeNetworkChange, runtime_control_channel,
         },
         dns::{DnsRuntime, DnsRuntimeError},
@@ -6841,7 +6840,9 @@ fn handle_pair_rpc_request(
             forwarder.member_records(),
             store,
         )
-        .map(|artifacts| PairRpcResult::Artifacts(Box::new(artifacts))),
+        .map(|artifacts| {
+            PairRpcResult::Artifacts(Box::new(PairRpcCompletionArtifacts::from(artifacts)))
+        }),
         PairRpcRequest::PairAcknowledge {
             operation_id,
             transcript_sha256,
@@ -7203,7 +7204,7 @@ fn pairing_rpc_completion_artifacts(
     local_peer: &str,
     current_member_records: &[SignedMembershipRecord],
     store: Option<&PairingStateStore>,
-) -> Result<PairRpcCompletionArtifacts, PairRpcResponseEnvelope> {
+) -> Result<EnrollmentArtifacts, PairRpcResponseEnvelope> {
     if sessions.receipt(operation_id).is_some() {
         return Err(pair_rpc_error(
             PairRpcErrorCode::InvalidState,
@@ -7322,7 +7323,7 @@ fn pairing_rpc_completion_artifacts(
         None
     };
 
-    Ok(PairRpcCompletionArtifacts {
+    Ok(EnrollmentArtifacts {
         receipt: PairRpcReceipt {
             network_name: network_name.to_owned(),
             local_peer: local_peer.to_owned(),
@@ -7333,28 +7334,20 @@ fn pairing_rpc_completion_artifacts(
                 .completed_at_unix_seconds
                 .unwrap_or(response.issued_at_unix_seconds),
         },
-        nix: PairRpcNixPlan {
-            instance_name: default_pairing_instance_name(network_name),
-            network_name: network_name.to_owned(),
-            local_peer: local_peer.to_owned(),
-            assigned_vpn_ip: assigned_vpn_ip.clone(),
-            additional_local_routes: if role == PairRpcRole::Joiner {
-                pairing_rpc_routes_without_host(local_routes, assigned_vpn_ip.as_deref())
-            } else {
-                Vec::new()
-            },
-            peer: PairRpcPeer {
-                id: remote_peer,
-                name: None,
-                vpn_ip: remote_vpn_ip.clone(),
-                routes: pairing_rpc_routes_without_host(remote_routes, remote_vpn_ip.as_deref()),
-            },
-            member_records: artifact_member_records
-                .iter()
-                .map(pairing_rpc_membership_record)
-                .collect(),
-            membership_key_file,
+        assigned_vpn_ip: assigned_vpn_ip.clone(),
+        additional_local_routes: if role == PairRpcRole::Joiner {
+            pairing_rpc_routes_without_host(local_routes, assigned_vpn_ip.as_deref())
+        } else {
+            Vec::new()
         },
+        peer: PairRpcPeer {
+            id: remote_peer,
+            name: None,
+            vpn_ip: remote_vpn_ip.clone(),
+            routes: pairing_rpc_routes_without_host(remote_routes, remote_vpn_ip.as_deref()),
+        },
+        member_records: artifact_member_records,
+        membership_key_file,
     })
 }
 
@@ -7398,7 +7391,7 @@ fn pairing_rpc_member_routes(records: &[SignedMembershipRecord], peer: &str) -> 
                     .roles
                     .contains(&MembershipRole::RouteAuthority)
         })
-        .map(|record| config_routes_to_pair_rpc(record.payload.route_grants.clone()))
+        .map(|record| record.payload.route_grants.clone())
         .unwrap_or_default()
 }
 
@@ -7416,60 +7409,6 @@ fn pairing_rpc_routes_without_host(
         .into_iter()
         .filter(|route| host_prefix.as_deref() != Some(route.prefix.as_str()))
         .collect()
-}
-
-fn pairing_rpc_membership_record(record: &SignedMembershipRecord) -> PairRpcSignedMembershipRecord {
-    let payload = &record.payload;
-    PairRpcSignedMembershipRecord {
-        payload: PairRpcMembershipRecordPayload {
-            version: payload.version,
-            network_name: payload.network_name.clone(),
-            member_peer: payload.member_peer.clone(),
-            member_public_key: payload.member_public_key.clone(),
-            issuer_peer: payload.issuer_peer.clone(),
-            issuer_public_key: payload.issuer_public_key.clone(),
-            membership_epoch: payload.membership_epoch,
-            sequence: payload.sequence,
-            revoked: payload.revoked,
-            hostname: payload.hostname.clone(),
-            roles: payload
-                .roles
-                .iter()
-                .map(|role| match role {
-                    MembershipRole::OverlayMember => PairRpcMembershipRole::OverlayMember,
-                    MembershipRole::RouteAuthority => PairRpcMembershipRole::RouteAuthority,
-                })
-                .collect(),
-            route_grants: config_routes_to_pair_rpc(payload.route_grants.clone()),
-            issued_at_unix_seconds: payload.issued_at_unix_seconds,
-            expires_at_unix_seconds: payload.expires_at_unix_seconds,
-        },
-        signature: record.signature.clone(),
-    }
-}
-
-fn default_pairing_instance_name(network_name: &str) -> String {
-    let mut normalized = network_name
-        .chars()
-        .map(|character| {
-            if character.is_ascii_alphanumeric() || matches!(character, '.' | '_' | '-') {
-                character
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>();
-    if normalized.is_empty() {
-        return "vpn".to_owned();
-    }
-    if !normalized
-        .chars()
-        .next()
-        .is_some_and(|character| character.is_ascii_alphanumeric())
-    {
-        normalized.insert_str(0, "vpn-");
-    }
-    normalized
 }
 
 fn pairing_rpc_status(
@@ -7603,7 +7542,7 @@ fn pairing_rpc_status(
                         public_key_fingerprint: fingerprint,
                         requested_hostname,
                         requested_vpn_ip,
-                        requested_routes: config_routes_to_pair_rpc(requested_routes),
+                        requested_routes,
                     }),
                     false,
                     None,
@@ -7790,13 +7729,6 @@ fn pair_rpc_failure(
 fn pair_rpc_routes_to_config(
     routes: Vec<PairRpcRoute>,
 ) -> Result<Vec<RouteConfig>, PairRpcResponseEnvelope> {
-    let routes = routes
-        .into_iter()
-        .map(|route| RouteConfig {
-            prefix: route.prefix,
-            metric: route.metric,
-        })
-        .collect::<Vec<_>>();
     for route in &routes {
         route.prefix().map_err(|error| {
             pair_rpc_error(
@@ -7807,16 +7739,6 @@ fn pair_rpc_routes_to_config(
         })?;
     }
     Ok(routes)
-}
-
-fn config_routes_to_pair_rpc(routes: Vec<RouteConfig>) -> Vec<PairRpcRoute> {
-    routes
-        .into_iter()
-        .map(|route| PairRpcRoute {
-            prefix: route.prefix,
-            metric: route.metric,
-        })
-        .collect()
 }
 
 fn code_session_pair_rpc(error: CodePairingSessionError) -> PairRpcResponseEnvelope {
@@ -36120,6 +36042,7 @@ mod tests {
             Some(&store),
         )
         .expect("completion artifacts");
+        let artifacts = PairRpcCompletionArtifacts::from(artifacts);
 
         assert_eq!(artifacts.receipt.role, PairRpcRole::Inviter);
         assert_eq!(artifacts.receipt.local_peer, inviter.peer_id);
@@ -36273,6 +36196,7 @@ mod tests {
             Some(&store),
         )
         .expect("joiner artifacts");
+        let artifacts = PairRpcCompletionArtifacts::from(artifacts);
 
         assert_eq!(artifacts.receipt.role, PairRpcRole::Joiner);
         assert_eq!(artifacts.receipt.remote_peer, inviter.peer_id);
@@ -36307,7 +36231,7 @@ mod tests {
             Some(&preconfigured_store),
         )
         .expect("preconfigured joiner artifacts");
-        assert!(preconfigured.nix.membership_key_file.is_none());
+        assert!(preconfigured.membership_key_file.is_none());
         assert!(
             !preconfigured_path
                 .parent()
