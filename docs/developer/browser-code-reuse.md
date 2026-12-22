@@ -11,7 +11,12 @@ or supported profiles.
 | WebRTC Direct addresses | Callers repeated checks for numeric IP, UDP port, and certificate hash. | `path::webrtc` parses the prefix. Callers still enforce peer IDs, circuit suffixes, and LAN or public eligibility. |
 | Legacy membership pages | The browser and native runtime separately tracked cursors, advertised counts, and restart limits. | `runtime::control::MembershipSnapshotFetch` owns those transitions. Both runtimes use the shared inventory builder. |
 | Browser enrollment | Production compiled a convenience method used only by checkpoint tests. | The helper is test-only; production still calls the bound approval path. |
-| Outbound member recovery | Resetting the WebRTC session also discarded the browser's retry history. | The page retains one `BrowserMemberRecovery` for the member across transport resets. It uses the native runtime's `PeerRecovery` and `MemberLanQueries` to charge attempts, preserve the search through brief flaps, and park the member when the round is exhausted. |
+| Outbound member recovery | Resetting the WebRTC session also discarded the browser's retry history. | The SDK client retains one `BrowserMemberRecovery` per member across transport resets. It uses the shared `PeerRecovery` and `MemberLanQueries` to charge attempts, preserve the search through brief flaps, and park the member when the round is exhausted. |
+
+The [browser client](../../crates/p2p-vpn-browser/README.md) implements the
+companion calls, including challenge, renewal, replacement and release.
+Host code chooses the companion, decides whether to advertise and stores
+credentials. The gateway still enforces lease ownership on the server.
 
 ## What Stays Separate
 

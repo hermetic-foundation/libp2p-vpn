@@ -140,9 +140,17 @@ To build without Nix, use a Rust toolchain with the
 bash scripts/build-browser-sdk.sh /tmp/browser-sdk
 ```
 
-The output contains the JavaScript module, the WebAssembly file, and
-TypeScript declarations. An app serves the JS and WASM together. The SDK
-build does not copy the first-party UI or logo.
+The generated JS module exports the WASM bindings and
+[`BrowserClient`](../../crates/p2p-vpn-browser/README.md). Serve the module
+and WASM together. The package also includes TypeScript declarations and
+the client as a separate module. It has no first-party UI or logo.
+
+Supply the permitted companion endpoints and pass the user's choice of
+network, code or pinned address to the client. It manages lookup order,
+candidate retries, leases, publication and recovery. Supply visibility,
+cancellation and real demand; a parked result is not a request to poll.
+Use `eligible_incoming_relay_members` for a picker, not as a substitute for
+the connection's membership and packet admission checks.
 
 With the browser test dependencies installed, check the output in Chromium:
 
@@ -171,6 +179,10 @@ The [standalone page](../../crates/p2p-vpn-browser/tests/sdk-embedder.js)
 imports only the generated SDK module and WASM. The test checks authorized
 direct WebRTC and an HTTP round trip through the native TUN. It uses no
 first-party web assets and does not cover pairing, relay, or handoff.
+For a code-only join, HTTP over a circuit and recovery after a lost path,
+run the separate [companion test](../../crates/p2p-vpn-browser/tests/pairing-relay-companion.mjs)
+through the SDK's Linux browser harness. Use the split handoff test above
+to check candidate payload proof and old-client behavior.
 
 ### Test files to keep together
 
