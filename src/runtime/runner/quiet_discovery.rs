@@ -42,7 +42,10 @@ impl OfflineGate {
 
     pub(super) fn has_work_or_path(&self, peer: Libp2pPeerId, now: Instant) -> bool {
         self.busy.contains(&peer)
-            || self.queued_until.get(&peer).is_some_and(|expiry| expiry.is_fresh_at(now))
+            || self
+                .queued_until
+                .get(&peer)
+                .is_some_and(|expiry| expiry.is_fresh_at(now))
     }
 }
 

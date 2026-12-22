@@ -40,13 +40,13 @@ mod lifecycle;
 #[cfg(target_os = "linux")]
 #[path = "support/mixed_version_recovery.rs"]
 mod mixed_version;
+#[path = "support/physical_network_hint.rs"]
+mod physical_hint;
 #[cfg(all(target_os = "linux", feature = "test-fixtures"))]
 #[path = "support/public_provider_lookup.rs"]
 mod public_provider_lookup;
 #[path = "support/queue_expiry_on_access.rs"]
 mod queue_expiry_on_access;
-#[path = "support/physical_network_hint.rs"]
-mod physical_hint;
 #[path = "support/connection_recovery_quic.rs"]
 mod quic;
 #[path = "support/connection_recovery_relay.rs"]
