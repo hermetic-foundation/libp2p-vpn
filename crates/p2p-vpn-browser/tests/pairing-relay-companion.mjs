@@ -1,6 +1,6 @@
-// Use the built production app and native webrtc daemon from the same build.
+// Serve the production SDK in a standalone page on the native companion.
 // P2P_VPN_PAIRING_SEED: test binary from cargo test --test browser_public_pairing_seed --no-run.
-// Set P2P_VPN_BIN, P2P_VPN_RELAY_FIXTURE, P2P_VPN_APP_ASSETS, and optionally P2P_VPN_CHROMIUM.
+// Set P2P_VPN_BIN, P2P_VPN_RELAY_FIXTURE, P2P_VPN_PAIRING_PKG, and optionally P2P_VPN_CHROMIUM.
 // Export P2P_VPN_TEST_NETNS=$(readlink /proc/self/ns/net) before running via:
 // unshare --user --map-root-user --mount --net --pid --fork --kill-child=SIGKILL --mount-proc \
 //   node --test crates/p2p-vpn-browser/tests/pairing-relay-companion.mjs
@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
-import { mkdtemp, readFile, readlink, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readlink, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -74,7 +74,7 @@ test('real Chromium pairs through an independently verified public relay without
 async function exercise(t, pinned) {
   const env = process.env;
   const binary = env.P2P_VPN_BIN;
-  assert.ok(binary && env.P2P_VPN_PAIRING_SEED && env.P2P_VPN_APP_ASSETS);
+  assert.ok(binary && env.P2P_VPN_PAIRING_SEED && env.P2P_VPN_PAIRING_PKG);
   assert.match(env.P2P_VPN_TEST_NETNS ?? '', /^net:\[\d+\]$/);
   assert.notEqual(await readlink('/proc/self/ns/net'), env.P2P_VPN_TEST_NETNS);
   const cli = (...args) => execFileSync(binary, args, { encoding: 'utf8', timeout: 8000 });
@@ -164,7 +164,15 @@ async function exercise(t, pinned) {
   const dataPort = await dataServer.expect(/^(\d+)$/m, 'HTTP server bound to inviter VPN IP');
   const seed = inRemote(env.P2P_VPN_PAIRING_SEED, '--ignored', '--exact', 'serve_pairing_seed', '--nocapture');
   const bootstrap = await seed.expect(/^pairing-seed:(\S+)$/m, 'public DHT seed');
-  const host = processFixture(t, binary, 'browser-serve', '--assets', env.P2P_VPN_APP_ASSETS,
+  const assets = join(dir, 'assets');
+  await mkdir(join(assets, 'pkg'), { recursive: true });
+  await Promise.all([
+    writeFile(join(assets, 'app.html'), '<!doctype html><title>Standalone Browser SDK</title>'),
+    ...['app.js', 'app.css', 'pkg/logo.svg'].map(file => writeFile(join(assets, file), '\n')),
+    ...['p2p_vpn_browser.js', 'p2p_vpn_browser_bg.wasm'].map(file =>
+      copyFile(join(env.P2P_VPN_PAIRING_PKG, file), join(assets, 'pkg', file))),
+  ]);
+  const host = processFixture(t, binary, 'browser-serve', '--assets', assets,
     '--port', '0', '--bootstrap', bootstrap, ...(pinned ? ['--relay-entrance', entrance] : []));
   const url = await host.expect(/^Browser app: (http:\/\/127\.0\.0\.1:\d+\/app\.html)$/m,
     'companion URL');
@@ -182,7 +190,6 @@ async function exercise(t, pinned) {
   });
   try {
     await page.goto(url);
-    await page.getByRole('status').filter({ hasText: /^Disconnected$/ }).waitFor();
     const opened = pair('open', '--expires-in-seconds', '75');
     const locator = await page.evaluate(async code => {
       const sdk = await import('/pkg/p2p_vpn_browser.js');
@@ -198,12 +205,20 @@ async function exercise(t, pinned) {
     }
     seed.child.stdin.write(record.join(' ') + '\n');
     await seed.expect(/^pairing-provider-ready$/m, 'locator record');
-    await page.getByRole('button', { name: 'Pair code', exact: true }).click();
-    await page.getByLabel('Pairing code').fill(opened.code);
-    await page.getByLabel('Hostname').fill('chromium-companion-relay');
-    assert.equal(await page.getByLabel('Inviter address').inputValue(), '');
-    await page.getByRole('button', { name: 'Join network' }).click();
-    await page.getByRole('status').filter({ hasText: /^Waiting for approval$/ }).waitFor({ timeout: 25000 });
+    const connected = page.evaluate(async code => {
+      const sdk = await import('/pkg/p2p_vpn_browser.js');
+      window.client = new sdk.BrowserClient(sdk, {
+        pairingEndpoint: '/api/pairing/locator',
+        pairingLanEndpoint: '/api/pairing/lan',
+        discoveryEndpoint: '/api/discovery',
+      });
+      const { candidate } = await window.client.join({
+        code, hostname: 'chromium-companion-relay', onPending: () => { window.pending = true; },
+      });
+      window.peer = candidate;
+      return JSON.parse(await window.client.connectMember(candidate));
+    }, opened.code).then(session => ({ session }), error => ({ error }));
+    await page.waitForFunction(() => window.pending === true, null, { timeout: 25_000 });
     const before = await Promise.all(replies);
     const located = before.find(reply => reply.path === '/api/pairing/locator');
     assert.ok(located);
@@ -216,8 +231,11 @@ async function exercise(t, pinned) {
     const pending = pair('status', opened.operation_id);
     assert.equal(pending.phase, 'awaiting_approval');
     pair('approve', opened.operation_id, pending.candidate.approval_id);
-    await page.getByRole('status').filter({ hasText: /^Connected$/ }).waitFor({ timeout: 30000 });
-    assert.equal(await page.locator('#peer-id').textContent(), inviter);
+    const { session, error: connectError } = await connected;
+    if (connectError) throw connectError;
+    assert.equal(session.remote_peer_id, inviter);
+    assert.equal(session.authorized, true);
+    assert.equal(session.transport, 'circuit-relay');
     const observed = await Promise.all(replies);
     const handoff = observed.find(reply => reply.path === '/api/relay/handoff');
     const active = observed.find(reply => reply.path === '/api/relay/activate');
@@ -235,14 +253,17 @@ async function exercise(t, pinned) {
       lease_id: handoff.body.relay_lease_id, relay_address: handoff.body.relay_address,
     });
     assert.equal(observed.filter(reply => reply.path === '/api/pairing/locator').length, 1);
-    await page.locator('#ip').fill(INVITER_VPN);
-    await page.locator('#port').fill(dataPort);
-    await page.getByRole('button', { name: 'Send request' }).click();
-    await page.locator('#response').filter({ hasText: PAYLOAD }).waitFor({ timeout: 15000 });
+    const response = await page.evaluate(({ ip, port }) => window.peer.fetch_http(ip, port, '/'),
+      { ip: INVITER_VPN, port: Number(dataPort) });
+    assert.ok(response.endsWith(PAYLOAD), response);
     assert.equal(await udpPortAvailable(Number(port)), false);
     const release = page.waitForResponse(response => response.url().endsWith('/api/relay/release')
       && response.request().postDataJSON().lease_id === handoff.body.relay_lease_id);
-    await page.getByRole('button', { name: 'Disconnect', exact: true }).click();
+    await page.evaluate(async () => {
+      await window.peer.close();
+      await window.client.forgetPeer(window.peer);
+      window.peer.free();
+    });
     assert.equal((await release).status(), 200);
     const deadline = Date.now() + 2000;
     while (!await udpPortAvailable(Number(port))) {
@@ -250,11 +271,10 @@ async function exercise(t, pinned) {
       await delay(10);
     }
   } catch (error) {
-    const visible = await page.locator('#error').textContent().catch(() => '');
     const statuses = (await Promise.all(replies)).map(({ path, code, body }) => ({
       path, code, error: body?.error, addresses: body?.addresses?.length,
     }));
-    throw Error(`${error.message}\napp error: ${visible}\ncompanion: ${JSON.stringify(statuses)}\n${daemon.logs().slice(-4000)}`,
+    throw Error(`${error.message}\ncompanion: ${JSON.stringify(statuses)}\n${daemon.logs().slice(-4000)}`,
       { cause: error });
   }
 }

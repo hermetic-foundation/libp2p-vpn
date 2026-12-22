@@ -32,3 +32,5 @@ cargo build "${args[@]}"
 # Keep the artifact within the companion's asset budget.
 wasm-bindgen --target web --out-dir "$output" --remove-name-section \
     "$target/wasm32-unknown-unknown/debug/p2p_vpn_browser.wasm"
+cat crates/p2p-vpn-browser/src/browser-client.mjs >> "$output/p2p_vpn_browser.js"
+cat crates/p2p-vpn-browser/src/browser-client.d.ts >> "$output/p2p_vpn_browser.d.ts"

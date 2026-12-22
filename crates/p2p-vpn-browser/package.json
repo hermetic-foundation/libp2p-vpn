@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "test:e2e": "node tests/e2e.mjs"
+    "test:e2e": "node tests/e2e.mjs",
+    "test:client": "node --test tests/browser-client.test.mjs"
   },
   "devDependencies": { "playwright": "1.56.1" }
 }

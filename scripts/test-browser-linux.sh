@@ -33,6 +33,7 @@ if [[ -n ${P2P_VPN_APP_ASSETS:-} ]]; then
 fi
 cd "$(dirname -- "${BASH_SOURCE[0]}")/.."
 browser=crates/p2p-vpn-browser
+node --test "$browser/tests/browser-client.test.mjs"
 if [[ ! -d $browser/node_modules/playwright ]]; then
     printf 'Install the locked browser test dependencies with npm ci --prefix %s.\n' "$browser" >&2
     exit 1
@@ -85,6 +86,9 @@ isolated_underlay() {
     ' bash "$@"
 }
 
+P2P_VPN_BROWSER_SDK_DIR="$scratch/production" \
+    isolated_underlay node --test "$browser/tests/sdk-artifact.mjs"
+
 if runs relay; then
     isolated node --test "$browser/tests/browser-to-browser-relay.mjs"
     P2P_VPN_LOCATOR_PKG="$scratch/hooks" isolated bash -ec '
@@ -96,14 +100,12 @@ if runs relay; then
     ' bash "$browser/tests/code-locator-publication.mjs"
     P2P_VPN_UNPINNED_PKG="$scratch/hooks" \
         isolated_underlay node --test "$browser/tests/unpinned-code-inviter.mjs"
-    if [[ -n ${P2P_VPN_APP_ASSETS:-} ]]; then
-        pairing_seed=$(cargo test --locked -p libp2p-vpn --features webrtc \
-            --test browser_public_pairing_seed --no-run --message-format=json | jq -er '
-                select(.reason == "compiler-artifact" and .target.name == "browser_public_pairing_seed")
-                | .executable // empty
-            ')
-        P2P_VPN_PAIRING_SEED="$pairing_seed" isolated node --test "$browser/tests/pairing-relay-companion.mjs"
-    fi
+    pairing_seed=$(cargo test --locked -p libp2p-vpn --features webrtc \
+        --test browser_public_pairing_seed --no-run --message-format=json | jq -er '
+            select(.reason == "compiler-artifact" and .target.name == "browser_public_pairing_seed")
+            | .executable // empty
+        ')
+    P2P_VPN_PAIRING_SEED="$pairing_seed" isolated node --test "$browser/tests/pairing-relay-companion.mjs"
 fi
 if runs wire; then
     for scenario in receiver relay incoming-relay checkpoint-transfer; do

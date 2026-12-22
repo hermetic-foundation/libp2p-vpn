@@ -33,6 +33,11 @@ try {
         Invoke-Checked -Executable tar -Arguments @('-xzf', $archive, '-C', $toolsDirectory)
     }
     Invoke-Checked -Executable $bindgen -Arguments @('--target', 'web', '--out-dir', 'crates/p2p-vpn-browser/web/pkg', 'target/wasm32-unknown-unknown/debug/p2p_vpn_browser.wasm')
+    foreach ($pair in @(@('browser-client.mjs', 'p2p_vpn_browser.js'), @('browser-client.d.ts', 'p2p_vpn_browser.d.ts'))) {
+        $source = Join-Path $repo "crates/p2p-vpn-browser/src/$($pair[0])"
+        $destination = Join-Path $repo "crates/p2p-vpn-browser/web/pkg/$($pair[1])"
+        [IO.File]::AppendAllText($destination, [IO.File]::ReadAllText($source))
+    }
     if ($NativeFixture) {
         $previousPath = $env:PATH
         $previousFlags = $env:RUSTFLAGS

@@ -39,10 +39,31 @@ test('a standalone page loads the SDK and matches the pairing protocol vector', 
         await sdk.default();
         return {
           peerConstructor: typeof sdk.BrowserVpn,
+          client: typeof new sdk.BrowserClient(sdk).join,
           locator: sdk.pairing_code_v2_global_locator(code),
         };
       }, vector.pairing_test_code);
-      assert.deepEqual(result, { peerConstructor: 'function', locator: vector.locator_v2 });
+      assert.deepEqual(result, { peerConstructor: 'function', client: 'function', locator: vector.locator_v2 });
+      const recovery = await page.evaluate(async () => {
+        const sdk = await import('/p2p_vpn_browser.js');
+        const posts = [];
+        const client = new sdk.BrowserClient(sdk, {
+          discoveryEndpoint: '/discovery',
+          fetch: async (_path, request) => {
+            const query = JSON.parse(request.body);
+            posts.push(query.lan ? 'lan' : 'public');
+            return query.lan ? Response.json({ addresses: [], source: 'lan' })
+              : Response.json({ error: 'network_changed' }, { status: 409 });
+          },
+        });
+        const peer = { recovery_hints: () => '{"direct":[],"relay":null}' };
+        const plan = '{"lan":true,"kademlia":true}';
+        const first = await client.recover(peer, 'loss', plan);
+        const parked = await client.recover(peer, 'loss', plan);
+        await client.forgetPeer(peer);
+        return { first, parked, posts };
+      });
+      assert.deepEqual(recovery, { first: null, parked: null, posts: ['lan', 'public'] });
     } finally {
       await browser.close();
     }
