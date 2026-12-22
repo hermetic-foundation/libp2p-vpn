@@ -63,7 +63,7 @@ function processFixture(t, command, ...args) {
   };
 }
 
-test('real Chromium pairs through the companion and sends HTTP after relay handoff', {
+test('standalone Chromium pairs through the companion and recovers relay HTTP after path loss', {
   timeout: 95_000,
 }, t => exercise(t, true));
 
@@ -110,6 +110,11 @@ async function exercise(t, pinned) {
   const pid = await remote.expect(/^namespace:(\d+)$/m, 'remote namespace');
   ip('link', 'set', 'lo', 'up');
   ip('link', 'add', 'gateway-peer', 'type', 'veth', 'peer', 'name', 'relay-peer', 'netns', pid);
+  t.after(() => {
+    if (JSON.parse(ip('-j', 'link', 'show')).some(link => link.ifname === 'gateway-peer')) {
+      ip('link', 'del', 'gateway-peer');
+    }
+  });
   ip('link', 'set', 'gateway-peer', 'addrgenmode', 'none');
   ip('addr', 'add', `${LOCAL}/24`, 'dev', 'gateway-peer');
   ip('link', 'set', 'gateway-peer', 'up');
@@ -158,7 +163,7 @@ async function exercise(t, pinned) {
   }
   const dataServer = inRemote(process.execPath, '--input-type=module', '-e',
     `import { createServer } from 'node:http'; createServer((request, response) => {
-      response.end(${JSON.stringify(PAYLOAD)});
+      response.end(${JSON.stringify(PAYLOAD)} + request.url);
     }).listen(0, process.argv[1], function () { console.log(this.address().port); });`,
     INVITER_VPN);
   const dataPort = await dataServer.expect(/^(\d+)$/m, 'HTTP server bound to inviter VPN IP');
@@ -167,7 +172,7 @@ async function exercise(t, pinned) {
   const assets = join(dir, 'assets');
   await mkdir(join(assets, 'pkg'), { recursive: true });
   await Promise.all([
-    writeFile(join(assets, 'app.html'), '<!doctype html><title>Standalone Browser SDK</title>'),
+    writeFile(join(assets, 'app.html'), '<!doctype html><head><title>Standalone Browser SDK</title></head>'),
     ...['app.js', 'app.css', 'pkg/logo.svg'].map(file => writeFile(join(assets, file), '\n')),
     ...['p2p_vpn_browser.js', 'p2p_vpn_browser_bg.wasm'].map(file =>
       copyFile(join(env.P2P_VPN_PAIRING_PKG, file), join(assets, 'pkg', file))),
@@ -180,6 +185,20 @@ async function exercise(t, pinned) {
     ? { executablePath: env.P2P_VPN_CHROMIUM } : { channel: 'chrome' });
   t.after(() => browser.close());
   const page = await browser.newPage();
+  if (pinned) {
+    await page.addInitScript(() => {
+      window.relayConnections = [];
+      window.RTCPeerConnection = new Proxy(window.RTCPeerConnection, {
+        construct(target, args, newTarget) {
+          const connection = Reflect.construct(target, args, newTarget);
+          window.relayConnections.push(connection);
+          return connection;
+        },
+      });
+    });
+  }
+  const loaded = new Set();
+  page.on('request', request => loaded.add(new URL(request.url()).pathname));
   const replies = [];
   page.on('response', response => {
     const path = new URL(response.url()).pathname;
@@ -255,18 +274,51 @@ async function exercise(t, pinned) {
     assert.equal(observed.filter(reply => reply.path === '/api/pairing/locator').length, 1);
     const response = await page.evaluate(({ ip, port }) => window.peer.fetch_http(ip, port, '/'),
       { ip: INVITER_VPN, port: Number(dataPort) });
-    assert.ok(response.endsWith(PAYLOAD), response);
+    assert.ok(response.endsWith(PAYLOAD + '/'), response);
     assert.equal(await udpPortAvailable(Number(port)), false);
+    let lastHandoff = handoff;
+    if (pinned) {
+      const input = { ip: INVITER_VPN, port: Number(dataPort) };
+      const recovered = await page.evaluate(async ({ ip, port }) => {
+        const { client, peer } = window;
+        const active = window.relayConnections.filter(peer => peer.connectionState === 'connected');
+        if (active.length !== 1) throw Error('Expected one active relay connection');
+        active[0].close();
+        const deadline = performance.now() + 20_000;
+        while (!JSON.parse(peer.snapshot()).path_recovery_needed) {
+          if (performance.now() >= deadline) throw Error('Expected actual member path loss');
+          try {
+            await peer.wait_foreground(new AbortController().signal, false, 500);
+          } catch (error) {
+            if (!JSON.parse(peer.snapshot()).path_recovery_needed) throw error;
+          }
+        }
+        const session = await client.recover(peer, 'demand', client.memberPlan(peer));
+        if (!session) throw Error('Fresh HTTP demand did not recover the enrolled peer');
+        return { session: JSON.parse(session), response: await peer.fetch_http(ip, port, '/after') };
+      }, input);
+      assert.equal(recovered.session.authorized, true);
+      assert.equal(recovered.session.remote_peer_id, inviter);
+      assert.equal(recovered.session.transport, 'circuit-relay');
+      assert.match(recovered.response, /^HTTP\/1\.1 200 OK\r\n/);
+      assert.ok(recovered.response.endsWith(PAYLOAD + '/after'), recovered.response);
+      lastHandoff = (await Promise.all(replies)).filter(reply => reply.path === '/api/relay/handoff').at(-1);
+      assert.equal(lastHandoff.code, 200);
+      assert.equal(lastHandoff.request.lease_id, handoff.body.relay_lease_id);
+      assert.notEqual(lastHandoff.body.relay_lease_id, handoff.body.relay_lease_id);
+    }
+    assert.ok(!loaded.has('/app.js'));
     const release = page.waitForResponse(response => response.url().endsWith('/api/relay/release')
-      && response.request().postDataJSON().lease_id === handoff.body.relay_lease_id);
+      && response.request().postDataJSON().lease_id === lastHandoff.body.relay_lease_id);
     await page.evaluate(async () => {
       await window.peer.close();
       await window.client.forgetPeer(window.peer);
       window.peer.free();
     });
     assert.equal((await release).status(), 200);
+    const finalPort = Number(lastHandoff.body.relay_address.split('/')[4]);
     const deadline = Date.now() + 2000;
-    while (!await udpPortAvailable(Number(port))) {
+    while (!await udpPortAvailable(finalPort)) {
       assert.ok(Date.now() < deadline, 'the replacement UDP port must close after disconnect');
       await delay(10);
     }

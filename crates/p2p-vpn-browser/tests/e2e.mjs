@@ -1,9 +1,10 @@
-import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { hostname, networkInterfaces } from 'node:os';
 
+const { chromium } = createRequire(import.meta.url)('playwright');
 const url = process.env.P2P_VPN_BROWSER_URL || 'http://127.0.0.1:8787';
 const browser = await chromium.launch({ channel: process.env.P2P_VPN_BROWSER_CHANNEL || 'chrome', headless: true });
 const page = await browser.newPage();

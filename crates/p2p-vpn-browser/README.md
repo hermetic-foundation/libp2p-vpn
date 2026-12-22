@@ -2,8 +2,9 @@
 
 The generated `p2p_vpn_browser.js` exports both the WASM bindings and
 `BrowserClient`. Serve it with `p2p_vpn_browser_bg.wasm`. No application
-script is needed. The companion endpoints use same-origin requests; pass
-only endpoints the host has enabled.
+script is needed. The package also ships `browser-client.mjs` and
+`browser-client.d.ts` separately. The companion endpoints use same-origin
+requests; pass only endpoints the host has enabled.
 
 ```js
 import * as sdk from './p2p_vpn_browser.js';

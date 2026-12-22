@@ -15,12 +15,13 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
-import { chromium } from 'playwright';
 
+const { chromium } = createRequire(import.meta.url)('playwright');
 const appRoot = process.env.P2P_VPN_APP_ASSETS;
 const skipApp = !appRoot && 'set P2P_VPN_APP_ASSETS to run app cases';
 

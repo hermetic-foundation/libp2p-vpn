@@ -36,6 +36,7 @@ try {
     foreach ($pair in @(@('browser-client.mjs', 'p2p_vpn_browser.js'), @('browser-client.d.ts', 'p2p_vpn_browser.d.ts'))) {
         $source = Join-Path $repo "crates/p2p-vpn-browser/src/$($pair[0])"
         $destination = Join-Path $repo "crates/p2p-vpn-browser/web/pkg/$($pair[1])"
+        Copy-Item -LiteralPath $source -Destination (Split-Path -Parent $destination)
         [IO.File]::AppendAllText($destination, [IO.File]::ReadAllText($source))
     }
     if ($NativeFixture) {

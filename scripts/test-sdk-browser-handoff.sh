@@ -30,7 +30,8 @@ for asset in "$app_web"/*; do
         cp -R -- "$asset" "$P2P_VPN_APP_ASSETS/"
     fi
 done
-for artifact in p2p_vpn_browser.js p2p_vpn_browser_bg.wasm; do
+for artifact in p2p_vpn_browser.js p2p_vpn_browser.d.ts p2p_vpn_browser_bg.wasm \
+    p2p_vpn_browser_bg.wasm.d.ts browser-client.mjs browser-client.d.ts; do
     install -m644 -- "$sdk_pkg/$artifact" "$P2P_VPN_APP_ASSETS/pkg/$artifact"
 done
 install -m644 -- "$logo" "$P2P_VPN_APP_ASSETS/pkg/logo.svg"
