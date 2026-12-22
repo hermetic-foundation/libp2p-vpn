@@ -13,7 +13,7 @@ The [Kademlia workstream](kademlia-workstream-acceptance.md) is complete through
 RM-1 at `ceb6e4e2`. The bounded
 [recovery timer and event ownership review](recovery-event-ownership-review.md)
 is also complete. The [pairing/session](pairing-session-lifecycle-review.md) and
-[Android lifecycle](android-lifecycle-audit.md) reviews are complete within their
+[Android lifecycle](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-audit.md) reviews are complete within their
 documented limits. Sustained resource attribution and final platform acceptance remain.
 
 ## Completion Criteria
@@ -390,7 +390,7 @@ A standalone JVM reproducer confirms the discarded cleanup. A second model shows
 why merely delaying unscoped cleanup can stop a replacement process-global runtime.
 Neither result is an Android device or JNI end-to-end reproduction.
 
-The [Android lifecycle review](android-lifecycle-review.md) records source references,
+The [Android lifecycle review](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-review.md) records source references,
 reproduction steps, and the process-wide ownership implementation. Five owner tests
 cover teardown ordering, replacement isolation, retired admission, and timer cleanup.
 The current-source API 35 emulator passed always-on ownership, APK replacement,

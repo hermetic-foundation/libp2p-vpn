@@ -35,13 +35,14 @@ that private discovery is free of unnecessary public-discovery work.
 
 ## Commands
 
-Run inside `nix develop`, with build concurrency limited:
+Run from the pinned `libp2p-vpn` SDK checkout inside `nix develop`.
+Both the fixture binary and this driver belong to the SDK.
 
 ```bash
 export CARGO_BUILD_JOBS=2
-test_binary=$(cargo test -p p2p-vpn-android-e2e-fixture \
+test_binary=$(cargo test --offline --locked -p p2p-vpn-android-e2e-fixture \
   --no-run --message-format=json | jq -r \
-  'select(.reason == "compiler-artifact" and .profile.test) | .executable // empty')
+  'select(.reason == "compiler-artifact" and .target.name == "p2p-vpn-android-e2e-fixture" and .profile.test) | .executable // empty')
 bash scripts/private-discovery-restart.sh "$test_binary"
 ```
 

@@ -11,7 +11,7 @@
 | Battery acceptance | Measured 10x idle-cellular efficiency with feature preservation; not yet demonstrated |
 
 This document is the implementation contract, not evidence of deployed behavior.
-The [combined isolation report](android-cellular-combined-isolation.md) reproduces
+The [combined isolation report](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-cellular-combined-isolation.md) reproduces
 high idle cellular power but does not identify the exact remaining packet source.
 
 - [Retirement ownership and fences](demand-lifecycle-retirement.md)

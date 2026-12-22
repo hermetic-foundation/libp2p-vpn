@@ -121,5 +121,5 @@ Base32 of the complete 32-byte overlay ID.
 
 Answer A and AAAA from authorized overlay host addresses. Do not forward
 unresolvable overlay names to public resolvers. The
-[DNS behavior](../../user/dns.md) defines name precedence, suffix isolation,
+[DNS behavior](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/user/dns.md) defines name precedence, suffix isolation,
 and collision handling.

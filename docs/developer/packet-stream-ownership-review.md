@@ -86,7 +86,7 @@ must leave a newer request intact, free capacity, and preserve paths and metrics
 - All 12 stale-response combinations pass, including duplicate delivery and newer-request isolation.
 - Workspace: 1,225 passed, 18 opt-in tests ignored; required Clippy groups, changed-file formatting, and Nix source parity pass.
 - Non-fatal style warnings remain, including the new regression's function length.
-- Namespace rerun: all 11 pass after correcting [relay-LAN test isolation](testing.md#namespace-e2e); retain the original 10/11 result separately.
+- Namespace rerun: all 11 pass after correcting [relay-LAN test isolation](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/testing.md#namespace-e2e); retain the original 10/11 result separately.
 - Logs: `/tmp/p2p-vpn-review-stale-packet-*`.
 
 ### Direct TCP Selection

@@ -8,12 +8,12 @@ The initial source review preceded regression work. A2 is now reproduced and
 fixed with JVM and native-failure emulator coverage. A1 and A3 are fixed with
 emulator instrumentation. Broader platform and resource gates remain open.
 
-The [bounded Android lifecycle audit](android-lifecycle-audit.md) completes
+The [bounded Android lifecycle audit](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-audit.md) completes
 current-source reconciliation at `518929b3`, including reruns of A1-A3 and
 additional cancellation, binding and permission-recovery fixes AL1-AL4.
 
 Successful workflow tests do not exercise every event ordering. Unresolved cases
-remain open even when the [network workflow](android-network-workflow-review.md) or
+remain open even when the [network workflow](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-network-workflow-review.md) or
 [multi-network scenario](android-multi-network-review.md) passes.
 
 ## Findings
@@ -69,7 +69,7 @@ startup are real; this does not test delivery of a pending system Binder start.
 - Logs: `/tmp/p2p-vpn-review-stop-owner-{before,after}.txt`.
 - Final runner: `superseded_stop=passed`, `passed=true`, result code `-1`.
 - Unit tests, lint, debug APK, and instrumentation APK assembly passed offline.
-- Add `-e superseded_stop true` to the [lifecycle runner](android-lifecycle-review.md#run-it).
+- Add `-e superseded_stop true` to the [lifecycle runner](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-review.md#run-it).
 
 | Tested artifact | SHA-256 |
 | --- | --- |
@@ -142,7 +142,7 @@ After restoring the branch and rebuilding, the combined scenario passed again.
 | Instrumentation APK | `275ebdee2f8f2bbc8d07e69af1840acdb868b2714310124ee1ee3bf5209be640` |
 | Unstripped x86_64 JNI | `1873e08e5f6f010d380e22b0185b8f0e0cd30a691f7a68154f1104ffb5d74ced` |
 
-Add `-e health_poll true` to the [lifecycle runner](android-lifecycle-review.md#run-it).
+Add `-e health_poll true` to the [lifecycle runner](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-review.md#run-it).
 Require `health_poll=passed`, `passed=true`, and `INSTRUMENTATION_CODE: -1`;
 ADB may return success even when the test fails.
 
@@ -193,7 +193,7 @@ The harness now uses `startService` for its bound-service debug setup, which
 does not enter foreground mode. Initial setup attempts also omitted VPN
 preparation; neither setup failure is counted as production regression evidence.
 
-Run the existing [lifecycle instrumentation](android-lifecycle-review.md#run-it)
+Run the existing [lifecycle instrumentation](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-review.md#run-it)
 with the additional argument `-e deferred_join true`. Require the
 `deferred_join=passed` status as well as the final instrumentation success.
 
@@ -226,6 +226,6 @@ instance retirement as a separate ownership boundary.
 - No additional defect was identified in worker retirement within this limited inspection.
 
 Earlier worker-retirement fixes and platform evidence remain in the
-[lifecycle review](android-lifecycle-review.md).
+[lifecycle review](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-review.md).
 
 No production service, phone, or configuration was modified for the source review.

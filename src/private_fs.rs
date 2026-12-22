@@ -270,7 +270,7 @@ pub(crate) mod windows {
         let mut parts = dacl.split('(');
         if !parts.next().unwrap_or_default().contains('P') {
             return Err(io::Error::other(
-                "private state requires a protected DACL; see docs/user/windows.md",
+                "private state requires a protected DACL; see the p2p-vpn Windows guide",
             ));
         }
         for part in parts {
@@ -280,7 +280,7 @@ pub(crate) mod windows {
                 || !(allowed.contains(&fields[5]) || ["SY", "BA"].contains(&fields[5]))
             {
                 return Err(io::Error::other(
-                    "private state has an unsupported or permissive DACL; see docs/user/windows.md",
+                    "private state has an unsupported or permissive DACL; see the p2p-vpn Windows guide",
                 ));
             }
         }

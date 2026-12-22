@@ -177,6 +177,6 @@ The browser does not install OS routes or redirect normal browser
 navigation. The fixture's disposable credentials do not establish
 production key management or onboarding readiness.
 
-The next [split-device LAN harness](browser-lan-validation.md) exports the browser
+The next [split-device LAN harness](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/browser-lan-validation.md) exports the browser
 client for a second device and checks returned evidence against native logs.
 Its local smoke verdict does not extend this record to two physical devices.

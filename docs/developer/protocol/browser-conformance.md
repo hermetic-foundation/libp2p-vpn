@@ -19,7 +19,7 @@ Reviewed remote tip: `origin/browser-wasm` at
 `a677a1a7c21fabcab9a60cb787139ae8efc64533`. Earlier results below retain
 their individual execution revisions and artifact provenance.
 This audit compares the foreground browser and matching Linux companion
-with the [protocol draft](README.md), [browser user roles](../../user/browser.md)
+with the [protocol draft](README.md), [browser user roles](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/user/browser.md)
 and [relay acceptance contract](../public-discovery-relay-acceptance.md).
 Source and retained test logs were reviewed; this is not a whole-suite
 rerun or a build of the audited tip. The branch carries separate behavior,

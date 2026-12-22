@@ -2,7 +2,7 @@
 
 This document defines the online code protocol and durable enrollment path.
 
-User commands live in [../user/pairing.md](../user/pairing.md).
+User commands live in [../user/pairing.md](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/user/pairing.md).
 
 Post-admission dissemination is defined in [Membership Convergence](membership.md).
 

@@ -175,7 +175,7 @@ Readable task temporary paths totaled approximately 5.1 GiB, below the 10 GiB ca
 
 ### Reproduction
 
-Use the repository's [testing commands](testing.md) and locked dependencies.
+Use the repository's [testing commands](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/testing.md) and locked dependencies.
 This run reused cached Nix Rust, formatter, Clippy, and NDK executables because
 the full default Nix tool closure would require hundreds of builds.
 

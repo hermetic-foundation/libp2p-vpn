@@ -48,7 +48,7 @@ security or membership policy.
 | [Code protocol codecs](../../src/runtime/pairing_code.rs) | Terminal transport events and bounded messages for both protocol versions |
 | [File pairing codec](../../src/runtime/pairing.rs) | Request completion, rejection and disconnect behavior |
 | [V2 bootstrap client](../../src/runtime/pairing_bootstrap.rs) | Separate request map, selected peer, pending approval, timeout and future-drop cleanup |
-| [CLI tests](../../tests/pair_cli.rs) | Cancellation outcomes, operation resumption, artifact export and acknowledgement |
+| [CLI tests](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/tests/pair_cli.rs) | Cancellation outcomes, operation resumption, artifact export and acknowledgement |
 
 ## Bounded Checklist
 
@@ -748,7 +748,7 @@ commit ordering has separate negative/positive evidence under PS-4.
 | Code reads | Check the 64 KiB frame bound before payload allocation; 10-second request timeout and configured stream cap |
 | File reads | Check the bounded length-prefixed frame before allocation; same request timeout and stream-cap mechanism |
 
-Sources: [CLI](../../src/main.rs), [code codec](../../src/runtime/pairing_code.rs)
+Sources: [CLI](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/src/main.rs), [code codec](../../src/runtime/pairing_code.rs)
 and [file codec](../../src/runtime/pairing.rs). The workspace run includes codec
 round trips/oversize rejection and CLI live acceptance, bootstrap discovery,
 relay discovery and timeout diagnostics; PS-4 adds namespace traffic checks.

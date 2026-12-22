@@ -117,7 +117,7 @@ but did not reconcile its application-demand records.
 
 Cover persisted restore and live merge, real payload-demand recording,
 duplicate refresh, revocation, and re-admission before another device candidate.
-The failed [C2 preflight](android-lifecycle-reconnect-build-2026-11-13.json)
+The failed [C2 preflight](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-reconnect-build-2026-11-13.json)
 is not an energy measurement or a feature-preservation success.
 
 The merge path now reconciles demand records on effective authorization changes.

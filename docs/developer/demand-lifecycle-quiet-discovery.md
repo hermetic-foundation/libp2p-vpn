@@ -178,29 +178,29 @@ Replacement admission is not a remote handshake or handset reachability proof.
 | C5 Android build | ARM64 Nix native build, APK signature/alignment checks, 158 Java tests and lint pass; seven lint warnings remain |
 | Operational acceptance | Trial Linux counterparts were deployed for a reference capture; the C5 phone candidate remains unmeasured and live wake/recovery verification remains open |
 
-The [C3 cellular preflight](android-lifecycle-membership-preflight-2026-11-14.json)
+The [C3 cellular preflight](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-membership-preflight-2026-11-14.json)
 predates this extension. It failed outgoing first-packet delivery and did not
 reach committed quiet toward the phone; it is not acceptance evidence here.
 
-The [C4 build record](android-lifecycle-offline-budget-build-2026-11-14.json)
+The [C4 build record](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-offline-budget-build-2026-11-14.json)
 retains source/artifact hashes and validation results. Building a candidate
 does not prove device recovery or battery savings.
 
-The [C4 startup preflight](android-lifecycle-offline-budget-preflight-2026-11-14.json)
+The [C4 startup preflight](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-offline-budget-preflight-2026-11-14.json)
 retains its failed short diagnostics and restoration evidence. An original-build
 control also missed its first inbound packet, then passed outbound relay traffic.
 Neither outcome identifies the candidate's failed packet leg or proves savings.
 
-The [same-build C4 repeat](android-lifecycle-offline-budget-repeat-2026-11-14.json)
+The [same-build C4 repeat](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-offline-budget-repeat-2026-11-14.json)
 passed startup cold/steady checks both ways on its second attempt. A Linux host
 reboot interrupted idle observation. It contains no energy window and does not
 prove extended idle wake; incomplete restoration checks remain explicitly marked.
 
-The [C5 hint-window build](android-lifecycle-hint-window-build-2026-11-14.json)
+The [C5 hint-window build](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-hint-window-build-2026-11-14.json)
 retains corrected source/artifact hashes and verification results. It was sealed
 without deployment or energy measurement; no new battery-improvement claim is made.
 
-The [latest reference capture](android-lifecycle-reference-capture-2026-11-14.json)
+The [latest reference capture](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-reference-capture-2026-11-14.json)
 retains valid energy but a failed post-idle incoming probe. The frozen harness
 stopped before the C5 phone arm and verified restoration; no comparison exists.
 

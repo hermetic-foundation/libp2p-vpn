@@ -15,7 +15,7 @@ review or production-readiness certification.
 
 The requirements come from the [original retention review](kademlia-retention-review.md),
 [workstream plan](kademlia-resource-plan.md), [aggregate gates](kademlia-aggregate-bounds.md),
-[sustained protocol](kademlia-settling.md) and [measurement protocol](kademlia-resource-measurements.md).
+[sustained protocol](kademlia-settling.md) and [measurement protocol](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/kademlia-resource-measurements.md).
 
 | Status | Meaning |
 | --- | --- |
@@ -57,10 +57,10 @@ copies remain additional. Two DHTs have independent budgets, not one shared cap.
 | No unowned periodic or insertion bootstrap | Shared constructor disables both triggers; `routing_updates_do_not_start_unowned_bootstrap_queries` | Satisfied; explicitly owned bootstrap remains available |
 | Healthy suppression, released capacity and disabled-maintenance cleanup | [Timeline tests](../../src/runtime/runner/settling_timeline_tests.rs), AutoNAT terminal/expiry tests | Satisfied within explicit-time and live-loopback coverage |
 | Kademlia overload preserves unrelated VPN packets | [Contention matrix](../../src/runtime/runner/kademlia_contention_tests.rs) saturates actual pools and drives transport | Satisfied for both DHT profiles over TCP and QUIC; resumed producers and final drain checked |
-| Minimal configuration and LAN-first discovery | [Production-entry fixture](../../tests/support/recovery_soak.rs), unavailable initial infrastructure, ID-only overlay peers | Limited to isolated namespaces; bootstrap overrides replace public Internet access |
+| Minimal configuration and LAN-first discovery | [Production-entry fixture](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/tests/support/recovery_soak.rs), unavailable initial infrastructure, ID-only overlay peers | Limited to isolated namespaces; bootstrap overrides replace public Internet access |
 | Relay replacement, address changes and no management rescue | Five-cycle saved soaks; fixture checks process identity, configuration bytes, path and bidirectional packets | Satisfied for the recorded runs; not a physical-WAN claim |
 | Reconcile late direct recovery with the frozen budget | Phase-3 censoring preserved; RM-1 reproduces the collision, fixes fresh on-link dialing and passes both delayed/renumbered recovery profiles within 375 seconds | Satisfied for the scoped defect; not a universal timing guarantee |
-| Quiet settling and session renewal | [Settling oracle](../../tests/support/recovery_settling.rs), final healthy windows, renewal regressions | Satisfied for recorded windows; no discovery-counter growth, bounded library work and query drain |
+| Quiet settling and session renewal | [Settling oracle](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/tests/support/recovery_settling.rs), final healthy windows, renewal regressions | Satisfied for recorded windows; no discovery-counter growth, bounded library work and query drain |
 | Authorization, identity and protocol compatibility | Unchanged membership/wire formats; endpoint tests reject stale, unrelated and relayed authority | Limited source/regression review, not a complete security certification |
 | Diagnostics reflect real owners | [Snapshots](../../src/runtime/kademlia_resources.rs), [resource tests](../../src/runtime/p2p/resource_tests.rs) | Satisfied; absent DHT differs from zero, retained differs from active, dial intent differs from socket |
 
@@ -93,7 +93,7 @@ query drain within 250 seconds. These checks do not observe every unsampled inst
 
 ## Measurements and Follow-Ups
 
-The [phase-3 report](kademlia-resource-final-report.md) accepts measurement
+The [phase-3 report](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/kademlia-resource-final-report.md) accepts measurement
 deliverables, not universal runtime success. Its 48 runs, 24 pairs, four censored
 outcomes and eligibility exclusions remain authoritative and unchanged.
 

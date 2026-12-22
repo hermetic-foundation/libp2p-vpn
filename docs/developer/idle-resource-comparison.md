@@ -38,7 +38,7 @@ hashes used in the captures.
 
 The sampler observes process CPU, RSS, threads, socket descriptors, TCP states,
 and boundary daemon counters. It generates no payload traffic during sampling.
-See [sampling instructions](testing.md#controlled-idle-sampling).
+See [sampling instructions](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/testing.md#controlled-idle-sampling).
 
 ## Results
 

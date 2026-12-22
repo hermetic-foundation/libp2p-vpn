@@ -138,7 +138,7 @@ withdrawal have host evidence. The API-29 adapter, resolver backend and minimum
 policy were published independently; coherent activation and fixture publication
 are now complete. Untested CLAT-only/older-API hardware is not certified.
 
-The [Stage51 artifact record](android-api29-artifacts.md) records native/APK
+The [Stage51 artifact record](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-api29-artifacts.md) records native/APK
 fingerprints and exact verification limits. Packaging reused the existing Gradle
 cache offline instead of fetching the full Nix APK path's extra 231.4 MiB.
 No new Gradle/emulator cache was created. Linux M1 stays closed.

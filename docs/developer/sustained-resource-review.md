@@ -66,10 +66,10 @@ No physical-device or deployed-host campaign was performed for this review.
 | [Lifecycle churn results](lifecycle-churn-results.md) | Both ten-cycle captures pass; queues drain and recovery descriptor counts stay stable | RSS attribution and multi-network isolation remain open |
 | [Churn retirement investigation](churn-connection-retirement.md) | Cycle-three failure reproduced; fix, dispatch regressions, smoke and paired full captures pass | Whole-runtime resource attribution and other workloads remain open |
 | [Kademlia acceptance](kademlia-workstream-acceptance.md) | Enforcement and scoped recovery fixes | RM-2 sampling, RM-3 unequal work, RM-4 backend confounding, RM-5 allocation attribution |
-| [Android lifecycle](android-lifecycle-audit.md) | Ownership regressions and multi-network restoration | Sustained CPU/memory and physical battery behavior |
-| [Android resource preflight](sustained-android-review.md) | Refreshed APK, process/per-network sampling and two-network QUIC-stream admission pass | Run sustained S7 and scheduling/wakeup attribution |
-| [Android collector controls](android-resource-controls.md) | Off/on/on/off idle windows pass; app and emulator observer cost quantified separately | One boot only; retain measured interference and extend to sustained workloads |
-| [Android sustained idle](android-sustained-idle.md) | First 300-second idle phase passes: 300 process/60 runtime samples, stable identity, empty sampled queues | Repeat/load/isolation/wakeup evidence; mixed transport limits comparisons; one setup failure unexplained |
+| [Android lifecycle](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-audit.md) | Ownership regressions and multi-network restoration | Sustained CPU/memory and physical battery behavior |
+| [Android resource preflight](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/sustained-android-review.md) | Refreshed APK, process/per-network sampling and two-network QUIC-stream admission pass | Run sustained S7 and scheduling/wakeup attribution |
+| [Android collector controls](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-resource-controls.md) | Off/on/on/off idle windows pass; app and emulator observer cost quantified separately | One boot only; retain measured interference and extend to sustained workloads |
+| [Android sustained idle](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-sustained-idle.md) | First 300-second idle phase passes: 300 process/60 runtime samples, stable identity, empty sampled queues | Repeat/load/isolation/wakeup evidence; mixed transport limits comparisons; one setup failure unexplained |
 
 Retain historical failures, censoring and sampling gaps. Missing observations
 are not zero activity. Reopen completed ownership/enforcement work only with
@@ -102,19 +102,19 @@ Repeat each capture twice; retain failed attempts separately from successful dat
 | S6 | Ledger retention | 8/128/256 records; ten construct/refresh/drop cycles; unchanged and forced evaluations separated |
 | S7 | Android two-network background | 30-second warmup; 300-second idle and load phases; five independent disable/enable cycles |
 
-Android [load compatibility](android-sustained-load.md) passed four 3000-packet
+Android [load compatibility](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-sustained-load.md) passed four 3000-packet
 streams with resource sampling. Two full idle/load/drain sequences also passed,
 each with 60000/60000 replies and CPU returning to idle; transport mixes differ.
-Function-level CPU attribution remains open. The [setup failure](android-migration-resource-investigation.md)
+Function-level CPU attribution remains open. The [setup failure](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-migration-resource-investigation.md)
 was traced to an unresolved notification dialog; corrected resource admission passed.
 
-Optional [thread sampling](android-thread-sampling.md) passed Android compatibility
-and the [sustained repeat](android-sustained-load.md#thread-attempt-2-results).
+Optional [thread sampling](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-thread-sampling.md) passed Android compatibility
+and the [sustained repeat](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-sustained-load.md#thread-attempt-2-results).
 Two stable threads account for about 93.5% of sampled load CPU; function-level attribution remains open.
-The [bounded load profile](android-load-profile.md#attempt-2-results) recorded 4847
+The [bounded load profile](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-load-profile.md#attempt-2-results) recorded 4847
 userspace samples without reported loss. Native Tokio workers dominate, with cost
 spread across debug helpers and protocol polling; caller-level causality remains unproven.
-The [paired thread controls](android-thread-controls.md) passed four windows with
+The [paired thread controls](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-thread-controls.md) passed four windows with
 stable thread identities. Added scanning cost averaged +2.403 emulator CPU percentage
 points. Thread timing drift was subsequently corrected; full sustained cadence passed.
 
@@ -134,7 +134,7 @@ The saved sustained-load attempt 1, thread-controls attempt 2 and corrected
 notification-admission attempt 1 report first-attempt initial traffic success.
 Their recorded results are unchanged by this stricter rule.
 
-Two [five-cycle Android isolation runs](android-resource-isolation-cycles.md) passed
+Two [five-cycle Android isolation runs](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-resource-isolation-cycles.md) passed
 with disabled-route rejection, surviving-network traffic and post-enable recovery.
 Both capture shared-runtime restarts and settling; allocation attribution remains open.
 

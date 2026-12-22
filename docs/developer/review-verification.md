@@ -9,7 +9,7 @@ validation at `29d05017`. Earlier Android failures at
 (process recovery), followed by the 68-check Android pass at `deedd041`.
 
 Transport checks at `859b29d5` and the subsequent movement-test repair are
-recorded in the [transport report](nixos-transport-review.md).
+recorded in the [transport report](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/nixos-transport-review.md).
 
 This is the current acceptance map for
 the [reliability review](refactor-review.md), not a production certification.
@@ -39,12 +39,12 @@ are reconciled. Android lifecycle and final platform certification remain separa
 | Formatting | Changed Rust files pass rustfmt; whitespace checks pass. | Not proof of the complete flake `fmt` target. |
 | Nix source parity | The unchanged `rust-test-sources` script passes in a sandbox with cached tool inputs; details in the [cancellation report](pairing-cancellation-plan.md#nix-check-tooling). | Default tool-closure build failed fetching a dependency. This verifies source inclusion, not a full package build. |
 | Nix consumer evaluation | `nixos-consumer-flake-eval` built; all 15 configuration contracts pass. | Does not build the consumer OS or execute the service. |
-| Membership VM | [Exported four-node check built at `4bb8ff1e`](nixos-membership-review.md): all 18 subtests pass in 349.04 seconds. Current packaged runtime and NixOS module; no runtime override. | Controlled VLAN/relay topology; IPv4/A-record assertions. Not public NAT, IPv6, sustained-load, or other VM-gate evidence. |
-| NixOS workflows | [Four exported VM checks pass at `cf18fb51`](nixos-workflow-review.md): lifecycle, smoke, minimal LAN, and URI pairing. | Pairing evaluates generated Nix but runs its resulting JSON, not a rebuild/switch. Controlled IPv4 LAN, not public WAN or sustained load. |
-| Code-pairing Nix activation | [Strengthened LAN check](nixos-pairing-activation-review.md): all eight subtests pass, including actual system builds/switches on both guests, automatic service restarts, unchanged identities, and restored traffic. | Fixture secrets, not age decryption; local store-path switch, not consumer-flake remote deployment, reboot, or zero-loss proof. |
+| Membership VM | [Exported four-node check built at `4bb8ff1e`](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/nixos-membership-review.md): all 18 subtests pass in 349.04 seconds. Current packaged runtime and NixOS module; no runtime override. | Controlled VLAN/relay topology; IPv4/A-record assertions. Not public NAT, IPv6, sustained-load, or other VM-gate evidence. |
+| NixOS workflows | [Four exported VM checks pass at `cf18fb51`](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/nixos-workflow-review.md): lifecycle, smoke, minimal LAN, and URI pairing. | Pairing evaluates generated Nix but runs its resulting JSON, not a rebuild/switch. Controlled IPv4 LAN, not public WAN or sustained load. |
+| Code-pairing Nix activation | [Strengthened LAN check](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/nixos-pairing-activation-review.md): all eight subtests pass, including actual system builds/switches on both guests, automatic service restarts, unchanged identities, and restored traffic. | Fixture secrets, not age decryption; local store-path switch, not consumer-flake remote deployment, reboot, or zero-loss proof. |
 | Storage repair VM | Full lifecycle check passes at `cf18fb51`; automatic service/DNS recovery after permission repair preserves identity and membership bytes. | Permission failure, not ENOSPC, interrupted writes, power loss, or OS reboot. |
 | Transport VMs | QUIC-stream, QUIC-datagram, and forced-relay checks pass at `859b29d5`. Strengthened movement test passes twice with selected relay payloads, unchanged invocation IDs/configs, and direct LAN return. | Fixed an invalid exact-one relay-path assertion after a two-path failure. Corrected runs had one path; controlled IPv4 fixtures, not public NAT or saturation evidence. |
-| Android | [Physical core audit](android-physical-core-validation.md) passes LAN to cellular to LAN, dual-stack recovery, 300-second Doze, 1,800-second endurance, process recreation and in-place update. The emulator lifecycle run remains complementary coverage. | One physical model, carrier and LAN. No upstream hotspot VPN; USB-powered battery results are not energy evidence. |
+| Android | [Physical core audit](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-physical-core-validation.md) passes LAN to cellular to LAN, dual-stack recovery, 300-second Doze, 1,800-second endurance, process recreation and in-place update. The emulator lifecycle run remains complementary coverage. | One physical model, carrier and LAN. No upstream hotspot VPN; USB-powered battery results are not energy evidence. |
 | Resources | Historical debug comparison plus two current release-profile idle captures at `89709e4f`: 0.133-0.167% of one core per node. | Small static topology; current-only release results are not a release baseline comparison. Connection and drop increments remain visible in [measurement limits](idle-resource-comparison.md#release-profile-follow-up). |
 | Inventory evaluation | [Joint/separate diagnostic](inventory-evaluation-measurement.md) passed at 8, 32, and 128 records. | Single unoptimized run; not daemon throughput or memory evidence. |
 | Retained membership | [Forwarder comparison](forwarder-resource-comparison.md): original debug samples plus 12 release-profile samples comparing `f24831fa` and `89709e4f` at 8, 128, and 256 records. | No memory reduction established; RSS is not exact map allocation cost or whole-daemon footprint. |
@@ -80,32 +80,32 @@ not imply that the corresponding Nix derivation was built successfully.
 | --- | --- |
 | `rust-test-sources` | Built at the latest runtime milestone. |
 | `clippy`, `fmt` | Local checks as described above; full derivation results not established. |
-| `package` | [Release package built at `c9ccbe82`](package-tooling-review.md): 1,151 tests pass, 19 opt-in ignored; installed completion verified. Separate from the workspace suite. |
-| `releaseArchive`, `releaseArchiveSanity` | [Both built at `c9ccbe82`](package-tooling-review.md); archive content/path checks and extracted CLI help pass. Not non-Nix portability proof. |
+| `package` | [Release package built at `c9ccbe82`](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/package-tooling-review.md): 1,151 tests pass, 19 opt-in ignored; installed completion verified. Separate from the workspace suite. |
+| `releaseArchive`, `releaseArchiveSanity` | [Both built at `c9ccbe82`](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/package-tooling-review.md); archive content/path checks and extracted CLI help pass. Not non-Nix portability proof. |
 | `nixos-consumer-flake-eval` | Built offline; evaluates minimal upstream-module consumer contracts without realizing the OS closure. |
 | `nixos-module`, `nixos-consumer-flake` | Current full derivation results not verified. |
-| `nixos-vm-smoke` | Built at `cf18fb51`; module readiness, status/metrics, and clean stop pass. [Workflow evidence](nixos-workflow-review.md). |
+| `nixos-vm-smoke` | Built at `cf18fb51`; module readiness, status/metrics, and clean stop pass. [Workflow evidence](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/nixos-workflow-review.md). |
 | `nixos-vm-minimal-lan`, `nixos-vm-mesh` | Same derivation built at `cf18fb51`; all 4 subtests pass. Minimal config and bidirectional IPv4 LAN traffic. |
 | `nixos-vm-module-lifecycle` | Built at `cf18fb51`; all 12 subtests pass, including storage-permission recovery and independent instance/DNS lifecycle. |
-| `nixos-vm-membership-convergence` | Built offline at `4bb8ff1e`; all 18 subtests pass. [Exact artifacts and limits](nixos-membership-review.md). |
+| `nixos-vm-membership-convergence` | Built offline at `4bb8ff1e`; all 18 subtests pass. [Exact artifacts and limits](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/nixos-membership-review.md). |
 | `nixos-vm-pairing` | Built at `cf18fb51`; all 8 subtests pass. Native Nix generation/evaluation, not rebuild/switch activation. |
-| `nixos-vm-code-pairing-lan` | [Strengthened check built](nixos-pairing-activation-review.md): eight subtests pass, including real generated-Nix rebuild/switch on both guests. |
+| `nixos-vm-code-pairing-lan` | [Strengthened check built](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/nixos-pairing-activation-review.md): eight subtests pass, including real generated-Nix rebuild/switch on both guests. |
 | `nixos-vm-code-pairing-relay` | Built with the completed-discovery fix: five subtests pass. [Artifacts and limits](pairing-transaction-review.md#completed-discovery-status). |
 | `nixos-vm-quic-datagram`, `nixos-vm-quic-stream` | Built at `859b29d5`; each passes 2 subtests. Datagram preference and stream-only traffic confirmed by path/session/payload counters. |
 | `nixos-vm-forced-relay` | Built at `859b29d5`; all 5 subtests pass. Controlled VLANs and explicit fixture relay. |
-| `nixos-vm-network-move` | Original pass followed by an exact-one-count failure. Corrected, stronger test passes twice. [Logs, hashes, and limits](nixos-transport-review.md). |
+| `nixos-vm-network-move` | Original pass followed by an exact-one-count failure. Corrected, stronger test passes twice. [Logs, hashes, and limits](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/nixos-transport-review.md). |
 | `namespace-smoke-preflighted` | Manual full namespace suite: all 12 pass, including TCP queue pressure. This exported derivation runs only direct-overlay smoke; its build result is not established. |
 | `android`, `android-e2e-fixture` | Current offline x86_64 JNI/Gradle validation; full Nix derivation results not established. |
 | `android-e2e-structure` | Evaluated check body passed with installed tools earlier, outside a Nix sandbox. |
 | `android-device-audit-structure` | Full evaluated check body passed with cached tools outside a Nix sandbox; mock-device evidence only. See tooling follow-up below. |
 | `debug-bundle-structure` | New process-argument privacy regression passed from working-tree and evaluated Nix source; full wrapper/derivation result remains unverified. |
-| `public-relay-repro-structure`, `public-vpn-capture-structure` | [Both built at `c9ccbe82`](package-tooling-review.md); script structure and synthetic capture evidence pass, not public-network behavior. |
-| `public-vpn-repro-structure`, `public-vpn-repro-evidence-structure` | [Both built at `c9ccbe82`](package-tooling-review.md); generated scripts and synthetic evidence mapping pass. |
-| `public-vpn-evidence-check`, `public-vpn-move-evidence-check` | Both built at `cf18fb51`; positive and rejection fixtures pass. [Exact results](nixos-workflow-review.md). Synthetic reports, not live WAN tests. |
+| `public-relay-repro-structure`, `public-vpn-capture-structure` | [Both built at `c9ccbe82`](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/package-tooling-review.md); script structure and synthetic capture evidence pass, not public-network behavior. |
+| `public-vpn-repro-structure`, `public-vpn-repro-evidence-structure` | [Both built at `c9ccbe82`](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/package-tooling-review.md); generated scripts and synthetic evidence mapping pass. |
+| `public-vpn-evidence-check`, `public-vpn-move-evidence-check` | Both built at `cf18fb51`; positive and rejection fixtures pass. [Exact results](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/nixos-workflow-review.md). Synthetic reports, not live WAN tests. |
 
 An earlier offline verifier dry run planned 967 derivations. Importing the exact
 signed ShellCheck binary-cache output reduced this to four derivations; both
-checks then built offline. [Transfer limits and evidence](nixos-workflow-review.md#build-resources).
+checks then built offline. [Transfer limits and evidence](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/nixos-workflow-review.md#build-resources).
 
 ### Tooling Follow-Up
 
@@ -161,7 +161,7 @@ Historical build at `f026342f`, using cached Nix Rust/NDK tools and offline Grad
 The build pass started no device. The subsequent [multi-network run](android-multi-network-review.md)
 used this APK in one clean emulator and verified complete cleanup.
 
-The [network-workflow report](android-network-workflow-review.md) records separate
+The [network-workflow report](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-network-workflow-review.md) records separate
 scenario evidence at `6dbb680c`. The latest rebuilt APK, JNI, fixture, and CLI hashes
 are in the [multi-network report](android-multi-network-review.md#current-artifacts)
 at `643d798e`; the table below remains historical.
@@ -183,7 +183,7 @@ Logs use `/tmp/p2p-vpn-review-startup-snapshot-*`.
 | Recovery ownership | [Bounded timer/event review complete](recovery-event-ownership-review.md): stale dial, timer, listener and task ownership verified. Do not reopen it solely to complete broader lifecycle/platform acceptance. |
 | Probe response ownership | [Wrong-peer probe consumption](path-probe-ownership-review.md) is corrected; current recovery review retains token/window guards and verifies timer integration. Broader pairing/platform acceptance remains separate. |
 | Session lifecycle | [Pairing/session review complete](pairing-session-lifecycle-review.md), including membership-sync integration. Android service lifecycle and final platform evidence remain separate. |
-| Android lifecycle ownership | [Bounded lifecycle audit complete](android-lifecycle-audit.md) at `518929b3`: AL1-AL4 fixed, 131 JVM tests and final combined JNI instrumentation pass. Multi-network evidence and platform limits are explicitly reconciled. |
+| Android lifecycle ownership | [Bounded lifecycle audit complete](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-audit.md) at `518929b3`: AL1-AL4 fixed, 131 JVM tests and final combined JNI instrumentation pass. Multi-network evidence and platform limits are explicitly reconciled. |
 | Pairing orchestration | [Bounded review complete](pairing-session-lifecycle-review.md): admission, terminal owners, retries, persistence and file commit ordering. Final platform acceptance remains separate. |
 | Address resources | [Kademlia workstream complete](kademlia-workstream-acceptance.md): aggregate owners, sustained recovery, measurements with exclusions and RM-1 fix. Heap attribution and broader lifecycle review remain separate; do not reopen completed enforcement. |
 | Resource comparison | [Bounded sustained audit complete](sustained-resource-acceptance.md): ledger/queue ownership, Linux/Android sustained measurements, graceful teardown, final-code load comparison and pressure timer-capacity attribution. Release/physical-platform limits remain separate. |
@@ -204,6 +204,6 @@ A missing result cannot support a completion claim for the broader review.
 | Workstream | Scope Retained |
 | --- | --- |
 | Kademlia resources | Complete with documented limits; retain original measurement exclusions |
-| Lifecycle review | Recovery timer/event, [pairing/session](pairing-session-lifecycle-review.md) and [Android lifecycle](android-lifecycle-audit.md) reviews complete within documented limits |
+| Lifecycle review | Recovery timer/event, [pairing/session](pairing-session-lifecycle-review.md) and [Android lifecycle](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-audit.md) reviews complete within documented limits |
 | Resource measurement | [Sustained resource review complete](sustained-resource-acceptance.md): original criteria reconciled with workload, ownership, validation and cleanup evidence; unassigned-byte and platform limits are explicit |
 | Final acceptance | Reconcile affected NixOS/Android scenarios and documentation on final code |

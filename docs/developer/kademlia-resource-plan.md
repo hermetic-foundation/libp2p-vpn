@@ -5,7 +5,7 @@
 The original broad goal was superseded without being marked complete.
 **Aggregate Resource Bounds**, phase 1 below, is complete.
 Phase 2, [Sustained Recovery And Healthy Settling](kademlia-settling.md), is complete.
-Phase 3, [Before/After Resource Measurements](kademlia-resource-final-report.md), is complete with explicit evidence limitations.
+Phase 3, [Before/After Resource Measurements](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/kademlia-resource-final-report.md), is complete with explicit evidence limitations.
 The [phase-4 audit](kademlia-workstream-acceptance.md) and scoped workstream
 acceptance are complete after the [RM-1 fix](late-direct-recovery.md).
 This workstream does not complete the broader reliability review.
@@ -17,7 +17,7 @@ Starting revision: `5ecb01ea`. No deployed service or physical device has change
 | --- | --- | --- | --- |
 | 1. Aggregate Resource Bounds | Handler pending work, total routing storage, total retained query state | Enforced limits and deterministic saturation/recovery evidence | Complete |
 | 2. Sustained Recovery And Settling | Prolonged failures, churn, transitions, healthy idle behavior | Long-running tests recover without intervention and settle when healthy | Complete; both final 30-minute profiles passed |
-| 3. Before/After Measurements | Sockets, dial/query rates, CPU, RSS | Comparable baseline/current captures, commands, and limitations | Complete with limits; [acceptance report](kademlia-resource-final-report.md), 44 completed and four censored runs |
+| 3. Before/After Measurements | Sockets, dial/query rates, CPU, RSS | Comparable baseline/current captures, commands, and limitations | Complete with limits; [acceptance report](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/kademlia-resource-final-report.md), 44 completed and four censored runs |
 | 4. Final Acceptance | All original requirements, documentation, packaging | Requirement-by-requirement evidence audit and residual risks | Complete with limits; RM-1 resolved; [disposition](kademlia-workstream-acceptance.md) |
 
 Phases 1-4 are complete with the recorded limits. Verified commits remain valid;

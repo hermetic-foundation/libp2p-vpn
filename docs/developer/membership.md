@@ -2,7 +2,7 @@
 
 This document defines the signed membership model and runtime convergence path.
 
-User behavior is documented in [Network Membership](../user/membership.md).
+User behavior is documented in [Network Membership](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/user/membership.md).
 
 ## Invariants
 
@@ -619,7 +619,7 @@ its infallible signature but returns an empty allowlist for invalid input.
 | Persistence | Loads, saves, record totals, and failures. |
 | Routing | Route, path, and packet-drop counters. |
 
-Persistence metric names are listed in [User Operations](../user/operations.md).
+Persistence metric names are listed in [User Operations](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/user/operations.md).
 
 ### Structured Events
 
@@ -654,4 +654,4 @@ nix build --no-link \
   -L
 ```
 
-The topology and assertions are documented in [Testing](testing.md).
+The topology and assertions are documented in [Testing](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/testing.md).

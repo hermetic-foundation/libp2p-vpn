@@ -13,7 +13,7 @@ and its limits. No production source changed during the final evidence audit.
 | 1. Source, manifests, budgets, exclusions | [Measurement plan](sustained-resource-review.md), per-workload manifests, source history | Satisfied: runtime/diagnostic revisions reconciled, historical reuse limits retained, final-code S3 added |
 | 2. Sustained resource coverage | S1-S7 captures, process/runtime series, collector controls | Linux/Android evidence reconciled; paired final-code S3 now passes with the documented instrumentation limits |
 | 3. Retention and teardown | Ledger/queue controls, pressure/churn, allocation-owner traces | Satisfied within measured workloads: teardown, repeatability and causal owner evidence; pressure's large residual is global timer capacity |
-| 4. Android scheduling and background work | [Thread controls](android-thread-controls.md), load/profile/isolation reports | Five captures' raw artifacts and historical harness versions verified; shared shutdown reuse limit explicit below |
+| 4. Android scheduling and background work | [Thread controls](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-thread-controls.md), load/profile/isolation reports | Five captures' raw artifacts and historical harness versions verified; shared shutdown reuse limit explicit below |
 | 5. Reproduction and minimal corrections | Capability retirement, connection retirement, Linux TUN cancellation | Satisfied: three production corrections verified against reproductions, ownership guards and final-source workloads |
 | 6. Verification and invariant preservation | Workspace, Clippy, source parity, Android-native logs, regression sources | Satisfied for affected scope: terminal logs/source correspondence verified; package/device exclusions explicit |
 | 7. Results and documentation | Structured results, historical failures, review index | Satisfied: commands, hashes, results, causal findings and limits published; current index reconciled |
@@ -180,7 +180,7 @@ queues and overlapping RSS/PSS ranges do not prove allocation release.
   shutdown check is background work, not an event-only sleep or zero-wakeup claim.
 - Per-network `PortReader` uses the supervisor queue and does not implement the
   new optional cancellation callback. Android retains supervisor-owned shutdown.
-- The [load profile](android-load-profile.md) attributes samples to native Tokio
+- The [load profile](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-load-profile.md) attributes samples to native Tokio
   workers; absent call chains prevent identifying a single causal optimization.
 - Permission-dialog setup and collector cadence failures remain recorded. The
   successful later captures do not retroactively turn failed attempts into passes.

@@ -204,9 +204,15 @@ development shell. Use an x86_64 debug app APK and Linux CLI built from the
 same source. The emulator launcher comes from the `android-emulator` flake
 package; reuse existing artifacts to avoid rebuilding the SDK.
 
+Run these APK and emulator checks from the application repository.
+
 ```sh
 nix develop .#android -c gradle -p android :app:assembleDebugAndroidTest
 TEST_APK=android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+APP_APK="$(nix build .#android-debug-apk --no-link --print-out-paths)/p2p-vpn-debug.apk"
+P2P_VPN="$(nix build .#default --no-link --print-out-paths)/bin/p2p-vpn"
+EMULATOR_PACKAGE="$(nix build .#android-emulator --no-link --print-out-paths)"
+export P2P_VPN_ADB="$(nix build .#android-sdk --no-link --print-out-paths)/bin/adb"
 for role in linux-reserves android-reserves; do
   bash scripts/android-cross-family-relay.sh "$role" "$APP_APK" "$TEST_APK" \
     "$EMULATOR_PACKAGE/bin/run-test-emulator" "$P2P_VPN"

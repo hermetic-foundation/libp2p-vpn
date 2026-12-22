@@ -2,7 +2,7 @@
 
 ## Latest Attempt
 
-The [current lifecycle audit run](android-lifecycle-audit.md#current-multi-network-run)
+The [current lifecycle audit run](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-audit.md#current-multi-network-run)
 at `d6b6b1b0` passed all 68 checks on 2026-09-09 in 459 seconds. It covers both
 networks through updates, underlay changes, process death, lockdown, reboot and isolation.
 
@@ -35,7 +35,7 @@ local reproduction and two passing fixed runs. This Android pass supports the
 fix, but does not prove every earlier packet loss had that same cause.
 
 - Original: `/tmp/p2p-vpn-review-admission-multi-network/evidence.json`.
-- Portable [sanitized evidence](android-multi-network-admission-review-sample.json).
+- Portable [sanitized evidence](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-multi-network-admission-review-sample.json).
 - Cached native build and offline Gradle unit tests, lint, and assembly passed.
 - The separate native-failure health-poll instrumentation was not rerun here.
 - Physical carrier/VPN behavior and sustained overload remain outside this run.
@@ -230,7 +230,7 @@ This pass follows connection-selection, closure, and stream-budget fixes, but
 does not establish which change caused either earlier failure to disappear.
 
 - Original: `/tmp/p2p-vpn-review-transport-multi-network/evidence.json`.
-- Sanitized [current transport review sample](android-multi-network-transport-review-sample.json).
+- Sanitized [current transport review sample](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-multi-network-transport-review-sample.json).
 - Cached Nix Rust/NDK rebuild and offline Gradle unit, lint, APK, and instrumentation assembly passed.
 - This run did not execute the separate native-failure health-poll instrumentation case.
 - Cleanup reported all six safeguards successful; no emulator or fixture process remained afterward.
@@ -280,7 +280,7 @@ changes after restart, but this is not proof they caused the loss. Retain the
 failure and investigate packet timing; do not replace it with a passing retry.
 
 - Original: `/tmp/p2p-vpn-review-lifecycle-multi-network/evidence.json`.
-- Sanitized [update-failure sample](android-multi-network-update-failure-sample.json).
+- Sanitized [update-failure sample](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-multi-network-update-failure-sample.json).
 - Cleanup stopped the emulator and fixtures, removed private state, and redacted logs.
 - The original OS summary labels a mixed Wi-Fi/VPN agent as Wi-Fi; `not_vpn=false` remains correct.
 - A subsequent parser fix recognizes mixed VPN transports; it does not fix packet recovery.
@@ -289,7 +289,7 @@ failure and investigate packet timing; do not replace it with a passing retry.
 
 The rerun at `6dbb680c` failed on 2026-09-06 after 456 seconds: 39 steps passed,
 then Wi-Fi-to-emulated-cellular recovery failed. It used the verified APK and
-fixture hashes in the [network-workflow report](android-network-workflow-review.md).
+fixture hashes in the [network-workflow report](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-network-workflow-review.md).
 
 | Completed before failure | Result |
 | --- | --- |
@@ -309,7 +309,7 @@ reproduction must capture OS underlay availability and validation independently
 of the application's tracker before attributing this to routing or the fixture.
 
 - Original report: `/tmp/p2p-vpn-review-history-multi-network/evidence.json`.
-- Sanitized failure summary: [JSON sample](android-multi-network-failure-sample.json).
+- Sanitized failure summary: [JSON sample](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-multi-network-failure-sample.json).
 - Emulator and both fixtures stopped; private state was removed and logs redacted.
 - Later reboot, lockdown, and single-fixture-failure stages were not reached.
 - The single-network workflow pass does not override this failed gate.

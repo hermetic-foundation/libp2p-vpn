@@ -80,7 +80,7 @@ that pins the SDK revision under test.
 | Candidate idle | Require authenticated bilateral quiet and a usable incoming anchor; zero per-peer sessions alone proves neither dormancy nor reachability |
 | Feature preservation | Verify real incoming/outgoing delivery before and after the capture, outside its energy interval; retain failures rather than dropping them from results |
 | Observation | No recurring status polling, wake probes, or deliberate application traffic inside an idle capture |
-| Acceptance | Use the existing [battery measurement contract](android-battery-efficiency.md): fresh paired/reversed cellular app mAh/hour, replicated reduction of at least 90%, and modem-energy corroboration |
+| Acceptance | Use the existing [battery measurement contract](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-battery-efficiency.md): fresh paired/reversed cellular app mAh/hour, replicated reduction of at least 90%, and modem-energy corroboration |
 
 Do not keep a candidate active merely to satisfy an old connected-session
 counter. Do not count disconnected or unreachable peers as successful low-power
@@ -98,7 +98,7 @@ and demonstrated incoming functionality must not.
 | Linux counterparts | Matched opt-in CLI and rootless endpoint binaries retained separately from the mutable Cargo output aliases |
 | Device/energy | Not deployed or measured; no battery-improvement claim |
 
-The [build record](android-lifecycle-trial-build-2026-11-13.json) contains hashes,
+The [build record](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-lifecycle-trial-build-2026-11-13.json) contains hashes,
 source/recipe identifiers, raw-log locations, invalidated attempts, resource
 limits, and remaining acceptance gates. This phone-test APK is not a newly
 verified dual-ABI release.
@@ -284,7 +284,7 @@ establish which inputs lack binary substitutes. No package build was started.
 
 ## Cellular Idle Diagnostics
 
-The [first complete cellular pair](android-cellular-lifecycle-pair-2026-11-13.json)
+The [first complete cellular pair](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-cellular-lifecycle-pair-2026-11-13.json)
 failed the 10x target. The phone advertised support, but its counterpart reported
 neither maintenance preparation nor committed quiet permission.
 
@@ -317,7 +317,7 @@ They do not establish which component consumed the measured cellular energy.
 
 ## Reconnection Idle Timeline
 
-The [first diagnostic deployment](android-idle-reconnect-diagnosis-2026-11-13.json)
+The [first diagnostic deployment](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-idle-reconnect-diagnosis-2026-11-13.json)
 repeatedly reported `RecentlyActive` after
 relay circuits closed and reconnected. Capability invalidation removed the
 lifecycle owner, restarting the 45-second idle grace without payload demand.

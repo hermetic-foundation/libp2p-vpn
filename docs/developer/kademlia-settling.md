@@ -8,7 +8,7 @@ Both final sustained profiles passed on the same binary, including five recovery
 cycles, continuous healthy traffic, UDP renewal, owner cleanup, and quiet settling.
 
 The final evidence below supersedes the historical checkpoints and failures.
-Phase 3 [resource comparisons](kademlia-resource-final-report.md) are complete
+Phase 3 [resource comparisons](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/kademlia-resource-final-report.md) are complete
 with limitations. The [phase-4 audit](kademlia-workstream-acceptance.md) records
 the unresolved later direct-promotion result and deferred overall acceptance.
 
@@ -712,8 +712,8 @@ healthy: that conflicts with quiet-mode bootstrap suppression. After proving
 LAN-only discovery, the first direct-link fault must trigger fresh infrastructure
 discovery; budget that separately from later fallback to retained alternatives.
 
-Sources: [namespace harness](../../tests/tun_namespace.rs) and
-[idle sampler](../../tests/support/idle_sample.rs).
+Sources: [namespace harness](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/tests/tun_namespace.rs) and
+[idle sampler](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/tests/support/idle_sample.rs).
 
 ## DHT Resource Observation
 

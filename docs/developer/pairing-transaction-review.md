@@ -262,7 +262,7 @@ gain invented discovery history; acknowledged receipt behavior is unchanged.
 ### VM Coverage and Limits
 
 These limits describe the status-fix run below. The later
-[activation check](nixos-pairing-activation-review.md) replaces the LAN JSON
+[activation check](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/nixos-pairing-activation-review.md) replaces the LAN JSON
 execution step with actual generated-Nix system builds and switches on both guests.
 
 - LAN verifies peerless startup, approval, live traffic, restart, native Nix artifacts, secret exclusion, and acknowledgement.
@@ -439,7 +439,7 @@ verification are tracked in the [durable cancellation report](pairing-cancellati
 
 ## Platform Follow-Up
 
-The [Android network workflow](android-network-workflow-review.md) passed at
+The [Android network workflow](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/android-network-workflow-review.md) passed at
 `6dbb680c`: join by code, persisted profile, switches, peer display, and dual-stack
 traffic. It does not inject the transaction failures reviewed here.
 
