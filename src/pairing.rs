@@ -1259,7 +1259,7 @@ fn decode_public_key(encoded: &str) -> Result<PublicKey, PairingError> {
     Ok(PublicKey::try_decode_protobuf(&STANDARD.decode(encoded)?)?)
 }
 
-fn current_unix_seconds() -> Result<u64, PairingError> {
+pub(crate) fn current_unix_seconds() -> Result<u64, PairingError> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| PairingError::SystemTimeBeforeEpoch)?

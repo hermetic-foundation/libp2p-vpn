@@ -137,6 +137,52 @@ pub fn decode(
     now_unix_seconds: impl FnOnce() -> u64,
     authorized: impl FnOnce(PeerId) -> bool,
 ) -> Result<(PeerId, Vec<Multiaddr>), KademliaPeerAddressRecordError> {
+    decode_with_policy(
+        expected_network_name,
+        RecordPolicy::Membership {
+            current_membership_tag,
+            previous_membership_tags,
+        },
+        value,
+        now_unix_seconds,
+        authorized,
+    )
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn decode_for_pairing(
+    network: &str,
+    inviter: PeerId,
+    inviter_public_key: &[u8],
+    value: &[u8],
+    now_unix_seconds: impl FnOnce() -> u64,
+) -> Result<Vec<Multiaddr>, KademliaPeerAddressRecordError> {
+    decode_with_policy(
+        network,
+        RecordPolicy::Pairing { inviter_public_key },
+        value,
+        now_unix_seconds,
+        |peer| peer == inviter,
+    )
+    .map(|(_, addresses)| addresses)
+}
+
+enum RecordPolicy<'a> {
+    Membership {
+        current_membership_tag: Option<&'a str>,
+        previous_membership_tags: &'a [String],
+    },
+    #[cfg(not(target_arch = "wasm32"))]
+    Pairing { inviter_public_key: &'a [u8] },
+}
+
+fn decode_with_policy(
+    expected_network_name: &str,
+    policy: RecordPolicy<'_>,
+    value: &[u8],
+    now_unix_seconds: impl FnOnce() -> u64,
+    authorized: impl FnOnce(PeerId) -> bool,
+) -> Result<(PeerId, Vec<Multiaddr>), KademliaPeerAddressRecordError> {
     if value.len() > MAX_KADEMLIA_PEER_ADDRESS_RECORD_BYTES {
         return Err(KademliaPeerAddressRecordError::TooLarge);
     }
@@ -150,18 +196,21 @@ pub fn decode(
     if record.payload.network_name != expected_network_name {
         return Err(KademliaPeerAddressRecordError::WrongNetwork);
     }
-    if !membership_tag_allowed(
-        record.payload.membership_tag.as_deref(),
-        current_membership_tag,
-        previous_membership_tags,
-    ) {
-        return Err(KademliaPeerAddressRecordError::WrongMembershipScope);
-    }
+    let tag = record.payload.membership_tag.as_deref();
+    let pinned_key: Option<&[u8]> = match policy {
+        RecordPolicy::Membership {
+            current_membership_tag,
+            previous_membership_tags,
+        } if membership_tag_allowed(tag, current_membership_tag, previous_membership_tags) => None,
+        #[cfg(not(target_arch = "wasm32"))]
+        RecordPolicy::Pairing { inviter_public_key } if tag.is_none() => Some(inviter_public_key),
+        _ => return Err(KademliaPeerAddressRecordError::WrongMembershipScope),
+    };
     let now = now_unix_seconds();
     let expiry = record.payload.expires_at_unix_seconds;
     let lifetime = expiry.saturating_sub(record.payload.sequence);
-    // Short-lived reservations must not inherit the native refresh grace.
-    let expired = if lifetime < KADEMLIA_PEER_ADDRESS_RECORD_TTL {
+    // Signed offers and short-lived reservations must not inherit the native refresh grace.
+    let expired = if pinned_key.is_some() || lifetime < KADEMLIA_PEER_ADDRESS_RECORD_TTL {
         expiry <= now
     } else {
         expiry.saturating_add(KADEMLIA_PEER_ADDRESS_RECORD_STALE_GRACE) < now
@@ -179,6 +228,9 @@ pub fn decode(
         .map_err(|_| KademliaPeerAddressRecordError::InvalidPeerId)?;
     if !authorized(peer) {
         return Err(KademliaPeerAddressRecordError::WrongPeer);
+    }
+    if pinned_key.is_some_and(|key| key != record.payload.public_key_protobuf) {
+        return Err(KademliaPeerAddressRecordError::InvalidPublicKey);
     }
     let public_key = PublicKey::try_decode_protobuf(&record.payload.public_key_protobuf)
         .map_err(|_| KademliaPeerAddressRecordError::InvalidPublicKey)?;
@@ -243,6 +295,53 @@ pub(crate) fn discovered_address_target(address: &Multiaddr) -> Option<PeerId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn pairing_address_records_require_the_offered_key_and_fresh_unscoped_record() {
+        use KademliaPeerAddressRecordError::{
+            Expired, InvalidPublicKey, WrongMembershipScope, WrongNetwork, WrongPeer,
+        };
+
+        let inviter = identity(7);
+        let other = identity(8);
+        let inviter_peer = inviter.peer_id.parse().unwrap();
+        let public_key = inviter.public_key_protobuf().unwrap();
+        let other_public_key = other.public_key_protobuf().unwrap();
+        let address: Multiaddr = "/ip4/127.0.0.1/tcp/9".parse().unwrap();
+        let record = |network, tag, signer| {
+            encode(network, tag, signer, vec![address.clone()], NOW).unwrap()
+        };
+        let decode_for_inviter =
+            |value: &[u8], now| decode_for_pairing("lab", inviter_peer, &public_key, value, || now);
+        let valid = record("lab", None, &inviter);
+
+        assert_eq!(decode_for_inviter(&valid, NOW), Ok(vec![address.clone()]));
+        assert_eq!(
+            decode_for_inviter(&record("lab", None, &other), NOW),
+            Err(WrongPeer)
+        );
+        assert_eq!(
+            decode_for_pairing("lab", inviter_peer, &other_public_key, &valid, || NOW),
+            Err(InvalidPublicKey)
+        );
+        assert_eq!(
+            decode_for_inviter(&record("other", None, &inviter), NOW),
+            Err(WrongNetwork)
+        );
+        assert_eq!(
+            decode_for_inviter(&record("lab", Some("scope"), &inviter), NOW),
+            Err(WrongMembershipScope)
+        );
+        assert_eq!(
+            decode_for_inviter(&valid, NOW + KADEMLIA_PEER_ADDRESS_RECORD_TTL),
+            Err(Expired)
+        );
+        assert_eq!(
+            decode_for_inviter(&valid, NOW + KADEMLIA_PEER_ADDRESS_RECORD_TTL + 1),
+            Err(Expired)
+        );
+    }
 
     const NOW: u64 = 1_000;
     const ADDRESS: &str = "/ip4/8.8.8.8/tcp/4001";

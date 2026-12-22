@@ -22,6 +22,7 @@ pub mod p2p;
 pub mod packet;
 pub mod packet_plane;
 pub mod pairing;
+pub mod pairing_accept;
 pub mod pairing_bootstrap;
 pub mod pairing_code;
 pub mod pairing_sessions;
