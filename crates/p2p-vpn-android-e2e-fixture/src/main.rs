@@ -14,7 +14,7 @@ use std::{
 use base64::Engine as _;
 use clap::{Parser, Subcommand, ValueEnum};
 use p2p_vpn::{
-    config::{BootstrapPeerConfig, Config, DiscoveryConfig, PRIVATE_KADEMLIA_PROTOCOL},
+    config::{BootstrapPeerConfig, Config, DiscoveryConfig, PRIVATE_KADEMLIA_PROTOCOL, PeerConfig},
     identity::NodeIdentity,
     runtime::{
         control_socket::runtime_control_channel,
@@ -64,6 +64,9 @@ enum Command {
         emulator_host_alias: Ipv4Addr,
         #[arg(long, value_enum, default_value = "automatic")]
         path_mode: FixturePathMode,
+        /// Start with a configured offline member instead of forming a new checkpoint.
+        #[arg(long)]
+        legacy_network: bool,
     },
     /// Send overlay ICMP probes through a running fixture.
     Probe {
@@ -253,7 +256,17 @@ async fn main() {
             network,
             emulator_host_alias,
             path_mode,
-        } => run_fixture(&state_dir, &network, emulator_host_alias, path_mode).await,
+            legacy_network,
+        } => {
+            run_fixture(
+                &state_dir,
+                &network,
+                emulator_host_alias,
+                path_mode,
+                legacy_network,
+            )
+            .await
+        }
         Command::Probe {
             socket,
             source,
@@ -276,6 +289,7 @@ async fn run_fixture(
     network: &str,
     emulator_host_alias: Ipv4Addr,
     path_mode: FixturePathMode,
+    legacy_network: bool,
 ) -> Result<(), BoxError> {
     prepare_state_directory(state_dir)?;
 
@@ -315,7 +329,7 @@ async fn run_fixture(
         emulator_host_alias,
         relay_enabled,
     )?;
-    let peer = peer_config(
+    let mut peer = peer_config(
         network,
         &peer_identity,
         &bootstrap_identity,
@@ -328,6 +342,18 @@ async fn run_fixture(
         &membership_key,
         path_mode,
     )?;
+    if legacy_network {
+        let offline = NodeIdentity::generate_ed25519()
+            .map_err(|error| format!("failed to generate offline identity: {error:?}"))?;
+        peer.peers.push(PeerConfig {
+            id: offline.peer_id,
+            name: Some("offline".to_owned()),
+            ip: None,
+            vpn_ip: None,
+            addresses: Vec::new(),
+            routes: Vec::new(),
+        });
+    }
     let tun = TunRuntimeConfig::from_config(&peer)
         .map_err(|error| format!("failed to derive fixture addresses: {error:?}"))?;
 
