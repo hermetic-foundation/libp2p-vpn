@@ -257,7 +257,7 @@ fn offline_history_preserves_distinct_signers_for_the_same_member_and_version() 
     let mut records = vec![grant_a.clone()];
     let stats = install_records_at(
         &mut records,
-        &[grant_b.clone()],
+        std::slice::from_ref(&grant_b),
         "lab",
         NOW,
         InstallPolicy::SeedHistory,

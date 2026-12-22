@@ -255,7 +255,7 @@ fn publishes_and_reads_back_on_default_physical_network() {
                 .await
                 .unwrap();
             assert_eq!(owner, permit.browser_peer);
-            assert_eq!(addresses, [permit.address.clone()]);
+            assert_eq!(addresses.as_slice(), std::slice::from_ref(&permit.address));
             member.dial(addresses.into_iter().next().unwrap()).unwrap();
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
