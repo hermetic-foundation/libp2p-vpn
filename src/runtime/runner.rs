@@ -192,7 +192,11 @@ mod dormant_paths;
 mod idle_infrastructure;
 mod incoming_anchor;
 mod incoming_recovery;
+#[cfg(any(target_os = "linux", windows))]
+mod native_startup;
 use crate::member_recovery as peer_recovery;
+#[cfg(any(target_os = "linux", windows))]
+pub use native_startup::TunStartup;
 mod quiet_discovery;
 mod recovery_snapshot;
 mod redial_schedule;
