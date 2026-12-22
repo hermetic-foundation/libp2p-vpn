@@ -33,7 +33,10 @@ physical-network change without restarting the runtime.
 
 Publish Android and browser bindings above those existing entry points.
 Keep JNI fd ownership and the WASM peer API compatible during the move.
-Do not expose swarms, connection tables or protocol internals as a shortcut.
+Use the SDK's transport types and operations. Production hosts do not
+need a direct libp2p dependency or access to a mutable swarm. The
+`test-fixtures` feature exposes low-level helpers for integration tests
+only. Do not enable it in a production dependency.
 
 Run the native packet I/O example with:
 
@@ -186,8 +189,12 @@ to check candidate payload proof and old-client behavior.
 
 ### Test files to keep together
 
-- Move `tests/protocol_spec.rs` with `docs/developer/protocol/vectors.json`.
-  The test reads those vectors at compile time.
+- Keep `tests/protocol_spec.rs` and the internal record-key unit tests
+  with `docs/developer/protocol/vectors.json`. Both read it at compile
+  time. Run both the library tests and the protocol suite.
+- The public provider test hosts a directory in a Linux network
+  namespace. Run it separately with
+  `cargo test --locked --features test-fixtures --test connection_recovery public_provider_lookup -- --ignored`.
 - Keep app tests that invoke the `p2p-vpn` executable with the app.
   This includes `pair_cli.rs`, `tun_namespace.rs`, and `windows_platform.rs`.
 - The SDK keeps the native browser fixture and its portable client helpers.
@@ -226,8 +233,8 @@ The SDK now uses explicit paths for the modified crates and their reverse
 dependencies in the original lockfile. The Linux, Android, and WASM
 metadata checks found the same versions, feature selections, and edges.
 The relative paths keep the SDK's transport graph together under one Git
-revision. Code that exchanges libp2p types with the SDK must use that same
-revision for its direct libp2p dependency.
+revision. Fixtures that exchange raw libp2p types with the SDK must use
+that same revision for their direct libp2p dependency.
 
 The checksums in `vendor/registry-archives.sha256` record the crates.io
 archives added for this graph. Keep their upstream notices. Recompute
