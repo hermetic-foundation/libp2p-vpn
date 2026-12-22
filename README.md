@@ -58,6 +58,13 @@ nix build .#browser-sdk
 See the [embedding guide](docs/developer/extraction.md) for integration and
 verification commands.
 
+The SDK also provides the standalone Android native fixture
+(`nix build .#android-e2e-fixture`) and the offline battery and cellular
+analysis tools. Run first-party APK, emulator, and device-capture tooling
+from the [app checkout](https://github.com/hermetic-foundation/p2p-vpn).
+That checkout also packages the Windows CLI and invokes the SDK's
+Windows runtime tests.
+
 ## Fast Verification
 
 ```sh

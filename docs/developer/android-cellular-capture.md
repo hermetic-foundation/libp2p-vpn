@@ -26,6 +26,9 @@ The collector targets the debug package in Android user `0`. Build tools before
 timed captures. The harness is tested with a fake device; live Pixel verification
 remains required before relying on its output.
 
+Build the collector from the
+[app checkout](https://github.com/hermetic-foundation/p2p-vpn).
+
 ```sh
 tool=$(nix build .#android-cellular-capture --no-link --print-out-paths)
 capture="$tool/bin/p2p-vpn-android-cellular-capture"

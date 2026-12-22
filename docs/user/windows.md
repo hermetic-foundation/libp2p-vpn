@@ -11,7 +11,8 @@ Install a current Rust toolchain supporting edition 2024. The MSVC toolchain nee
 Visual Studio Build Tools with the C++ workload; the GNU toolchain needs MinGW-w64.
 Windows PowerShell 5.1 and the NetTCPIP/NetAdapter modules are required.
 
-From the repository in an elevated PowerShell (tests need administrator rights):
+From the [app checkout](https://github.com/hermetic-foundation/p2p-vpn)
+in an elevated PowerShell (tests need administrator rights):
 
 ```powershell
 .\scripts\build-windows.ps1 -Configuration debug -Test

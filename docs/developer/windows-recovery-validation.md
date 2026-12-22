@@ -89,6 +89,9 @@ with logs `windows-relay-recovery-01.log` through `-03.log`.
 
 ## Reproduce
 
+Run the packaging script from the
+[app checkout](https://github.com/hermetic-foundation/p2p-vpn).
+
 ```powershell
 $env:CARGO_PROFILE_DEV_DEBUG = '0'
 $env:CARGO_PROFILE_TEST_DEBUG = '0'
@@ -97,8 +100,8 @@ $env:P2P_VPN_RECOVERY_OUTPUT = 'target/recovery-new-run'
 ```
 
 Or run `cargo test --locked --test connection_recovery -- --nocapture --test-threads=1`
-with the Windows linker configured as in the build script. Recovery tests need no
-physical NIC changes or administrator-only route changes.
+from the SDK checkout with the Windows linker configured as in the build script.
+Recovery tests need no physical NIC changes or administrator-only route changes.
 
 Windows and Linux/WSL `cargo check --tests --locked` passed after the fixes.
 The runnable Windows executable was rebuilt against the updated runtime.

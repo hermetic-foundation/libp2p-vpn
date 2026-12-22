@@ -14,6 +14,8 @@ commit, remote deployment, or firewall rule was created.
   `07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51`;
   Windows reported its Authenticode signature as valid.
 
+Run from the [app checkout](https://github.com/hermetic-foundation/p2p-vpn).
+
 ```powershell
 $env:CARGO_PROFILE_DEV_DEBUG = '0'
 $env:CARGO_PROFILE_TEST_DEBUG = '0'

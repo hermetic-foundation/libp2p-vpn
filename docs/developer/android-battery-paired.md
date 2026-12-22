@@ -45,7 +45,8 @@ trials take about 3.5 hours plus installation and readiness time.
 
 ## Run
 
-Realize the package before any timed interval:
+From the [app checkout](https://github.com/hermetic-foundation/p2p-vpn),
+realize the package before any timed interval:
 
 ```sh
 runner=$(nix build .#android-battery-paired --no-link --print-out-paths)
