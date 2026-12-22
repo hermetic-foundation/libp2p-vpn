@@ -11,6 +11,7 @@ use crate::dns::{DnsNameError, canonical_dns_label};
 use crate::{PeerId, config::RouteConfig, identity::NodeIdentity};
 
 pub mod checkpoint;
+pub mod offline;
 
 pub const MEMBERSHIP_RECORD_VERSION: u8 = 1;
 pub const MAX_MEMBERSHIP_RECORD_INTEGER: u64 = i64::MAX as u64;
@@ -255,12 +256,13 @@ pub fn merge_membership_records_at(
     let mut stats = MembershipRecordMergeStats::default();
     let mut merged = Vec::with_capacity(records.len().saturating_add(incoming.len()));
     let mut added_incoming = Vec::new();
+    let mut versions = HashMap::new();
     for record in records.iter() {
         ensure_record_network(record, network_name)?;
         record.verify()?;
+        index_membership_record_version(&mut versions, record)?;
         merged.push(record.clone());
     }
-    validate_membership_record_versions(&merged)?;
 
     for record in incoming {
         ensure_record_network(record, network_name)?;
@@ -268,19 +270,7 @@ pub fn merge_membership_records_at(
     }
 
     for incoming_record in incoming {
-        if merged.contains(incoming_record) {
-            stats.ignored_stale_or_equal += 1;
-            continue;
-        }
-        if let Some(existing) = merged.iter().find(|record| {
-            record.payload.issuer_peer == incoming_record.payload.issuer_peer
-                && record.payload.member_peer == incoming_record.payload.member_peer
-                && record.payload.membership_epoch == incoming_record.payload.membership_epoch
-                && record.payload.sequence == incoming_record.payload.sequence
-        }) {
-            if existing != incoming_record {
-                return Err(conflicting_record_version(incoming_record));
-            }
+        if !index_membership_record_version(&mut versions, incoming_record)? {
             stats.ignored_stale_or_equal += 1;
             continue;
         }
@@ -303,21 +293,31 @@ pub fn merge_membership_records_at(
         });
     }
 
+    authorize_membership_additions_at(&merged, added_incoming, trusted_issuers, now_unix_seconds)?;
+    *records = merged;
+
+    Ok(stats)
+}
+
+fn authorize_membership_additions_at(
+    records: &[SignedMembershipRecord],
+    added: impl IntoIterator<Item = usize>,
+    trusted_issuers: &TrustedMembershipIssuers,
+    now_unix_seconds: u64,
+) -> Result<(), MembershipRecordError> {
     // Authorize bounded clock lead during ingestion; effective state still uses each caller's time.
     let authorization_horizon = now_unix_seconds.saturating_add(MAX_MEMBERSHIP_CLOCK_SKEW_SECONDS);
     let evaluation =
-        evaluate_membership_ledger_at(&merged, trusted_issuers, authorization_horizon)?;
-    for index in added_incoming {
-        let record = &merged[index];
+        evaluate_membership_ledger_at(records, trusted_issuers, authorization_horizon)?;
+    for index in added {
+        let record = &records[index];
         if !evaluation.accepted.contains(&index) {
             return Err(MembershipRecordError::UntrustedIssuer {
                 issuer: record.payload.issuer_peer.clone(),
             });
         }
     }
-    *records = merged;
-
-    Ok(stats)
+    Ok(())
 }
 
 pub fn validate_membership_records_at(
@@ -347,9 +347,7 @@ pub fn validate_membership_record_history(
         ensure_record_network(record, network_name)?;
         record.verify()?;
     }
-    latest_membership_record_indices(records)?;
-
-    Ok(())
+    validate_membership_record_versions(records)
 }
 
 pub fn trusted_membership_issuers_at(
@@ -359,12 +357,17 @@ pub fn trusted_membership_issuers_at(
 ) -> Result<TrustedMembershipIssuers, MembershipRecordError> {
     let anchors = membership_trust_anchors(records, network_name)?;
     let evaluation = evaluate_membership_ledger_at(records, &anchors, now_unix_seconds)?;
-    let issuers = anchors
+    Ok(trusted_issuers_from_evaluation(anchors, &evaluation))
+}
+
+fn trusted_issuers_from_evaluation(
+    mut anchors: TrustedMembershipIssuers,
+    evaluation: &MembershipLedgerEvaluation,
+) -> TrustedMembershipIssuers {
+    anchors
         .issuers
-        .into_iter()
-        .filter(|peer| evaluation.states.get(peer).is_none_or(|state| state.active))
-        .collect();
-    Ok(TrustedMembershipIssuers { issuers })
+        .retain(|peer| evaluation.states.get(peer).is_none_or(|state| state.active));
+    anchors
 }
 
 pub(crate) fn membership_trust_anchors(
@@ -372,23 +375,25 @@ pub(crate) fn membership_trust_anchors(
     network_name: &str,
 ) -> Result<TrustedMembershipIssuers, MembershipRecordError> {
     validate_membership_record_history(records, network_name)?;
-    let latest_records = canonical_membership_records(records)?;
-    let has_explicit_root_record = latest_records
+    Ok(trust_anchors_from_validated_history(records))
+}
+
+fn trust_anchors_from_validated_history(
+    records: &[SignedMembershipRecord],
+) -> TrustedMembershipIssuers {
+    let mut issuers: HashSet<_> = records
         .iter()
-        .any(|record| record.payload.issuer_peer == record.payload.member_peer);
-    let issuers = if has_explicit_root_record {
-        latest_records
-            .iter()
-            .filter(|record| record.payload.issuer_peer == record.payload.member_peer)
-            .map(|record| record.payload.issuer_peer.clone())
-            .collect()
-    } else {
-        latest_records
-            .iter()
-            .map(|record| record.payload.issuer_peer.clone())
-            .collect()
-    };
-    Ok(TrustedMembershipIssuers { issuers })
+        .filter(|record| record.payload.issuer_peer == record.payload.member_peer)
+        .map(|record| record.payload.issuer_peer.clone())
+        .collect();
+    if issuers.is_empty() {
+        issuers.extend(
+            records
+                .iter()
+                .map(|record| record.payload.issuer_peer.clone()),
+        );
+    }
+    TrustedMembershipIssuers { issuers }
 }
 
 pub fn effective_membership_at(
@@ -528,47 +533,41 @@ fn ensure_record_network(
     })
 }
 
-fn latest_membership_record_indices(
-    records: &[SignedMembershipRecord],
-) -> Result<Vec<usize>, MembershipRecordError> {
-    let mut latest = HashMap::<(String, String), usize>::new();
-    for (index, record) in records.iter().enumerate() {
-        let key = (
-            record.payload.issuer_peer.clone(),
-            record.payload.member_peer.clone(),
-        );
-        let Some(existing_index) = latest.get(&key).copied() else {
-            latest.insert(key, index);
-            continue;
-        };
-        let existing = &records[existing_index];
-        let version = (record.payload.membership_epoch, record.payload.sequence);
-        let existing_version = (existing.payload.membership_epoch, existing.payload.sequence);
-        if version > existing_version {
-            latest.insert(key, index);
-        } else if version == existing_version && record != existing {
-            return Err(conflicting_record_version(record));
-        }
-    }
+type MembershipRecordPair<'a> = (&'a str, &'a str);
+type MembershipRecordVersionKey<'a> = (MembershipRecordPair<'a>, (u64, u64));
 
-    let mut indices = latest.into_values().collect::<Vec<_>>();
-    indices.sort_unstable();
-    Ok(indices)
+fn membership_record_pair(payload: &MembershipRecordPayload) -> MembershipRecordPair<'_> {
+    (&payload.issuer_peer, &payload.member_peer)
 }
 
-fn canonical_membership_records(
-    records: &[SignedMembershipRecord],
-) -> Result<Vec<SignedMembershipRecord>, MembershipRecordError> {
-    Ok(latest_membership_record_indices(records)?
-        .into_iter()
-        .map(|index| records[index].clone())
-        .collect())
+fn index_membership_record_version<'a>(
+    versions: &mut HashMap<MembershipRecordVersionKey<'a>, &'a SignedMembershipRecord>,
+    record: &'a SignedMembershipRecord,
+) -> Result<bool, MembershipRecordError> {
+    use std::collections::hash_map::Entry;
+
+    let key = (
+        membership_record_pair(&record.payload),
+        membership_record_version(&record.payload),
+    );
+    match versions.entry(key) {
+        Entry::Vacant(entry) => {
+            entry.insert(record);
+            Ok(true)
+        }
+        Entry::Occupied(entry) if *entry.get() == record => Ok(false),
+        Entry::Occupied(_) => Err(conflicting_record_version(record)),
+    }
 }
 
 fn validate_membership_record_versions(
     records: &[SignedMembershipRecord],
 ) -> Result<(), MembershipRecordError> {
-    latest_membership_record_indices(records).map(|_| ())
+    let mut versions = HashMap::with_capacity(records.len());
+    for record in records {
+        index_membership_record_version(&mut versions, record)?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1252,6 +1251,7 @@ pub enum MembershipRecordError {
     UntrustedIssuer {
         issuer: String,
     },
+    OfflineTrustAnchorsChanged,
     ConflictingRecordVersion {
         issuer: String,
         member: String,
