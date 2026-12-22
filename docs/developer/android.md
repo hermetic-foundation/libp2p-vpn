@@ -8,8 +8,22 @@ covers consent, profile storage, service lifecycle, and device procedures.
 
 The shared runtime receives a `RuntimePlatform`.
 
-Android supplies supervisor-backed packet I/O. Java establishes the physical
-TUN and initial routes; Rust validates packet dispatch and live route updates.
+The AAR exposes three host adapters in `org.hermeticfoundation.p2pvpn`:
+
+1. Collect callbacks in `PhysicalNetworkInventory`. Publish its serialized
+   snapshot with `NativeBridge.nativePhysicalNetworkInventoryChanged` before
+   signaling a change. Keep callback registration and network selection
+   evidence in the host.
+2. Use `AndroidTunPlan.encodeRequest` and `AndroidTunPlan.preflight`.
+   Apply the returned MTU, addresses and routes to the VPN builder, without
+   recomputing a per-profile union. Only after consent and successful
+   preflight, establish the TUN and pass the same request and detached fd
+   to the native supervisor.
+3. Call `ConnectedEnrollment.advance` for a connected invite or join. The
+   save callback must persist both the updated profile and receipt before
+   returning. Throw on failure to prevent acknowledgement. Pass the saved
+   receipt on restart to retry acknowledgement without applying the
+   enrollment twice. The host still owns approval and storage.
 
 The supervisor hands each runtime the reserved per-network TUN snapshot through
 `RuntimePlatform::with_installed_tun`. Reactivation resets dispatch to those
@@ -87,10 +101,11 @@ and one physical writer for the complete Android VPN interface.
 | Descriptor | Use |
 | --- | --- |
 | Original | Shared polling packet writer |
-| Duplicate | Shared polling packet reader |
+| Duplicate | Shared event-driven packet reader |
 
-Both descriptors use nonblocking I/O with bounded polling. Shutdown signals
-the workers, closes queues, and joins the runtime and TUN threads.
+Both descriptors use nonblocking I/O. The reader waits for the TUN or a
+local stop event without a periodic timeout. Shutdown signals the workers,
+closes queues, and joins the runtime and TUN threads.
 
 Rust RAII then closes both descriptor owners.
 

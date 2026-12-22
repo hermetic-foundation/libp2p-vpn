@@ -186,8 +186,9 @@ first-party web assets and does not cover pairing, relay, or handoff.
 
 On x86-64 Linux, build the AAR with `nix build .#android-aar`. Add
 `result/libp2p-vpn-android.aar` to the consumer's Gradle dependencies.
-The AAR supplies `NativeBridge`, its R8 keep rules, and native binaries
-for arm64 and x86-64. It requires Android API 29 or newer.
+The AAR supplies `NativeBridge`, the [Java adapters](android.md#platform-boundary),
+R8 rules and native binaries for arm64 and x86-64. It requires Android
+API 29 or newer.
 
 The app owns VPN consent, the foreground service, and the system
 network callbacks. Validate the request before detaching the TUN
@@ -235,7 +236,8 @@ methods used by strict Linux routes. The SDK's lockfile already used 0.6.5.
 
 Use the [standalone Android AAR smoke test](../../tests/android-aar/smoke/README.md)
 to check JNI loading and profile identity without the first-party app.
-Run device handoff separately. The AAR smoke test does not start a tunnel.
+The smoke test checks shared TUN planning without starting a tunnel.
+Run device handoff separately.
 Use the [standalone browser embedder test](#verify-a-standalone-browser-embedder)
 to check runtime traffic without the first-party web app.
 
