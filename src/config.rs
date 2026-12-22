@@ -16,11 +16,14 @@ use crate::{
     dns::{DnsConfig, DnsValidationError},
     identity::NodeIdentity,
     membership::{
-        EffectiveMembership, MembershipRecordError, MembershipRole, SignedMembershipRecord,
-        effective_membership_at, validate_membership_record_history,
+        EffectiveMember, EffectiveMembership, MembershipRecordError, MembershipRole,
+        SignedMembershipRecord, effective_membership_at, validate_membership_record_history,
     },
     path::PathSet,
-    route::{IpCidr, Route, RouteError, RouteTable, builtin_ipv4, builtin_ipv6},
+    route::{
+        CompiledRoutes, IpCidr, Route, RouteError, RouteOwner, RouteSource, RouteTable,
+        builtin_ipv4, builtin_ipv6,
+    },
     runtime::packet_plane::PACKET_PLANE_MAX_PAYLOAD_LEN,
     wire::MAX_PAYLOAD_LEN,
 };
@@ -87,6 +90,20 @@ impl Config {
         self.compile_routes_with_member_records(&self.network.member_records)
     }
 
+    /// Compile configured and effective signed routes with their inspection metadata.
+    pub fn compile_route_details(&self) -> Result<CompiledRoutes, ConfigError> {
+        let membership = effective_membership_at(
+            &self.network.member_records,
+            &self.network.name,
+            current_unix_seconds()?,
+        )?;
+        let mut routes = CompiledRoutes::default();
+        self.visit_route_candidates(&membership, |route, source, owner| {
+            routes.insert_authorized(route, source, || owner.describe())
+        })?;
+        Ok(routes)
+    }
+
     pub fn compile_routes_with_member_records(
         &self,
         member_records: &[SignedMembershipRecord],
@@ -109,88 +126,88 @@ impl Config {
         membership: &EffectiveMembership,
     ) -> Result<RouteTable, ConfigError> {
         let mut table = RouteTable::new();
-        let local_peer = self.local_peer_id()?;
-        table.insert_authorized(Route {
-            owner: local_peer,
-            prefix: IpCidr::new(IpAddr::V4(builtin_ipv4(local_peer)), 32)?,
-            metric: 0,
-        })?;
-        table.insert_authorized(Route {
-            owner: local_peer,
-            prefix: IpCidr::new(IpAddr::V6(builtin_ipv6(local_peer)), 128)?,
-            metric: 0,
-        })?;
-        if let Some(vpn_ip) = &self.network.vpn_ip {
-            table.insert_authorized(Route {
-                owner: local_peer,
-                prefix: vpn_ip_host_route(vpn_ip)?,
-                metric: 0,
-            })?;
-        }
-        for route in &self.network.routes {
-            table.insert_authorized(Route {
-                owner: local_peer,
-                prefix: route.prefix()?,
-                metric: route.metric,
-            })?;
-        }
+        self.visit_route_candidates(membership, |route, _, _| table.insert_authorized(route))?;
+        Ok(table)
+    }
 
+    fn visit_route_candidates(
+        &self,
+        membership: &EffectiveMembership,
+        mut visit: impl FnMut(Route, RouteSource, RouteOwnerInput<'_>) -> Result<(), RouteError>,
+    ) -> Result<(), ConfigError> {
+        let local_id = self.local_peer()?;
+        let local_peer = local_id.parse().map_err(ConfigError::PeerId)?;
+        let mut add_owner = |owner,
+                             identity,
+                             vpn_ip: Option<&str>,
+                             routes: &[RouteConfig],
+                             route_source|
+         -> Result<(), ConfigError> {
+            let mut add = |prefix, metric, source| {
+                visit(
+                    Route {
+                        owner,
+                        prefix,
+                        metric,
+                    },
+                    source,
+                    identity,
+                )
+            };
+            add(
+                IpCidr::new(IpAddr::V4(builtin_ipv4(owner)), 32)?,
+                0,
+                RouteSource::BuiltIn,
+            )?;
+            add(
+                IpCidr::new(IpAddr::V6(builtin_ipv6(owner)), 128)?,
+                0,
+                RouteSource::BuiltIn,
+            )?;
+            if let Some(vpn_ip) = vpn_ip {
+                add(vpn_ip_host_route(vpn_ip)?, 0, RouteSource::VpnIp)?;
+            }
+            for route in routes {
+                add(route.prefix()?, route.metric, route_source)?;
+            }
+            Ok(())
+        };
+        add_owner(
+            local_peer,
+            RouteOwnerInput::Local(&local_id),
+            self.network.vpn_ip.as_deref(),
+            &self.network.routes,
+            RouteSource::Configured,
+        )?;
         let authorization = membership.authorization_for(local_peer);
         for peer in &self.peers {
             let owner = peer.peer_id()?;
-            if !authorization.authorizes_configured_peer(owner) {
-                continue;
-            }
-            table.insert_authorized(Route {
-                owner,
-                prefix: IpCidr::new(IpAddr::V4(builtin_ipv4(owner)), 32)?,
-                metric: 0,
-            })?;
-            table.insert_authorized(Route {
-                owner,
-                prefix: IpCidr::new(IpAddr::V6(builtin_ipv6(owner)), 128)?,
-                metric: 0,
-            })?;
-
-            if let Some(vpn_ip) = &peer.vpn_ip {
-                table.insert_authorized(Route {
+            if authorization.authorizes_configured_peer(owner) {
+                add_owner(
                     owner,
-                    prefix: vpn_ip_host_route(vpn_ip)?,
-                    metric: 0,
-                })?;
-            }
-            for route in &peer.routes {
-                table.insert_authorized(Route {
-                    owner,
-                    prefix: route.prefix()?,
-                    metric: route.metric,
-                })?;
+                    RouteOwnerInput::Configured(peer),
+                    peer.vpn_ip.as_deref(),
+                    &peer.routes,
+                    RouteSource::Configured,
+                )?;
             }
         }
         for member in authorization.overlay_members() {
-            table.insert_authorized(Route {
-                owner: member.peer,
-                prefix: IpCidr::new(IpAddr::V4(builtin_ipv4(member.peer)), 32)?,
-                metric: 0,
-            })?;
-            table.insert_authorized(Route {
-                owner: member.peer,
-                prefix: IpCidr::new(IpAddr::V6(builtin_ipv6(member.peer)), 128)?,
-                metric: 0,
-            })?;
-
-            if member.has_role(MembershipRole::RouteAuthority) {
-                for route in &member.route_grants {
-                    table.insert_authorized(Route {
-                        owner: member.peer,
-                        prefix: route.prefix()?,
-                        metric: route.metric,
-                    })?;
-                }
-            }
+            let grants = if member.has_role(MembershipRole::RouteAuthority) {
+                member.route_grants.as_slice()
+            } else {
+                &[]
+            };
+            add_owner(
+                member.peer,
+                RouteOwnerInput::Signed(member),
+                None,
+                grants,
+                RouteSource::SignedGrant,
+            )?;
         }
 
-        Ok(table)
+        Ok(())
     }
 
     pub fn validate_runtime(&self) -> Result<(), ConfigError> {
@@ -802,6 +819,35 @@ pub struct PeerConfig {
     pub addresses: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<RouteConfig>,
+}
+
+#[derive(Clone, Copy)]
+enum RouteOwnerInput<'a> {
+    Local(&'a str),
+    Configured(&'a PeerConfig),
+    Signed(&'a EffectiveMember),
+}
+
+impl RouteOwnerInput<'_> {
+    fn describe(self) -> RouteOwner {
+        match self {
+            Self::Local(id) => RouteOwner {
+                id: id.to_owned(),
+                name: None,
+                is_local: true,
+            },
+            Self::Configured(peer) => RouteOwner {
+                id: peer.id.clone(),
+                name: peer.name.clone(),
+                is_local: false,
+            },
+            Self::Signed(member) => RouteOwner {
+                id: member.transport_peer.to_string(),
+                name: member.hostnames.first().cloned(),
+                is_local: false,
+            },
+        }
+    }
 }
 
 impl PeerConfig {
@@ -2506,6 +2552,57 @@ mod tests {
             member_peer,
             IpCidr::new(IpAddr::V4(Ipv4Addr::new(10, 77, 0, 0)), 24).expect("cidr")
         ));
+
+        let destination = "10.77.0.9".parse().expect("destination");
+        let details = config.compile_route_details().expect("signed routes");
+        assert_eq!(details.table(), &routes);
+        assert_eq!(
+            details.resolve(destination).unwrap().source,
+            RouteSource::SignedGrant
+        );
+
+        config.peers.push(PeerConfig {
+            id: config.network.member_records[0].payload.member_peer.clone(),
+            name: Some("configured-name".to_owned()),
+            ip: None,
+            vpn_ip: None,
+            addresses: Vec::new(),
+            routes: vec![RouteConfig {
+                prefix: "10.77.0.0/24".to_owned(),
+                metric: 44,
+            }],
+        });
+        let details = config.compile_route_details().expect("overlapping sources");
+        assert_eq!(details.table(), &routes);
+        let resolved = details.resolve(destination).expect("resolved route");
+        assert_eq!(resolved.source, RouteSource::Configured);
+        assert_eq!(resolved.owner.name.as_deref(), Some("configured-name"));
+    }
+
+    #[test]
+    fn compile_route_details_preserves_source_precedence_on_exact_duplicates() {
+        let mut config =
+            runtime_config_for_identity(NodeIdentity::generate_ed25519().expect("local"));
+        let builtin = builtin_ipv4(config.local_peer_id().expect("local peer"));
+        config.network.routes = vec![RouteConfig {
+            prefix: format!("{builtin}/32"),
+            metric: 0,
+        }];
+        let destination = IpAddr::V4(builtin);
+        let details = config.compile_route_details().expect("configured routes");
+        assert_eq!(details.routes().count(), 2);
+        assert_eq!(
+            details.resolve(destination).unwrap().source,
+            RouteSource::Configured
+        );
+
+        config.network.vpn_ip = Some(builtin.to_string());
+        let details = config.compile_route_details().expect("VPN IP routes");
+        assert_eq!(details.routes().count(), 2);
+        assert_eq!(
+            details.resolve(destination).unwrap().source,
+            RouteSource::VpnIp
+        );
     }
 
     #[test]
@@ -2586,6 +2683,10 @@ mod tests {
 
         assert!(matches!(
             config.compile_routes(),
+            Err(ConfigError::Route(RouteError::ConflictingOwnership { .. }))
+        ));
+        assert!(matches!(
+            config.compile_route_details(),
             Err(ConfigError::Route(RouteError::ConflictingOwnership { .. }))
         ));
     }

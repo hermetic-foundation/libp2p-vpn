@@ -1,11 +1,12 @@
 use std::{
+    collections::HashMap,
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
 };
 
 use crate::PeerId;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct IpCidr {
     address: IpAddr,
     prefix_len: u8,
@@ -71,11 +72,105 @@ impl fmt::Display for IpCidr {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Route {
     pub owner: PeerId,
     pub prefix: IpCidr,
     pub metric: u16,
+}
+
+/// Primary source of a compiled route, in precedence order for exact duplicates.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum RouteSource {
+    VpnIp,
+    Configured,
+    BuiltIn,
+    SignedGrant,
+}
+
+impl fmt::Display for RouteSource {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::VpnIp => "vpn-ip",
+            Self::Configured => "configured",
+            Self::BuiltIn => "built-in",
+            Self::SignedGrant => "signed-grant",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RouteOwner {
+    /// The configured identity string or, for a record-only peer, its transport peer ID.
+    pub id: String,
+    pub name: Option<String>,
+    pub is_local: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RouteDetails<'a> {
+    pub route: Route,
+    pub owner: &'a RouteOwner,
+    pub source: RouteSource,
+}
+
+/// A read-only inspection view of the same authorized routes used for forwarding.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct CompiledRoutes {
+    table: RouteTable,
+    owners: HashMap<PeerId, RouteOwner>,
+    sources: HashMap<Route, RouteSource>,
+}
+
+impl CompiledRoutes {
+    #[must_use]
+    pub fn table(&self) -> &RouteTable {
+        &self.table
+    }
+
+    pub fn routes(&self) -> impl Iterator<Item = RouteDetails<'_>> {
+        self.table
+            .routes()
+            .iter()
+            .copied()
+            .map(|route| self.details(route))
+    }
+
+    pub fn routes_for(&self, owner: PeerId) -> impl Iterator<Item = RouteDetails<'_>> {
+        self.table
+            .routes_for(owner)
+            .map(|route| self.details(route))
+    }
+
+    #[must_use]
+    pub fn resolve(&self, destination: IpAddr) -> Option<RouteDetails<'_>> {
+        self.table
+            .resolve(destination)
+            .map(|route| self.details(route))
+    }
+
+    fn details(&self, route: Route) -> RouteDetails<'_> {
+        RouteDetails {
+            route,
+            owner: &self.owners[&route.owner],
+            source: self.sources[&route],
+        }
+    }
+
+    pub(crate) fn insert_authorized(
+        &mut self,
+        route: Route,
+        source: RouteSource,
+        owner: impl FnOnce() -> RouteOwner,
+    ) -> Result<(), RouteError> {
+        self.table.insert_authorized(route)?;
+        self.owners.entry(route.owner).or_insert_with(owner);
+        self.sources
+            .entry(route)
+            .and_modify(|existing| *existing = (*existing).min(source))
+            .or_insert(source);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

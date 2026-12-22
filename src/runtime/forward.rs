@@ -4006,7 +4006,7 @@ mod tests {
         let mut forwarder = Forwarder::from_config(&config).expect("forwarder");
 
         let stats = forwarder
-            .merge_membership_records(&[incoming], 1_001)
+            .merge_membership_records(std::slice::from_ref(&incoming), 1_001)
             .expect("merge locally issued record");
         let packet = ipv4_packet(Ipv4Addr::new(10, 47, 0, 1), Ipv4Addr::new(10, 47, 0, 2));
         let prepared = forwarder
@@ -4015,6 +4015,12 @@ mod tests {
 
         assert_eq!(stats.accepted, 1);
         assert_eq!(prepared.peer(), PeerId::from_libp2p(member_peer));
+        config.network.member_records.push(incoming);
+        let described = config.compile_route_details().expect("compiled details");
+        let resolved = described.resolve("10.47.0.2".parse().unwrap()).unwrap();
+        assert_eq!(resolved.route.owner, prepared.peer());
+        assert_eq!(resolved.owner.id, member_peer.to_string());
+        assert_eq!(resolved.source, crate::route::RouteSource::SignedGrant);
     }
 
     #[test]
