@@ -19,11 +19,17 @@ The AAR exposes three host adapters in `org.hermeticfoundation.p2pvpn`:
    recomputing a per-profile union. Only after consent and successful
    preflight, establish the TUN and pass the same request and detached fd
    to the native supervisor.
-3. Call `ConnectedEnrollment.advance` for a connected invite or join. The
+3. Generate an ID with `PairingOperationId.generate()` for each new invite
+   or join. Save it before the first request and reuse it on restart.
+   Call `ConnectedEnrollment.advance` for a connected invite or join. The
    save callback must persist both the updated profile and receipt before
    returning. Throw on failure to prevent acknowledgement. Pass the saved
    receipt on restart to retry acknowledgement without applying the
-   enrollment twice. The host still owns approval and storage.
+   enrollment twice. A `COMPLETE_IN_PLACE` result means there is no profile
+   to install. For example, checkpoint membership is already durable in
+   the runtime's store and must not be exported as legacy records. Clear
+   the pending operation without restarting the VPN. The host still owns
+   approval and storage.
 
 The supervisor hands each runtime the reserved per-network TUN snapshot through
 `RuntimePlatform::with_installed_tun`. Reactivation resets dispatch to those

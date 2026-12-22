@@ -6,6 +6,7 @@ import static org.junit.Assert.fail;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.List;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -13,7 +14,29 @@ import org.junit.Test;
 
 public final class ConnectedEnrollmentTest {
     private static final String DIGEST =
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            Base64.getUrlEncoder().withoutPadding().encodeToString(new byte[32]);
+
+    @Test
+    public void restoreRequiresTheRuntimeTranscriptEncodingAndPeer() throws Exception {
+        ConnectedEnrollment.SavedReceipt.restore(DIGEST, "member");
+        for (String invalid : Arrays.asList("", DIGEST + "=", DIGEST.substring(0, 42) + "B",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")) {
+            assertThrows(P2pVpnException.class,
+                    () -> ConnectedEnrollment.SavedReceipt.restore(invalid, "member"));
+        }
+        assertThrows(P2pVpnException.class,
+                () -> ConnectedEnrollment.SavedReceipt.restore(DIGEST, null));
+    }
+
+    @Test
+    public void completedWithoutExportIsAlreadyDurable() throws Exception {
+        Backend backend = new Backend();
+        backend.exportable = false;
+        ConnectedEnrollment.Update update = backend.resume().advance(
+                true, null, null, null, null, (profile, receipt) -> fail("must not export"));
+        assertEquals(ConnectedEnrollment.Action.COMPLETE_IN_PLACE, update.action);
+        assertEquals(Arrays.asList("status"), backend.events);
+    }
 
     @Test
     public void failedDurableSaveCannotAcknowledgeAndCanRetry() throws Exception {
@@ -92,6 +115,7 @@ public final class ConnectedEnrollmentTest {
     private static final class Backend implements ConnectedEnrollment.Backend {
         final List<String> events = new ArrayList<>();
         boolean failAck;
+        boolean exportable = true;
         String phase = "completed";
 
         ConnectedEnrollment resume() {
@@ -116,7 +140,7 @@ public final class ConnectedEnrollmentTest {
                                         .put("peer_id", "remote-peer")
                                         .put("public_key_fingerprint", "fingerprint"));
                     } else if ("completed".equals(phase)) {
-                        status.put("artifacts_ready", true);
+                        status.put("artifacts_ready", exportable);
                     } else if ("failed".equals(phase)) {
                         status.put("failure", new JSONObject().put("message", "Pairing expired"));
                     }

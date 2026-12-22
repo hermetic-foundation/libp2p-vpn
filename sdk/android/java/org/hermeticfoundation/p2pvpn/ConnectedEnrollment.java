@@ -1,5 +1,6 @@
 package org.hermeticfoundation.p2pvpn;
 
+import java.util.Base64;
 import java.util.Objects;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -8,7 +9,11 @@ import org.json.JSONObject;
 public final class ConnectedEnrollment {
     public enum Role { INVITER, JOINER }
 
-    public enum Action { STARTED, POLL, AWAIT_APPROVAL, TERMINAL, COMPLETE }
+    public enum Action {
+        STARTED, POLL, AWAIT_APPROVAL, TERMINAL, COMPLETE,
+        /** The runtime completed the operation without requiring a new host profile. */
+        COMPLETE_IN_PLACE
+    }
 
     public static final class Candidate {
         public final String approvalId;
@@ -60,12 +65,23 @@ public final class ConnectedEnrollment {
         public final String remotePeer;
 
         private Receipt(String transcriptSha256, String remotePeer) throws P2pVpnException {
-            if (transcriptSha256 == null || !transcriptSha256.matches("[0-9a-f]{64}")
+            if (!isCanonicalTranscript(transcriptSha256)
                     || remotePeer == null || remotePeer.isEmpty() || remotePeer.length() > 256) {
                 throw new P2pVpnException("Invalid pairing save receipt");
             }
             this.transcriptSha256 = transcriptSha256;
             this.remotePeer = remotePeer;
+        }
+
+        private static boolean isCanonicalTranscript(String digest) {
+            if (digest == null || digest.length() != 43) return false;
+            try {
+                byte[] decoded = Base64.getUrlDecoder().decode(digest);
+                return decoded.length == 32
+                        && Base64.getUrlEncoder().withoutPadding().encodeToString(decoded).equals(digest);
+            } catch (IllegalArgumentException error) {
+                return false;
+            }
         }
     }
 
@@ -132,7 +148,7 @@ public final class ConnectedEnrollment {
 
     /**
      * Drive one step on the host's serial worker while the overlay is running.
-     * Use an operation ID persisted by the host before the first step.
+     * Persist the ID from {@link PairingOperationId#generate()} before the first step.
      * Persist STARTED with the returned code, then poll with started=true.
      * When resuming after a durable save, pass its marker to retry only acknowledgement.
      */
@@ -173,8 +189,9 @@ public final class ConnectedEnrollment {
                 case "cancelled":
                 case "expired":
                 case "failed":
-                case "completed":
                     return new Update(Action.TERMINAL, null, status, null);
+                case "completed":
+                    return new Update(Action.COMPLETE_IN_PLACE, null, status, null);
                 default:
                     return new Update(Action.POLL, null, status, null);
             }
