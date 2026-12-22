@@ -22,19 +22,11 @@ protocols and bounded queues.
 
 ## Quick Links
 
-- [Android app installation and usage](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/user/android.md)
-- [Windows](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/user/windows.md)
-- [Browser WebAssembly](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/user/browser.md)
-- [Pairing](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/user/pairing.md)
-- [Network Membership](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/user/membership.md)
-- [Overlay DNS](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/user/dns.md)
-- [Configuration](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/user/configuration.md)
-- [Operations](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/user/operations.md)
-- [Public libp2p/IPFS Reachability](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/user/public-libp2p.md)
+- [Embedding contract and acceptance checks](docs/developer/extraction.md)
+- [Protocol and interoperability vectors](docs/developer/protocol/README.md)
 - [Architecture](docs/developer/architecture.md)
-- [Feature Matrix](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/feature-matrix.md)
-- [Testing](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/testing.md)
-- [Network Debugging](https://github.com/hermetic-foundation/p2p-vpn/blob/fb4ef5545f920e475289f4bf1fc7f5066477cdc2/docs/developer/network-debugging.md)
+- [Android adapter](docs/developer/android.md)
+- [Browser verification](docs/developer/browser-wasm-validation.md)
 
 ## Build
 

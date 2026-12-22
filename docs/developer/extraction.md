@@ -45,6 +45,42 @@ The example supplies in-memory packet sources and sinks. It sends an IP
 packet between two real local runtime peers over TCP without a TUN or root.
 This workspace run establishes a baseline for the independent consumer.
 
+### Embedding operations
+
+Choose an enrollment entry point, not a transport event loop:
+
+- For a signed offer, call `runtime::pairing_accept::accept_pairing_offer`
+  with the offer, identity-backed request, hostname, MTU, timeout and an
+  event callback. Use the verified response. The SDK handles signed
+  discovery, dialing and retry. Do not accept an unverified directory
+  result or extend its lifetime to cover a failed attempt.
+- For a pairing code, use the bootstrap or running runtime's pairing API.
+  Convert the v1 completion with `EnrollmentArtifacts::try_from`. This
+  checks the network and both identities. The legacy RPC still carries
+  a Nix plan; an embedder needs neither Nix nor its instance name.
+  The host chooses storage locations and confirms a durable save before
+  acknowledging completion.
+
+Use `membership::offline::install_records_at` with `KnownNetwork` for
+authorized updates. Replays and stale records have distinct counts;
+conflicting content at the same version rejects the entire batch.
+Only select `SeedHistory` for explicitly trusted initial or historical
+imports. A failed update is not a reason to retry in seed mode.
+
+Use `Config::compile_route_details` for the effective owner and source,
+including members known only by signed records. Do not reconstruct
+authority by searching the static peer list. For private state, use
+`private_fs::write_private` with `PrivateWrite::CreateNew` or explicit
+`Replace`. Both publish a new private file. Sync the containing directory
+when the caller requires crash durability.
+
+On a host using stock native routes, open the TUN and call
+`NativeTunRoutes::install` in the runtime. Keep the returned guard until
+shutdown; dropping it cancels delayed reconciliation. Custom hosts can
+still supply their own route controller. Read `RuntimeControlHandle::health`
+or `control_socket::query_health` instead of parsing status output.
+The host sets alert thresholds and exit codes.
+
 ### Call paths to preserve
 
 1. Linux: NixOS instance invokes `p2p-vpn up`; CLI prepares the TUN and
