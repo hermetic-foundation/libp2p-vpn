@@ -1,3 +1,6 @@
+mod health;
+pub use health::RuntimeHealth;
+
 use std::{
     fmt, io,
     path::{Path, PathBuf},
@@ -620,6 +623,10 @@ impl RuntimeControlHandle {
     pub async fn state(&self) -> io::Result<Vec<String>> {
         self.request_lines(|respond_to| RuntimeControlRequest::State { respond_to })
             .await
+    }
+
+    pub async fn health(&self) -> io::Result<RuntimeHealth> {
+        Ok(RuntimeHealth::from_state(&self.state().await?))
     }
 
     pub async fn peers(&self) -> io::Result<Vec<String>> {
@@ -1443,6 +1450,15 @@ pub async fn query_state(
     timeout: std::time::Duration,
 ) -> Result<Vec<String>, QueryError> {
     query_lines(path, timeout, STATE_REQUEST).await
+}
+
+pub async fn query_health(
+    path: &Path,
+    timeout: std::time::Duration,
+) -> Result<RuntimeHealth, QueryError> {
+    Ok(RuntimeHealth::from_state(
+        &query_state(path, timeout).await?,
+    ))
 }
 
 pub async fn query_peers(
@@ -2484,6 +2500,39 @@ mod tests {
         responder.await.expect("responder");
         drop(socket);
         assert!(!path.exists());
+    }
+
+    #[tokio::test]
+    async fn typed_health_uses_the_same_request_for_in_process_and_socket_clients() {
+        let path = test_socket_path("typed-health");
+        let (handle, mut receiver) = runtime_control_channel();
+        let _socket = ControlSocket::bind_with_handle(&path, &handle).unwrap();
+        let responder = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Some(RuntimeControlRequest::State { respond_to }) = receiver.recv().await
+                else {
+                    panic!("expected an existing state request");
+                };
+                respond_to
+                    .send(vec![
+                        "daemon state: running".into(),
+                        "validated peers: 3".into(),
+                        "packet_plane_sessions 0".into(),
+                    ])
+                    .unwrap();
+            }
+        });
+        let snapshot = handle.health().await.unwrap();
+        assert_eq!(snapshot.validated_peers, Some(3));
+        assert_eq!(snapshot.packet_plane_sessions, Some(0));
+        assert_eq!(snapshot.configured_peers, None);
+        assert_eq!(
+            query_health(&path, std::time::Duration::from_secs(1))
+                .await
+                .unwrap(),
+            snapshot
+        );
+        responder.await.unwrap();
     }
 
     #[tokio::test]
