@@ -13,10 +13,12 @@ use p2p_vpn::{
     config::{BootstrapPeerConfig, Config, DiscoveryConfig, PeerConfig, RouteConfig},
     dns::canonical_dns_label,
     identity::NodeIdentity,
-    membership::SignedMembershipRecord,
     network_peer::NetworkPeerSnapshot,
     route::IpCidr,
-    runtime::{control_socket::PairRpcCompletionArtifacts, tun::TunRuntimeConfig},
+    runtime::{
+        control_socket::{EnrollmentArtifacts, PairRpcCompletionArtifacts},
+        tun::TunRuntimeConfig,
+    },
 };
 #[cfg(any(target_os = "android", test))]
 use p2p_vpn::{
@@ -665,31 +667,20 @@ fn apply_pairing_artifacts_inner(
     let identity = config
         .identity()
         .map_err(|error| format!("invalid profile identity: {error:?}"))?;
-    let plan = artifacts.nix;
+    let plan = EnrollmentArtifacts::try_from(artifacts)?;
 
-    if plan.network_name != config.network.name
-        || artifacts.receipt.network_name != config.network.name
-    {
+    if plan.receipt.network_name != config.network.name {
         return Err("pairing artifacts belong to a different network".to_owned());
     }
-    if plan.local_peer != identity.peer_id || artifacts.receipt.local_peer != identity.peer_id {
+    if plan.receipt.local_peer != identity.peer_id {
         return Err("pairing artifacts belong to a different local identity".to_owned());
-    }
-    if plan.peer.id != artifacts.receipt.remote_peer {
-        return Err("pairing artifacts contain a mismatched remote identity".to_owned());
     }
 
     if let Some(vpn_ip) = plan.assigned_vpn_ip {
         config.network.vpn_ip = Some(vpn_ip);
     }
     for route in plan.additional_local_routes {
-        push_route(
-            &mut config.network.routes,
-            RouteConfig {
-                prefix: route.prefix,
-                metric: route.metric,
-            },
-        );
+        push_route(&mut config.network.routes, route);
     }
 
     let peer = PeerConfig {
@@ -698,24 +689,11 @@ fn apply_pairing_artifacts_inner(
         ip: None,
         vpn_ip: plan.peer.vpn_ip,
         addresses: Vec::new(),
-        routes: plan
-            .peer
-            .routes
-            .into_iter()
-            .map(|route| RouteConfig {
-                prefix: route.prefix,
-                metric: route.metric,
-            })
-            .collect(),
+        routes: plan.peer.routes,
     };
     upsert_peer(&mut config.peers, peer);
 
-    let member_records: Vec<SignedMembershipRecord> = serde_json::from_value(
-        serde_json::to_value(plan.member_records)
-            .map_err(|error| format!("failed to encode membership records: {error}"))?,
-    )
-    .map_err(|error| format!("invalid membership records: {error}"))?;
-    config.network.member_records = member_records;
+    config.network.member_records = plan.member_records;
 
     if let Some(path) = plan.membership_key_file {
         let membership_key = if let Some(runtime_state_directory) = runtime_state_directory {
@@ -2876,7 +2854,7 @@ mod tests {
     use p2p_vpn::{
         membership::{
             MembershipRecordIssueOptions, MembershipRecordSubject, MembershipRole,
-            issue_named_membership_record_for_subject_at,
+            SignedMembershipRecord, issue_named_membership_record_for_subject_at,
         },
         network_peer::{
             NETWORK_PEER_SNAPSHOT_SCHEMA_VERSION, NetworkPeerConnectionState, NetworkPeerInviter,
