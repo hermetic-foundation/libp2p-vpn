@@ -31,6 +31,8 @@ export CARGO_NET_OFFLINE=true
 # The two archives can contain different patches under identical crate names
 # and versions. Never let Cargo reuse a baseline transport in the SDK build.
 export CARGO_TARGET_DIR="$target/sdk-$sdk"
+new="$CARGO_TARGET_DIR/debug/extraction-acceptance"
+old="$target/baseline-$baseline/debug/examples/extraction_acceptance"
 
 mkdir -p "$scratch/consumer/sdk" "$scratch/baseline/examples"
 git --git-dir="$repo" archive "$sdk" | tar -x -C "$scratch/consumer/sdk"
@@ -44,7 +46,8 @@ printf 'SDK commit: %s\nBaseline commit: %s\n' "$sdk" "$baseline"
     cd "$scratch/baseline"
     export CARGO_TARGET_DIR="$target/baseline-$baseline"
     cargo test --offline --locked --test protocol_spec
-    cargo build --offline --locked --example extraction_acceptance
+    cargo rustc --offline --locked --example extraction_acceptance -- \
+        --check-cfg 'cfg(feature, values("live-offer"))'
 )
 (
     cd "$scratch/consumer/sdk"
@@ -54,8 +57,11 @@ printf 'SDK commit: %s\nBaseline commit: %s\n' "$sdk" "$baseline"
     cd "$scratch/consumer"
     cargo build --offline
 )
-new="$CARGO_TARGET_DIR/debug/extraction-acceptance"
-old="$target/baseline-$baseline/debug/examples/extraction_acceptance"
+mkdir "$scratch/live"
+(
+    cd "$scratch/live"
+    timeout 90s "$new" exercise "$new" "$new" live
+)
 for direction in current-invites baseline-invites; do
     for route in direct relay; do
         inviter=$new joiner=$old

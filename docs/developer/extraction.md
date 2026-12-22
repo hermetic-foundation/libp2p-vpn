@@ -265,9 +265,11 @@ Use a clean Jujutsu workspace with the revision to test at `@-`. The
 two archives. Cache the locked dependencies for both revisions first.
 Each revision invites the other via signed files, restores the other
 revision's identity and checkpoint, and exchanges packets in both
-directions over direct TCP and a local circuit relay. The consumer
-uses neither the CLI nor transport fixture APIs. Run live offer
-acceptance separately with the app's namespace tests.
+directions over direct TCP and a local circuit relay. Two current SDK
+consumers also exchange a live signed offer and response over loopback,
+then send packets in both directions. These cases use neither the CLI
+nor transport fixture APIs. Run the app's namespace tests separately
+to exercise live enrollment with an OS tunnel.
 
 Use the [standalone Android AAR smoke test](../../tests/android-aar/smoke/README.md)
 to check JNI loading and profile identity without the first-party app.

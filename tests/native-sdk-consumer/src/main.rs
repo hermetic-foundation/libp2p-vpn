@@ -94,6 +94,14 @@ fn capability() -> NetworkCapability {
     NetworkCapability::from_secret(NetworkAnchor::new([1; 32]).unwrap(), Some(&[2; 32])).unwrap()
 }
 
+fn pairing_request(identity: NodeIdentity) -> PairingRequestOptions {
+    PairingRequestOptions {
+        identity,
+        requested_vpn_ip: None,
+        requested_routes: vec![],
+    }
+}
+
 fn artifacts(command: &str, args: &[String]) {
     match command {
         "init" => {
@@ -128,16 +136,9 @@ fn artifacts(command: &str, args: &[String]) {
         }
         "request" => {
             let offer: PairingOffer = load("offer.json");
-            let request = build_pairing_request_at(
-                &offer,
-                PairingRequestOptions {
-                    identity: identity("joiner.id"),
-                    requested_vpn_ip: None,
-                    requested_routes: vec![],
-                },
-                now(),
-            )
-            .unwrap();
+            let request =
+                build_pairing_request_at(&offer, pairing_request(identity("joiner.id")), now())
+                    .unwrap();
             save("request.json", &request);
         }
         "approve" => {
@@ -432,9 +433,13 @@ async fn exercise(inviter_exe: &Path, joiner_exe: &Path, route: &str) {
     }
     save("offer-source.json", &config);
     invoke(inviter_exe, &["offer"]);
-    invoke(joiner_exe, &["request"]);
-    invoke(inviter_exe, &["approve"]);
-    invoke(joiner_exe, &["import", route]);
+    if route == "live" {
+        save("inviter.json", &config);
+    } else {
+        invoke(joiner_exe, &["request"]);
+        invoke(inviter_exe, &["approve"]);
+        invoke(joiner_exe, &["import", route]);
+    }
     drop(listeners);
 
     let mut bridge = (route == "relay").then(|| Peer::start(inviter_exe, "bridge"));
@@ -453,6 +458,26 @@ async fn exercise(inviter_exe: &Path, joiner_exe: &Path, route: &str) {
             .await;
         "outbound_direct_tcp_stream_fallback_packets"
     };
+    // Only the extracted SDK offers the live client. The baseline still runs
+    // the same file exchange, packet I/O and persistence checks.
+    #[cfg(feature = "live-offer")]
+    if route == "live" {
+        use p2p_vpn::runtime::pairing_accept::{PairingAcceptOptions, accept_pairing_offer};
+        let accepted = accept_pairing_offer(
+            &load("offer.json"),
+            PairingAcceptOptions {
+                request: pairing_request(bob.clone()),
+                requested_hostname: None,
+                mtu: 1280,
+                timeout: Duration::from_secs(15),
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        save("response.json", &accepted.response);
+        invoke(joiner_exe, &["import", route]);
+    }
     let mut joiner = Peer::start(joiner_exe, "joiner");
     joiner
         .counter("outbound_direct_tcp_stream_fallback_packets", 0)
@@ -467,7 +492,7 @@ async fn exercise(inviter_exe: &Path, joiner_exe: &Path, route: &str) {
         bridge.stop().await;
     }
     println!(
-        "PASS: {route} bidirectional payload, signed file pairing, stored identities and checkpoints"
+        "PASS: {route} bidirectional payload, signed pairing, stored identities and checkpoints"
     );
 }
 
