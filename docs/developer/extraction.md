@@ -261,7 +261,7 @@ bash scripts/test-sdk-native-consumer.sh "$(jj git root)" "$(jj log --no-graph -
 ```
 
 Use a clean Jujutsu workspace with the revision to test at `@-`. The
-[fixture](../../tests/native-sdk-consumer/main.rs) builds offline from
+[fixture](../../tests/native-sdk-consumer/src/main.rs) builds offline from
 two archives. Cache the locked dependencies for both revisions first.
 Each revision invites the other via signed files, restores the other
 revision's identity and checkpoint, and exchanges packets in both

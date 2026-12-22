@@ -6,10 +6,6 @@ edition = "2024"
 [workspace]
 exclude = ["sdk"]
 
-[[bin]]
-name = "extraction-acceptance"
-path = "main.rs"
-
 [dependencies]
 p2p_vpn = { package = "libp2p-vpn", path = "sdk" }
 serde = { version = "1", features = ["derive"] }
