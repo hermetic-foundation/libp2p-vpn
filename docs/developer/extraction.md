@@ -58,9 +58,10 @@ Choose an enrollment entry point, not a transport event loop:
   discovery, dialing and retry. Do not accept an unverified directory
   result or extend its lifetime to cover a failed attempt.
 - For a pairing code, use the bootstrap or running runtime's pairing API.
-  Convert the v1 completion with `EnrollmentArtifacts::try_from`. This
-  checks the network and both identities. The legacy RPC still carries
-  a Nix plan; an embedder needs neither Nix nor its instance name.
+  Fetch [enrollment data](pairing.md#enrollment-replies) with
+  `query_pair_enrollment` or `RuntimeControlHandle::pair_enrollment`.
+  An embedder receives `EnrollmentArtifacts` with no deployment settings.
+  Check the receipt against the intended network and local identity.
   The host chooses storage locations and confirms a durable save before
   acknowledging completion.
 

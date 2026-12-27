@@ -13,7 +13,7 @@ Post-admission dissemination is defined in [Membership Convergence](membership.m
 | Code exchange | `/p2p-vpn/pairing-code/1` | 4-byte length plus JSON | 64 KiB |
 | Offline exchange | `/p2p-vpn/pairing/1` | 2-byte length plus JSON | 32 KiB |
 | Local daemon RPC | `rpc-v1` | ASCII length header plus JSON | 64 KiB request |
-| Completion artifact | Native Nix module | Text | 256 KiB response |
+| Completion artifact | `rpc-v1` | JSON enrollment | 256 KiB response |
 
 The code exchange uses libp2p request-response control streams.
 
@@ -66,7 +66,7 @@ provided no error; it does not distinguish every local and remote close.
 | `pair_approve` | Issue and apply an authorized grant. |
 | `pair_reject` | Terminate a pending candidate. |
 | `pair_cancel` | Terminate an unfinished local operation; completed operations remain unchanged. |
-| `pair_artifacts` | Return the applied enrollment as native Nix. |
+| `pair_artifacts` | Read an applied enrollment without acknowledging it. |
 | `pair_acknowledge` | Compact the enrollment into a receipt. |
 
 Mutation methods fail when the daemon has no durable pairing-state path.
@@ -75,8 +75,42 @@ Applied enrollments remain acknowledgeable after a newer pairing replaces their
 operation slot. Acknowledgement preserves the newer operation and retains bounded
 receipt and replay state; a matching but contradictory completion is rejected.
 
-Historical Applied enrollments also retain completed status and native Nix artifact
-export until acknowledged. These use the same readiness check as acknowledgement.
+Historical applied enrollments retain completed status and artifact export
+until acknowledged. Both use the same readiness check as acknowledgement.
+
+### Enrollment replies
+
+Use `query_pair_enrollment` over a local socket or named pipe, or
+`RuntimeControlHandle::pair_enrollment` in process. A wire client sends:
+
+```json
+{
+  "version": 1,
+  "request": {
+    "method": "pair_artifacts",
+    "params": { "operation_id": "example" },
+    "accept_artifacts": "enrollment_v1"
+  }
+}
+```
+
+The result kind stays `artifacts`. Its value contains `receipt`,
+`assigned_vpn_ip`, `additional_local_routes`, `peer`, `member_records` and
+`membership_key_file`. The receipt identifies the network and local and
+remote peers. The file reference is local to the daemon. It is never key
+material. Signed records use their native encoding, so `revoked: false`
+can be omitted.
+
+Without the preference, the daemon returns the original `{receipt, nix}`
+value, including the instance hint and explicit `revoked` flag. Older
+daemons ignore the preference. `EnrollmentArtifacts` reads either reply
+and checks the peer ID and any repeated network and identity fields.
+Do not issue a second request to detect the format. Fetching a joiner's
+artifacts can create its managed key file.
+
+The host applies the enrollment to the intended local identity and
+network and saves it durably before acknowledging the transcript. Neither
+format exports checkpoint authority as individual grants.
 
 `Debug` output redacts the code and secret response material.
 
@@ -249,15 +283,8 @@ Reconciliation runs before normal packet forwarding begins.
 
 ## State Storage
 
-NixOS stores state at:
-
-```text
-/var/lib/p2p-vpn/<instance>/pairing-state.json
-```
-
-The `.json` suffix names the logical payload.
-
-Bytes on disk are an encrypted binary envelope.
+The host chooses the pairing-state path. Bytes on disk are an encrypted
+binary envelope, even when the file name ends in `.json`.
 
 | Property | Implementation |
 | --- | --- |
@@ -271,7 +298,7 @@ Bytes on disk are an encrypted binary envelope.
 
 Received membership keys use a separate owner-only `membership.key` file.
 
-Private key and membership-key contents never enter generated Nix.
+Neither private keys nor membership-key contents belong in an RPC reply.
 
 Learned signed history uses a separate `membership-state.json` file.
 
@@ -316,21 +343,11 @@ The configured per-peer pairing rate limit applies before PAKE processing.
 
 A process-wide token bucket adds a second admission boundary.
 
-## Native Nix Artifact
+## Applying enrollment
 
-Each side renders a local module fragment.
-
-| Included | Excluded |
-| --- | --- |
-| Expected local peer ID | Private identity material |
-| Assigned local VPN IP | Membership-key contents |
-| Approved local routes | Runtime JSON |
-| Signed member records | Static `peers` authorization |
-| Managed membership-key path | Redundant module defaults |
-
-Signed records remain revocable.
-
-Rendering static `peers` entries would bypass record revocation and is prohibited.
+Hosts choose the storage and configuration format. Retain signed records
+as revocable grants. Do not turn them into static peer authorizations:
+a later signed revocation would no longer remove access.
 
 ## Observability
 
