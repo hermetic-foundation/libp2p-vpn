@@ -15,10 +15,7 @@ use p2p_vpn::{
     identity::NodeIdentity,
     network_peer::NetworkPeerSnapshot,
     route::IpCidr,
-    runtime::{
-        control_socket::{EnrollmentArtifacts, PairRpcCompletionArtifacts},
-        tun::TunRuntimeConfig,
-    },
+    runtime::{control_socket::EnrollmentArtifacts, tun::TunRuntimeConfig},
 };
 #[cfg(any(target_os = "android", test))]
 use p2p_vpn::{
@@ -687,13 +684,11 @@ fn apply_pairing_artifacts_inner(
 ) -> Result<AndroidProfile, String> {
     let mut config: Config = serde_json::from_str(config_json)
         .map_err(|error| format!("invalid profile JSON: {error}"))?;
-    let artifacts: PairRpcCompletionArtifacts = serde_json::from_str(artifacts_json)
+    let plan: EnrollmentArtifacts = serde_json::from_str(artifacts_json)
         .map_err(|error| format!("invalid pairing artifacts: {error}"))?;
     let identity = config
         .identity()
         .map_err(|error| format!("invalid profile identity: {error:?}"))?;
-    let plan = EnrollmentArtifacts::try_from(artifacts)?;
-
     if plan.receipt.network_name != config.network.name {
         return Err("pairing artifacts belong to a different network".to_owned());
     }
@@ -937,8 +932,8 @@ mod android {
     use p2p_vpn::pairing_code::PairingCode;
     use p2p_vpn::runtime::{
         control_socket::{
-            MembershipMutationResult, PairRpcRequest, PairRpcResponseEnvelope,
-            RuntimeControlHandle, RuntimeNetworkChange, runtime_control_channel,
+            MembershipMutationResult, PairRpcCall, PairRpcReply, RuntimeControlHandle,
+            RuntimeNetworkChange, runtime_control_channel,
         },
         pairing_bootstrap::{PairingBootstrapOptions, join_by_code_v2_with_discovery},
         physical_network::{PhysicalNetworkPublisher, PhysicalNetworkSnapshot},
@@ -1719,9 +1714,9 @@ mod android {
     ) -> jstring {
         jni_response(&mut env, |env| {
             let request_json = read_string(env, &request_json)?;
-            let request: PairRpcRequest = serde_json::from_str(&request_json)
+            let call: PairRpcCall = serde_json::from_str(&request_json)
                 .map_err(|error| format!("invalid pairing request: {error}"))?;
-            pair_rpc(None, request)
+            pair_rpc(None, call)
         })
     }
 
@@ -1735,9 +1730,9 @@ mod android {
         jni_response(&mut env, |env| {
             let network_id = read_string(env, &network_id)?;
             let request_json = read_string(env, &request_json)?;
-            let request: PairRpcRequest = serde_json::from_str(&request_json)
+            let call: PairRpcCall = serde_json::from_str(&request_json)
                 .map_err(|error| format!("invalid pairing request: {error}"))?;
-            pair_rpc(Some(&network_id), request)
+            pair_rpc(Some(&network_id), call)
         })
     }
 
@@ -2589,10 +2584,7 @@ mod android {
         block_on_control(transport_snapshot::capture(&control, network_id))
     }
 
-    fn pair_rpc(
-        network_id: Option<&str>,
-        request: PairRpcRequest,
-    ) -> Result<PairRpcResponseEnvelope, String> {
+    fn pair_rpc(network_id: Option<&str>, call: PairRpcCall) -> Result<PairRpcReply, String> {
         let runtime = RUNTIME.lock().unwrap_or_else(|error| error.into_inner());
         let instance = runtime
             .as_ref()
@@ -2618,7 +2610,7 @@ mod android {
             "requested p2p-vpn network is temporarily unavailable while recovering".to_owned()
         })?;
         drop(runtime);
-        block_on_control(control.pair_rpc(request))
+        block_on_control(control.pair_rpc_call(call))
     }
 
     fn membership_mutation(
@@ -2901,13 +2893,7 @@ mod tests {
             PairingOfferOptions, PairingResponseOptions, build_pairing_response_at,
             export_code_pairing_offer_at,
         },
-        runtime::{
-            control_socket::{
-                PairRpcCompletionArtifacts, PairRpcNixPlan, PairRpcPeer, PairRpcReceipt,
-                PairRpcRole,
-            },
-            pairing_bootstrap::PairingBootstrapEnrollment,
-        },
+        runtime::pairing_bootstrap::PairingBootstrapEnrollment,
     };
 
     use super::*;
@@ -3657,53 +3643,64 @@ mod tests {
         );
     }
 
+    fn enrollment_artifacts_fixture(
+        network: &str,
+        local_peer: &str,
+        remote_peer: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "receipt": {
+                "network_name": network,
+                "local_peer": local_peer,
+                "remote_peer": remote_peer,
+                "role": "joiner",
+                "transcript_sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "completed_at_unix_seconds": 1_700_000_000,
+            },
+            "assigned_vpn_ip": "10.42.0.2",
+            "additional_local_routes": [],
+            "peer": {
+                "id": remote_peer,
+                "name": "runner-host",
+                "vpn_ip": "10.42.0.1",
+                "routes": [],
+            },
+            "member_records": [],
+            "membership_key_file": null,
+        })
+    }
+
     #[test]
-    fn pairing_artifacts_update_the_encrypted_profile_payload() {
+    fn both_pairing_artifact_formats_update_the_encrypted_profile_payload() {
         let profile = create_profile("runners").expect("profile");
         let remote = NodeIdentity::generate_ed25519().expect("remote identity");
-        let artifacts = PairRpcCompletionArtifacts {
-            receipt: PairRpcReceipt {
-                network_name: "runners".to_owned(),
-                local_peer: profile.peer_id.clone(),
-                remote_peer: remote.peer_id.clone(),
-                role: PairRpcRole::Joiner,
-                transcript_sha256: "ab".repeat(32),
-                completed_at_unix_seconds: 1_700_000_000,
-            },
-            nix: PairRpcNixPlan {
-                instance_name: "runners".to_owned(),
-                network_name: "runners".to_owned(),
-                local_peer: profile.peer_id,
-                assigned_vpn_ip: Some("10.42.0.2".to_owned()),
-                additional_local_routes: Vec::new(),
-                peer: PairRpcPeer {
-                    id: remote.peer_id,
-                    name: Some("runner-host".to_owned()),
-                    vpn_ip: Some("10.42.0.1".to_owned()),
-                    routes: Vec::new(),
-                },
-                member_records: Vec::new(),
-                membership_key_file: None,
-            },
-        };
-        let updated = apply_pairing_artifacts(
-            &profile.config_json,
-            &serde_json::to_string(&artifacts).expect("artifacts JSON"),
-        )
-        .expect("updated profile");
-        let config: Config = serde_json::from_str(&updated.config_json).expect("updated config");
+        let enrollment = enrollment_artifacts_fixture("runners", &profile.peer_id, &remote.peer_id);
+        let mut nix = enrollment.as_object().expect("artifact object").clone();
+        let receipt = nix.remove("receipt").expect("receipt");
+        nix.insert("instance_name".into(), serde_json::json!("runners"));
+        nix.insert("network_name".into(), serde_json::json!("runners"));
+        nix.insert("local_peer".into(), serde_json::json!(profile.peer_id));
+        let legacy = serde_json::json!({ "receipt": receipt, "nix": nix });
 
-        assert_eq!(config.network.vpn_ip.as_deref(), Some("10.42.0.2"));
-        assert_eq!(config.peers.len(), 1);
-        assert_eq!(config.peers[0].name.as_deref(), Some("runner-host"));
-        assert!(updated.addresses.contains(&AndroidCidr {
-            address: "10.42.0.2".to_owned(),
-            prefix_length: 32,
-        }));
-        assert!(updated.routes.contains(&AndroidCidr {
-            address: "10.42.0.1".to_owned(),
-            prefix_length: 32,
-        }));
+        for artifacts in [enrollment, legacy] {
+            let updated = apply_pairing_artifacts(&profile.config_json, &artifacts.to_string())
+                .expect("updated profile");
+            let config: Config =
+                serde_json::from_str(&updated.config_json).expect("updated config");
+
+            assert_eq!(config.network.vpn_ip.as_deref(), Some("10.42.0.2"));
+            assert_eq!(config.peers.len(), 1);
+            assert_eq!(config.peers[0].id, remote.peer_id);
+            assert_eq!(config.peers[0].name.as_deref(), Some("runner-host"));
+            assert!(updated.addresses.contains(&AndroidCidr {
+                address: "10.42.0.2".to_owned(),
+                prefix_length: 32,
+            }));
+            assert!(updated.routes.contains(&AndroidCidr {
+                address: "10.42.0.1".to_owned(),
+                prefix_length: 32,
+            }));
+        }
     }
 
     #[test]
@@ -3711,39 +3708,9 @@ mod tests {
         assert!(create_profile("  ").is_err());
         let profile = create_profile("one").expect("profile");
         let remote = NodeIdentity::generate_ed25519().expect("remote identity");
-        let artifacts = PairRpcCompletionArtifacts {
-            receipt: PairRpcReceipt {
-                network_name: "two".to_owned(),
-                local_peer: profile.peer_id.clone(),
-                remote_peer: remote.peer_id.clone(),
-                role: PairRpcRole::Inviter,
-                transcript_sha256: "cd".repeat(32),
-                completed_at_unix_seconds: 1_700_000_000,
-            },
-            nix: PairRpcNixPlan {
-                instance_name: "two".to_owned(),
-                network_name: "two".to_owned(),
-                local_peer: profile.peer_id,
-                assigned_vpn_ip: None,
-                additional_local_routes: Vec::new(),
-                peer: PairRpcPeer {
-                    id: remote.peer_id,
-                    name: None,
-                    vpn_ip: None,
-                    routes: Vec::new(),
-                },
-                member_records: Vec::new(),
-                membership_key_file: None,
-            },
-        };
+        let artifacts = enrollment_artifacts_fixture("two", &profile.peer_id, &remote.peer_id);
 
-        assert!(
-            apply_pairing_artifacts(
-                &profile.config_json,
-                &serde_json::to_string(&artifacts).expect("artifacts JSON"),
-            )
-            .is_err()
-        );
+        assert!(apply_pairing_artifacts(&profile.config_json, &artifacts.to_string()).is_err());
     }
 
     #[test]
@@ -3758,40 +3725,14 @@ mod tests {
             "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk=\n",
         )
         .expect("membership key");
-        let artifacts = PairRpcCompletionArtifacts {
-            receipt: PairRpcReceipt {
-                network_name: "private".to_owned(),
-                local_peer: profile.peer_id.clone(),
-                remote_peer: remote.peer_id.clone(),
-                role: PairRpcRole::Joiner,
-                transcript_sha256: "ef".repeat(32),
-                completed_at_unix_seconds: 1_700_000_000,
-            },
-            nix: PairRpcNixPlan {
-                instance_name: "private".to_owned(),
-                network_name: "private".to_owned(),
-                local_peer: profile.peer_id.clone(),
-                assigned_vpn_ip: None,
-                additional_local_routes: Vec::new(),
-                peer: PairRpcPeer {
-                    id: remote.peer_id,
-                    name: None,
-                    vpn_ip: None,
-                    routes: Vec::new(),
-                },
-                member_records: Vec::new(),
-                membership_key_file: Some(
-                    membership_key_file
-                        .to_str()
-                        .expect("UTF-8 state path")
-                        .to_owned(),
-                ),
-            },
-        };
+        let mut artifacts =
+            enrollment_artifacts_fixture("private", &profile.peer_id, &remote.peer_id);
+        artifacts["membership_key_file"] =
+            serde_json::json!(membership_key_file.to_str().expect("UTF-8 state path"));
 
         let updated = apply_pairing_artifacts_with_managed_secrets(
             &profile.config_json,
-            &serde_json::to_string(&artifacts).expect("artifacts JSON"),
+            &artifacts.to_string(),
             &state_directory,
         )
         .expect("updated profile");

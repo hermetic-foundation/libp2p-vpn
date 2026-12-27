@@ -34,9 +34,10 @@ public final class PairRpcTest {
     }
 
     @Test
-    public void artifactsMatchesSerdeShape() {
+    public void artifactsRequestsPlatformIndependentEnrollment() {
         assertEquals(
-                "{\"method\":\"pair_artifacts\",\"params\":{\"operation_id\":\"op-4\"}}",
+                "{\"method\":\"pair_artifacts\",\"params\":{\"operation_id\":\"op-4\"},"
+                        + "\"accept_artifacts\":\"enrollment_v1\"}",
                 PairRpc.artifacts("op-4"));
     }
 

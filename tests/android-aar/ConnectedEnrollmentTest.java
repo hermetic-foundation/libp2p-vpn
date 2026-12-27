@@ -39,6 +39,24 @@ public final class ConnectedEnrollmentTest {
     }
 
     @Test
+    public void bothArtifactFormatsAreAppliedAndSavedBeforeAcknowledgement() throws Exception {
+        for (boolean legacy : new boolean[] {false, true}) {
+            Backend backend = new Backend();
+            backend.legacyArtifacts = legacy;
+            ConnectedEnrollment.Update update = backend.resume().advance(
+                    true, null, null, "original config", "/private/runtime", (profile, receipt) -> {
+                        assertEquals("paired config", profile.configJson);
+                        assertEquals(DIGEST, receipt.transcriptSha256);
+                        assertEquals("remote-peer", receipt.remotePeer);
+                        backend.events.add("durable save");
+                    });
+            assertEquals(ConnectedEnrollment.Action.COMPLETE, update.action);
+            assertEquals(Arrays.asList("status", "artifacts", "apply", "durable save", "ack"),
+                    backend.events);
+        }
+    }
+
+    @Test
     public void failedDurableSaveCannotAcknowledgeAndCanRetry() throws Exception {
         Backend backend = new Backend();
         ConnectedEnrollment enrollment = backend.resume();
@@ -116,6 +134,7 @@ public final class ConnectedEnrollmentTest {
         final List<String> events = new ArrayList<>();
         boolean failAck;
         boolean exportable = true;
+        boolean legacyArtifacts;
         String phase = "completed";
 
         ConnectedEnrollment resume() {
@@ -146,10 +165,23 @@ public final class ConnectedEnrollmentTest {
                     }
                     return new PairRpc.Result("operation_status", status);
                 case "pair_artifacts":
+                    assertEquals("enrollment_v1", value.getString("accept_artifacts"));
                     events.add("artifacts");
-                    return new PairRpc.Result("artifacts", new JSONObject().put("receipt",
-                            new JSONObject().put("transcript_sha256", DIGEST)
-                                    .put("remote_peer", "remote-peer")));
+                    JSONObject receipt = new JSONObject().put("transcript_sha256", DIGEST)
+                            .put("remote_peer", "remote-peer").put("network_name", "network")
+                            .put("local_peer", "phone-peer").put("role", "inviter")
+                            .put("completed_at_unix_seconds", 1700000000L);
+                    JSONObject artifacts = new JSONObject().put("assigned_vpn_ip", "192.0.2.1")
+                            .put("additional_local_routes", new JSONArray())
+                            .put("peer", new JSONObject().put("id", "remote-peer"))
+                            .put("member_records", new JSONArray())
+                            .put("membership_key_file", JSONObject.NULL);
+                    if (legacyArtifacts) {
+                        artifacts.put("instance_name", "network").put("network_name", "network")
+                                .put("local_peer", "phone-peer");
+                        artifacts = new JSONObject().put("nix", artifacts);
+                    }
+                    return new PairRpc.Result("artifacts", artifacts.put("receipt", receipt));
                 case "pair_acknowledge":
                     assertEquals(DIGEST, params.getString("transcript_sha256"));
                     events.add("ack");
@@ -166,6 +198,10 @@ public final class ConnectedEnrollmentTest {
             assertEquals("original config", config);
             assertEquals("/private/runtime", directory);
             assertEquals(DIGEST, artifacts.getJSONObject("receipt").getString("transcript_sha256"));
+            assertEquals(legacyArtifacts, artifacts.has("nix"));
+            JSONObject enrollment = legacyArtifacts ? artifacts.getJSONObject("nix") : artifacts;
+            assertEquals("192.0.2.1", enrollment.getString("assigned_vpn_ip"));
+            assertEquals("remote-peer", enrollment.getJSONObject("peer").getString("id"));
             events.add("apply");
             JSONObject cidr = new JSONObject().put("address", "192.0.2.1").put("prefix_length", 32);
             return AndroidProfile.fromNative(new JSONObject().put("config_json", "paired config")

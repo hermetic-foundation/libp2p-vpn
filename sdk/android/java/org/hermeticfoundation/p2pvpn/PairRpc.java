@@ -67,9 +67,9 @@ final class PairRpc {
     }
 
     static String artifacts(String operationId) {
-        return request(
-                "pair_artifacts",
-                "{\"operation_id\":" + JsonStrings.quote(operationId) + "}");
+        return "{\"method\":\"pair_artifacts\",\"params\":{\"operation_id\":"
+                + JsonStrings.quote(operationId)
+                + "},\"accept_artifacts\":\"enrollment_v1\"}";
     }
 
     static String acknowledge(String operationId, String transcriptSha256) {
