@@ -80,9 +80,31 @@ pub struct PairRpcRequestEnvelope {
 }
 
 #[derive(Serialize)]
-struct PairRpcRequestEnvelopeRef<'a> {
+struct PairRpcRequestEnvelopeRef<'a, R> {
     version: u8,
-    request: &'a PairRpcRequest,
+    request: &'a R,
+}
+
+/// A request with an optional artifact preference. Old rpc-v1 daemons ignore
+/// the preference and answer the same request in the original format.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PairRpcCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accept_artifacts: Option<ArtifactFormat>,
+    #[serde(flatten)]
+    request: PairRpcRequest,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ArtifactFormat {
+    EnrollmentV1,
+}
+
+#[derive(Deserialize)]
+struct IncomingPairRpc {
+    version: u8,
+    request: PairRpcCall,
 }
 
 impl PairRpcRequestEnvelope {
@@ -227,10 +249,13 @@ pub enum PairRpcRejectionReason {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PairRpcResponseEnvelope {
+pub struct PairRpcResponse<O> {
     pub version: u8,
-    pub outcome: PairRpcOutcome,
+    pub outcome: O,
 }
+
+pub type PairRpcResponseEnvelope = PairRpcResponse<PairRpcOutcome>;
+pub type EnrollmentResponse = PairRpcResponse<EnrollmentOutcome>;
 
 impl PairRpcResponseEnvelope {
     #[must_use]
@@ -246,11 +271,7 @@ impl PairRpcResponseEnvelope {
         Self {
             version: PAIR_RPC_VERSION,
             outcome: PairRpcOutcome::Error {
-                error: PairRpcError {
-                    code,
-                    message: message.into(),
-                    retryable,
-                },
+                error: PairRpcError::new(code, message, retryable),
             },
         }
     }
@@ -276,6 +297,67 @@ pub enum PairRpcResult {
     ActionAccepted(Box<PairRpcOperationStatus>),
     Artifacts(Box<PairRpcCompletionArtifacts>),
     Acknowledged(PairRpcReceipt),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum EnrollmentOutcome {
+    Ok { result: EnrollmentResult },
+    Error { error: PairRpcError },
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum EnrollmentResult {
+    Artifacts(Box<EnrollmentArtifacts>),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum PairRpcReply {
+    Enrollment(EnrollmentResponse),
+    Original(PairRpcResponseEnvelope),
+}
+
+impl EnrollmentResponse {
+    pub(crate) fn from_completion(completion: Result<EnrollmentArtifacts, PairRpcError>) -> Self {
+        let reply = Self::enrollment(completion);
+        match serde_json::to_vec(&reply) {
+            Ok(bytes) if bytes.len() <= MAX_PAIR_RPC_RESPONSE_LEN => reply,
+            Ok(_) => Self::enrollment(Err(PairRpcError::new(
+                PairRpcErrorCode::ResponseTooLarge,
+                "pair RPC response exceeds the 256 KiB limit",
+                false,
+            ))),
+            Err(error) => Self::enrollment(Err(PairRpcError::new(
+                PairRpcErrorCode::Internal,
+                format!("pair RPC response encoding failed: {error}"),
+                false,
+            ))),
+        }
+    }
+
+    pub fn into_result(self) -> Result<EnrollmentArtifacts, PairRpcError> {
+        match self.outcome {
+            EnrollmentOutcome::Ok {
+                result: EnrollmentResult::Artifacts(artifacts),
+            } => Ok(*artifacts),
+            EnrollmentOutcome::Error { error } => Err(error),
+        }
+    }
+
+    pub(crate) fn enrollment(result: Result<EnrollmentArtifacts, PairRpcError>) -> Self {
+        let outcome = match result {
+            Ok(artifacts) => EnrollmentOutcome::Ok {
+                result: EnrollmentResult::Artifacts(Box::new(artifacts)),
+            },
+            Err(error) => EnrollmentOutcome::Error { error },
+        };
+        Self {
+            version: PAIR_RPC_VERSION,
+            outcome,
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -441,6 +523,16 @@ pub struct PairRpcError {
     pub retryable: bool,
 }
 
+impl PairRpcError {
+    pub(crate) fn new(code: PairRpcErrorCode, message: impl Into<String>, retryable: bool) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            retryable,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PairRpcErrorCode {
@@ -540,6 +632,13 @@ pub struct RuntimeNetworkChange {
 #[derive(Clone, Debug)]
 pub struct RuntimeControlHandle {
     tx: mpsc::Sender<RuntimeControlRequest>,
+    enrollment: std::sync::Arc<std::sync::OnceLock<mpsc::Sender<EnrollmentRequest>>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct EnrollmentRequest {
+    pub operation_id: String,
+    pub respond_to: oneshot::Sender<EnrollmentResponse>,
 }
 
 /// Runtime-owned side of an in-process control channel.
@@ -553,7 +652,10 @@ pub struct RuntimeControlReceiver {
 #[must_use]
 pub fn runtime_control_channel() -> (RuntimeControlHandle, RuntimeControlReceiver) {
     let (tx, rx) = mpsc::channel(REQUEST_CHANNEL);
-    let handle = RuntimeControlHandle { tx };
+    let handle = RuntimeControlHandle {
+        tx,
+        enrollment: Default::default(),
+    };
     let receiver = RuntimeControlReceiver {
         handle: handle.clone(),
         rx,
@@ -720,18 +822,7 @@ impl RuntimeControlHandle {
     }
 
     pub async fn pair_rpc(&self, request: PairRpcRequest) -> io::Result<PairRpcResponseEnvelope> {
-        let encoded_len = serde_json::to_vec(&PairRpcRequestEnvelopeRef {
-            version: PAIR_RPC_VERSION,
-            request: &request,
-        })
-        .map_err(invalid_data)?
-        .len();
-        if encoded_len > MAX_PAIR_RPC_REQUEST_LEN {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "pair RPC request exceeds the 64 KiB limit",
-            ));
-        }
+        check_pair_request_size(&request)?;
 
         let (respond_to, response) = oneshot::channel();
         self.send(RuntimeControlRequest::PairRpc {
@@ -750,6 +841,38 @@ impl RuntimeControlHandle {
         Ok(response)
     }
 
+    pub async fn pair_enrollment(&self, operation_id: &str) -> io::Result<EnrollmentResponse> {
+        let request = PairRpcRequest::PairArtifacts {
+            operation_id: operation_id.to_owned(),
+        };
+        let Some(tx) = self.enrollment.get() else {
+            // Standalone control receivers implement the original Rust API.
+            return self.pair_rpc(request).await?.try_into();
+        };
+        check_pair_request_size(&request)?;
+        let (respond_to, response) = oneshot::channel();
+        tx.send(EnrollmentRequest {
+            operation_id: operation_id.to_owned(),
+            respond_to,
+        })
+        .await
+        .map_err(|_| runtime_stopped())?;
+        response.await.map_err(|_| runtime_response_dropped())
+    }
+
+    pub async fn pair_rpc_call(&self, call: PairRpcCall) -> io::Result<PairRpcReply> {
+        match (call.request, call.accept_artifacts) {
+            (
+                PairRpcRequest::PairArtifacts { operation_id },
+                Some(ArtifactFormat::EnrollmentV1),
+            ) => self
+                .pair_enrollment(&operation_id)
+                .await
+                .map(PairRpcReply::Enrollment),
+            (request, _) => self.pair_rpc(request).await.map(PairRpcReply::Original),
+        }
+    }
+
     async fn request_lines(
         &self,
         request: impl FnOnce(oneshot::Sender<Vec<String>>) -> RuntimeControlRequest,
@@ -764,7 +887,31 @@ impl RuntimeControlHandle {
     }
 }
 
+fn check_pair_request_size(request: &PairRpcRequest) -> io::Result<()> {
+    let encoded_len = serde_json::to_vec(&PairRpcRequestEnvelopeRef {
+        version: PAIR_RPC_VERSION,
+        request,
+    })
+    .map_err(invalid_data)?
+    .len();
+    if encoded_len > MAX_PAIR_RPC_REQUEST_LEN {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pair RPC request exceeds the 64 KiB limit",
+        ));
+    }
+    Ok(())
+}
+
 impl RuntimeControlReceiver {
+    pub(crate) fn enable_enrollment(&self) -> mpsc::Receiver<EnrollmentRequest> {
+        let (tx, rx) = mpsc::channel(REQUEST_CHANNEL);
+        self.handle
+            .enrollment
+            .set(tx)
+            .expect("one enrollment receiver per runtime");
+        rx
+    }
     #[must_use]
     pub fn handle(&self) -> RuntimeControlHandle {
         self.handle.clone()
@@ -802,7 +949,13 @@ impl ControlSocket {
         let path = path.into();
         let listener = LocalListener::bind(&path)?;
         let (tx, rx) = mpsc::channel(REQUEST_CHANNEL);
-        let task = tokio::spawn(serve(listener, tx));
+        let task = tokio::spawn(serve(
+            listener,
+            RuntimeControlHandle {
+                tx,
+                enrollment: Default::default(),
+            },
+        ));
 
         Ok((Self { path, task }, rx))
     }
@@ -814,7 +967,7 @@ impl ControlSocket {
     ) -> io::Result<Self> {
         let path = path.into();
         let listener = LocalListener::bind(&path)?;
-        let task = tokio::spawn(serve(listener, handle.tx.clone()));
+        let task = tokio::spawn(serve(listener, handle.clone()));
 
         Ok(Self { path, task })
     }
@@ -840,13 +993,13 @@ impl Drop for ControlSocket {
     }
 }
 
-async fn serve(listener: LocalListener, tx: mpsc::Sender<RuntimeControlRequest>) {
+async fn serve(listener: LocalListener, handle: RuntimeControlHandle) {
     loop {
         match listener.accept().await {
             Ok((stream, _address)) => {
-                let tx = tx.clone();
+                let handle = handle.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = handle_connection(stream, tx).await {
+                    if let Err(error) = handle_connection(stream, handle).await {
                         eprintln!("control socket request failed: {error}");
                     }
                 });
@@ -861,8 +1014,9 @@ async fn serve(listener: LocalListener, tx: mpsc::Sender<RuntimeControlRequest>)
 
 async fn handle_connection(
     mut stream: LocalStream,
-    tx: mpsc::Sender<RuntimeControlRequest>,
+    handle: RuntimeControlHandle,
 ) -> io::Result<()> {
+    let tx = &handle.tx;
     let header = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         read_bounded_request(&mut stream),
@@ -870,10 +1024,10 @@ async fn handle_connection(
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control request header timed out"))??;
     if header == NETWORK_PEERS_REQUEST {
-        return handle_network_peers_connection(&mut stream, &tx).await;
+        return handle_network_peers_connection(&mut stream, tx).await;
     }
     if header == MEMBERSHIP_RESIGN_REQUEST {
-        return handle_membership_mutation_connection(&mut stream, &tx, None).await;
+        return handle_membership_mutation_connection(&mut stream, tx, None).await;
     }
     if let Some(body) = header.strip_prefix(MEMBERSHIP_MIGRATION_PREFIX) {
         let request = match serde_json::from_slice::<MembershipMigrationRequest>(body) {
@@ -926,7 +1080,7 @@ async fn handle_connection(
                 .await?;
             return Ok(());
         };
-        return handle_membership_mutation_connection(&mut stream, &tx, Some(member_peer)).await;
+        return handle_membership_mutation_connection(&mut stream, tx, Some(member_peer)).await;
     }
     let request = match header.as_slice() {
         STATUS_REQUEST => RequestKind::Status,
@@ -953,7 +1107,7 @@ async fn handle_connection(
             RequestKind::Dns(request)
         }
         header if header.starts_with(b"rpc-v1") => {
-            return handle_pair_rpc_connection(&mut stream, &tx, header).await;
+            return handle_pair_rpc_connection(&mut stream, &handle, header).await;
         }
         _ => {
             stream.write_all(b"error unsupported request\n").await?;
@@ -961,7 +1115,7 @@ async fn handle_connection(
         }
     };
 
-    handle_legacy_connection(&mut stream, &tx, request).await
+    handle_legacy_connection(&mut stream, tx, request).await
 }
 
 async fn handle_membership_mutation_connection(
@@ -1130,7 +1284,7 @@ async fn handle_legacy_connection(
 
 async fn handle_pair_rpc_connection(
     stream: &mut LocalStream,
-    tx: &mpsc::Sender<RuntimeControlRequest>,
+    handle: &RuntimeControlHandle,
     header: &[u8],
 ) -> io::Result<()> {
     let length = match parse_pair_rpc_frame_length(header, MAX_PAIR_RPC_REQUEST_LEN) {
@@ -1180,7 +1334,7 @@ async fn handle_pair_rpc_connection(
         )
         .await;
     }
-    let envelope: PairRpcRequestEnvelope = match serde_json::from_slice(&body) {
+    let envelope: IncomingPairRpc = match serde_json::from_slice(&body) {
         Ok(envelope) => envelope,
         Err(_) => {
             return write_pair_rpc_response(
@@ -1206,23 +1360,13 @@ async fn handle_pair_rpc_connection(
         .await;
     }
 
-    let (respond_to, response) = oneshot::channel();
-    tx.send(RuntimeControlRequest::PairRpc {
-        request: envelope.request,
-        respond_to,
-    })
-    .await
-    .map_err(|_| runtime_stopped())?;
-    let response = response
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "runtime response dropped"))?;
-
+    let response = handle.pair_rpc_call(envelope.request).await?;
     write_pair_rpc_response(stream, &response).await
 }
 
 async fn write_pair_rpc_response(
     stream: &mut LocalStream,
-    response: &PairRpcResponseEnvelope,
+    response: &impl Serialize,
 ) -> io::Result<()> {
     let mut body = serde_json::to_vec(response).map_err(invalid_data)?;
     if body.len() > MAX_PAIR_RPC_RESPONSE_LEN {
@@ -1602,6 +1746,37 @@ pub async fn query_pair_rpc(
             "unsupported pair RPC API version".to_owned(),
         ));
     }
+    exchange_pair_rpc(path, timeout, request).await
+}
+
+/// Fetch enrollment once, accepting both neutral and original rpc-v1 replies.
+pub async fn query_pair_enrollment(
+    path: &Path,
+    timeout: std::time::Duration,
+    operation_id: &str,
+) -> Result<EnrollmentResponse, PairRpcQueryError> {
+    let call = PairRpcCall {
+        request: PairRpcRequest::PairArtifacts {
+            operation_id: operation_id.to_owned(),
+        },
+        accept_artifacts: Some(ArtifactFormat::EnrollmentV1),
+    };
+    exchange_pair_rpc(
+        path,
+        timeout,
+        &PairRpcRequestEnvelopeRef {
+            version: PAIR_RPC_VERSION,
+            request: &call,
+        },
+    )
+    .await
+}
+
+async fn exchange_pair_rpc<A: serde::de::DeserializeOwned>(
+    path: &Path,
+    timeout: std::time::Duration,
+    request: &impl Serialize,
+) -> Result<PairRpcResponse<A>, PairRpcQueryError> {
     let body = serde_json::to_vec(request)
         .map_err(|error| PairRpcQueryError::InvalidRequest(error.to_string()))?;
     if body.len() > MAX_PAIR_RPC_REQUEST_LEN {
@@ -1637,7 +1812,7 @@ pub async fn query_pair_rpc(
     tokio::time::timeout(timeout, stream.read_exact(&mut response_body))
         .await
         .map_err(|_| PairRpcQueryError::TimedOut)??;
-    let response: PairRpcResponseEnvelope = serde_json::from_slice(&response_body)
+    let response: PairRpcResponse<A> = serde_json::from_slice(&response_body)
         .map_err(|error| PairRpcQueryError::InvalidResponse(error.to_string()))?;
     if response.version != PAIR_RPC_VERSION {
         return Err(PairRpcQueryError::InvalidResponse(
@@ -2073,6 +2248,13 @@ mod tests {
 
         assert!(!format!("{request:?}").contains(code));
         assert!(!format!("{response:?}").contains(code));
+        let call: PairRpcCall =
+            serde_json::from_value(serde_json::to_value(&request.request).unwrap()).unwrap();
+        let reply = PairRpcReply::Original(response.clone());
+        assert!(!format!("{call:?}").contains(code));
+        assert!(!format!("{reply:?}").contains(code));
+        assert!(serde_json::to_string(&call).unwrap().contains(code));
+        assert!(serde_json::to_string(&reply).unwrap().contains(code));
         assert!(
             serde_json::to_string(&request)
                 .expect("request JSON")
@@ -2923,6 +3105,105 @@ mod tests {
         );
 
         responder.await.expect("responder");
+        drop(socket);
+    }
+
+    #[tokio::test]
+    async fn pair_rpc_enrollment_uses_the_neutral_runtime_and_bounds_replies() {
+        let (handle, receiver) = runtime_control_channel();
+        let mut pending = receiver.enable_enrollment();
+        let path = test_socket_path("native-enrollment");
+        let _socket = ControlSocket::bind_with_handle(&path, &handle).unwrap();
+        let responder = tokio::spawn(async move {
+            let request = pending.recv().await.unwrap();
+            assert_eq!(request.operation_id, "op");
+            let mut enrollment = EnrollmentArtifacts::try_from(completion_artifacts()).unwrap();
+            enrollment.peer.name = Some("x".repeat(MAX_PAIR_RPC_RESPONSE_LEN));
+            request
+                .respond_to
+                .send(EnrollmentResponse::from_completion(Ok(enrollment)))
+                .unwrap();
+        });
+        let reply = query_pair_enrollment(&path, std::time::Duration::from_secs(2), "op")
+            .await
+            .unwrap();
+        assert_eq!(
+            reply.into_result().unwrap_err().code,
+            PairRpcErrorCode::ResponseTooLarge
+        );
+        responder.await.unwrap();
+    }
+
+    #[test]
+    fn pair_rpc_original_variants_can_still_be_imported_and_constructed_without_type_hints() {
+        use PairRpcOutcome::Error;
+        use PairRpcResult::Acknowledged;
+        let result = Acknowledged(completion_artifacts().receipt);
+        let outcome = Error {
+            error: PairRpcError::new(PairRpcErrorCode::NotFound, "missing", false),
+        };
+        assert_eq!(
+            serde_json::to_value(result).unwrap()["kind"],
+            "acknowledged"
+        );
+        assert_eq!(serde_json::to_value(outcome).unwrap()["status"], "error");
+    }
+
+    #[tokio::test]
+    async fn pair_rpc_socket_negotiates_enrollment_without_changing_legacy_frames() {
+        let path = test_socket_path("rpc-enrollment");
+        let (socket, mut rx) = ControlSocket::bind(&path).unwrap();
+        let request = PairRpcRequest::PairArtifacts {
+            operation_id: "op".to_owned(),
+        };
+        let expected = request.clone();
+        let legacy = completion_artifacts();
+        let enrollment = EnrollmentArtifacts::try_from(legacy.clone()).unwrap();
+        let reply = PairRpcResponseEnvelope::ok(PairRpcResult::Artifacts(Box::new(legacy.clone())));
+        let responder = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Some(RuntimeControlRequest::PairRpc {
+                    request,
+                    respond_to,
+                }) = rx.recv().await
+                else {
+                    panic!("expected artifact request");
+                };
+                assert_eq!(request, expected);
+                respond_to.send(reply.clone()).unwrap();
+            }
+        });
+
+        let old = PairRpcRequestEnvelope::new(request);
+        let frame = raw_exchange(&path, &framed_request(&old)).await;
+        let bytes = serde_json::to_vec(&PairRpcResponseEnvelope::ok(PairRpcResult::Artifacts(
+            Box::new(legacy),
+        )))
+        .unwrap();
+        assert_eq!(
+            frame,
+            [format!("rpc-v1 {}\n", bytes.len()).as_bytes(), &bytes].concat()
+        );
+
+        let mut opted_in = serde_json::to_value(&old).unwrap();
+        opted_in["request"]["accept_artifacts"] = "enrollment_v1".into();
+        let bytes = serde_json::to_vec(&opted_in).unwrap();
+        let frame = raw_exchange(
+            &path,
+            &[format!("rpc-v1 {}\n", bytes.len()).as_bytes(), &bytes].concat(),
+        )
+        .await;
+        let body = frame.splitn(2, |b| *b == b'\n').nth(1).unwrap();
+        let value: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(
+            value["outcome"]["result"]["value"],
+            serde_json::to_value(&enrollment).unwrap()
+        );
+        let actual = query_pair_enrollment(&path, std::time::Duration::from_secs(1), "op")
+            .await
+            .unwrap();
+        assert_eq!(actual, EnrollmentResponse::enrollment(Ok(enrollment)));
+        responder.await.unwrap();
         drop(socket);
     }
 

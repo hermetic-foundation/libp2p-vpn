@@ -99,13 +99,14 @@ use crate::{
             validate_membership_records_page,
         },
         control_socket::{
-            ControlSocket, DnsControlRequest, EnrollmentArtifacts, MAX_PAIR_RPC_RESPONSE_LEN,
-            MembershipMutationResult, PairRpcCandidate, PairRpcCompletionArtifacts,
-            PairRpcDiagnostics, PairRpcDiscoveryStage, PairRpcErrorCode, PairRpcFailure,
-            PairRpcFailureCode, PairRpcJoinStarted, PairRpcOpenStarted, PairRpcOperationStatus,
-            PairRpcPeer, PairRpcPhase, PairRpcReceipt, PairRpcRequest, PairRpcResponseEnvelope,
-            PairRpcResult, PairRpcRole, PairRpcRoute, PairRpcTransport, RuntimeControlReceiver,
-            RuntimeControlRequest, RuntimeNetworkChange, runtime_control_channel,
+            ControlSocket, DnsControlRequest, EnrollmentArtifacts, EnrollmentResponse,
+            MAX_PAIR_RPC_RESPONSE_LEN, MembershipMutationResult, PairRpcCandidate,
+            PairRpcDiagnostics, PairRpcDiscoveryStage, PairRpcError, PairRpcErrorCode,
+            PairRpcFailure, PairRpcFailureCode, PairRpcJoinStarted, PairRpcOpenStarted,
+            PairRpcOperationStatus, PairRpcPeer, PairRpcPhase, PairRpcReceipt, PairRpcRequest,
+            PairRpcResponseEnvelope, PairRpcResult, PairRpcRole, PairRpcRoute, PairRpcTransport,
+            RuntimeControlReceiver, RuntimeControlRequest, RuntimeNetworkChange,
+            runtime_control_channel,
         },
         dns::{DnsRuntime, DnsRuntimeError},
         forward::{
@@ -2247,6 +2248,9 @@ where
         }
     }
     let _control_socket_guard = control_socket_guard;
+    let mut enrollment_rx = control_rx
+        .as_ref()
+        .map(RuntimeControlReceiver::enable_enrollment);
 
     log_startup_status(node.startup);
     log_packet_plane_status(packet_plane.snapshot());
@@ -3537,6 +3541,16 @@ where
                     auto_relay: &auto_relay,
                     now: Instant::now(),
                 });
+            }
+            Some(request) = async {
+                enrollment_rx.as_mut().expect("enrollment receiver is present").recv().await
+            }, if enrollment_rx.is_some() => {
+                let result = pairing_rpc_completion_artifacts(
+                    &code_pairing_sessions, &request.operation_id, &local_capabilities.network_name,
+                    &node.identity.peer_id, forwarder.member_records(), pairing_state_store.as_ref(),
+                );
+                let _ = request.respond_to.send(EnrollmentResponse::from_completion(result));
+                runtime_data_priority.record_other();
             }
             Some(request) = async {
                 control_rx
@@ -6849,9 +6863,8 @@ fn handle_pair_rpc_request(
             forwarder.member_records(),
             store,
         )
-        .map(|artifacts| {
-            PairRpcResult::Artifacts(Box::new(PairRpcCompletionArtifacts::from(artifacts)))
-        }),
+        .map(|artifacts| PairRpcResult::Artifacts(Box::new(artifacts.into())))
+        .map_err(|error| pair_rpc_error(error.code, error.message, error.retryable)),
         PairRpcRequest::PairAcknowledge {
             operation_id,
             transcript_sha256,
@@ -7213,30 +7226,37 @@ fn pairing_rpc_completion_artifacts(
     local_peer: &str,
     current_member_records: &[SignedMembershipRecord],
     store: Option<&PairingStateStore>,
-) -> Result<EnrollmentArtifacts, PairRpcResponseEnvelope> {
+) -> Result<EnrollmentArtifacts, PairRpcError> {
+    let store = store.ok_or_else(|| {
+        PairRpcError::new(
+            PairRpcErrorCode::Unavailable,
+            "code pairing requires a durable daemon state path",
+            false,
+        )
+    })?;
     if sessions.receipt(operation_id).is_some() {
-        return Err(pair_rpc_error(
+        return Err(PairRpcError::new(
             PairRpcErrorCode::InvalidState,
             "pairing artifacts were already acknowledged and compacted",
             false,
         ));
     }
     let enrollment = sessions.enrollment(operation_id).ok_or_else(|| {
-        pair_rpc_error(
+        PairRpcError::new(
             PairRpcErrorCode::NotFound,
             "pairing enrollment was not found",
             false,
         )
     })?;
     if enrollment.state != PairingEnrollmentState::Applied {
-        return Err(pair_rpc_error(
+        return Err(PairRpcError::new(
             PairRpcErrorCode::InvalidState,
             "pairing operation is not complete",
             false,
         ));
     }
     if enrollment.transcript_sha256.is_empty() {
-        return Err(pair_rpc_error(
+        return Err(PairRpcError::new(
             PairRpcErrorCode::Unavailable,
             "legacy pairing enrollment has no authenticated transcript receipt",
             false,
@@ -7245,14 +7265,14 @@ fn pairing_rpc_completion_artifacts(
 
     let response = &enrollment.response.payload;
     if response.checkpoint.is_some() {
-        return Err(pair_rpc_error(
+        return Err(PairRpcError::new(
             PairRpcErrorCode::Unavailable,
             "checkpoint pairing configuration export is not implemented; legacy membership artifacts are unsafe for this enrollment",
             false,
         ));
     }
     if response.network_name != network_name {
-        return Err(pair_rpc_error(
+        return Err(PairRpcError::new(
             PairRpcErrorCode::Internal,
             "pairing enrollment belongs to a different network",
             false,
@@ -7273,14 +7293,14 @@ fn pairing_rpc_completion_artifacts(
         ),
     };
     if expected_local != local_peer {
-        return Err(pair_rpc_error(
+        return Err(PairRpcError::new(
             PairRpcErrorCode::Internal,
             "pairing enrollment does not match the daemon identity",
             false,
         ));
     }
     if !pairing_rpc_artifacts_ready(sessions, operation_id) {
-        return Err(pair_rpc_error(
+        return Err(PairRpcError::new(
             PairRpcErrorCode::InvalidState,
             "pairing operation completion does not match its durable enrollment",
             false,
@@ -7290,7 +7310,7 @@ fn pairing_rpc_completion_artifacts(
     let mut artifact_member_records = current_member_records.to_vec();
     for record in &response.member_records {
         upsert_pairing_snapshot_record(&mut artifact_member_records, record).map_err(|error| {
-            pair_rpc_error(
+            PairRpcError::new(
                 PairRpcErrorCode::Internal,
                 format!("pairing membership snapshot conflicts: {error:?}"),
                 false,
@@ -7309,18 +7329,15 @@ fn pairing_rpc_completion_artifacts(
             .membership_key
             .as_deref()
             .map(|membership_key| {
-                let store = store.ok_or_else(|| {
-                    pair_rpc_error(
-                        PairRpcErrorCode::Unavailable,
-                        "pairing membership key requires a durable daemon state path",
+                let path = store.save_membership_key(membership_key).map_err(|error| {
+                    PairRpcError::new(
+                        PairRpcErrorCode::Internal,
+                        format!("{:?}", RunnerError::from(error)),
                         false,
                     )
                 })?;
-                let path = store
-                    .save_membership_key(membership_key)
-                    .map_err(|error| runner_error_pair_rpc(error.into()))?;
                 path.to_str().map(str::to_owned).ok_or_else(|| {
-                    pair_rpc_error(
+                    PairRpcError::new(
                         PairRpcErrorCode::Internal,
                         "managed membership key path is not valid UTF-8",
                         false,
@@ -8421,13 +8438,11 @@ fn handle_runtime_control_request(
         }
         RuntimeControlRequest::PairRpc { respond_to, .. } => {
             if respond_to
-                .send(
-                    crate::runtime::control_socket::PairRpcResponseEnvelope::error(
-                        crate::runtime::control_socket::PairRpcErrorCode::Unavailable,
-                        "pairing control is not initialized",
-                        true,
-                    ),
-                )
+                .send(PairRpcResponseEnvelope::error(
+                    crate::runtime::control_socket::PairRpcErrorCode::Unavailable,
+                    "pairing control is not initialized",
+                    true,
+                ))
                 .is_err()
             {
                 eprintln!("control socket pair RPC response receiver dropped");
@@ -31882,14 +31897,7 @@ mod tests {
             Some(&fixture.pairing_store),
         )
         .unwrap_err();
-        assert!(
-            matches!(
-                result.outcome,
-                crate::runtime::control_socket::PairRpcOutcome::Error { ref error }
-                    if error.code == PairRpcErrorCode::Unavailable
-            ),
-            "{result:?}"
-        );
+        assert_eq!(result.code, PairRpcErrorCode::Unavailable);
         assert!(!fixture.directory.join("membership-key").exists());
     }
 
@@ -36017,26 +36025,23 @@ mod tests {
             Some(&store),
         )
         .expect("completion artifacts");
-        let artifacts = PairRpcCompletionArtifacts::from(artifacts);
 
         assert_eq!(artifacts.receipt.role, PairRpcRole::Inviter);
         assert_eq!(artifacts.receipt.local_peer, inviter.peer_id);
         assert_eq!(artifacts.receipt.remote_peer, joiner.peer_id);
         assert_eq!(artifacts.receipt.transcript_sha256, transcript_sha256);
         assert_eq!(artifacts.receipt.completed_at_unix_seconds, 1_020);
-        assert_eq!(artifacts.nix.instance_name, "lab");
-        assert_eq!(artifacts.nix.peer.id, artifacts.receipt.remote_peer);
-        assert_eq!(artifacts.nix.peer.vpn_ip.as_deref(), Some("10.42.0.2"));
-        assert!(artifacts.nix.peer.routes.is_empty());
-        assert_eq!(artifacts.nix.member_records.len(), 3);
+        assert_eq!(artifacts.peer.id, artifacts.receipt.remote_peer);
+        assert_eq!(artifacts.peer.vpn_ip.as_deref(), Some("10.42.0.2"));
+        assert!(artifacts.peer.routes.is_empty());
+        assert_eq!(artifacts.member_records.len(), 3);
         assert!(
             artifacts
-                .nix
                 .member_records
                 .iter()
                 .any(|record| { record.payload.member_peer == existing_member.peer_id })
         );
-        assert!(artifacts.nix.membership_key_file.is_none());
+        assert!(artifacts.membership_key_file.is_none());
         assert!(
             pairing_rpc_status(&sessions, &operation_id, "lab", &inviter.peer_id)
                 .expect("completed status")
@@ -36074,9 +36079,6 @@ mod tests {
             Some(&store),
         )
         .expect_err("acknowledged artifacts are compacted");
-        let crate::runtime::control_socket::PairRpcOutcome::Error { error } = error.outcome else {
-            panic!("expected compacted artifact error");
-        };
         assert_eq!(error.code, PairRpcErrorCode::InvalidState);
         fs::remove_dir_all(state_path.parent().expect("state directory"))
             .expect("remove test state");
@@ -36171,18 +36173,16 @@ mod tests {
             Some(&store),
         )
         .expect("joiner artifacts");
-        let artifacts = PairRpcCompletionArtifacts::from(artifacts);
 
         assert_eq!(artifacts.receipt.role, PairRpcRole::Joiner);
         assert_eq!(artifacts.receipt.remote_peer, inviter.peer_id);
         assert_eq!(artifacts.receipt.transcript_sha256, transcript_sha256);
         assert_eq!(artifacts.receipt.completed_at_unix_seconds, 1_020);
-        assert_eq!(artifacts.nix.assigned_vpn_ip.as_deref(), Some("10.42.0.2"));
-        assert!(artifacts.nix.additional_local_routes.is_empty());
-        assert_eq!(artifacts.nix.peer.id, artifacts.receipt.remote_peer);
-        assert!(artifacts.nix.peer.vpn_ip.is_none());
+        assert_eq!(artifacts.assigned_vpn_ip.as_deref(), Some("10.42.0.2"));
+        assert!(artifacts.additional_local_routes.is_empty());
+        assert_eq!(artifacts.peer.id, artifacts.receipt.remote_peer);
+        assert!(artifacts.peer.vpn_ip.is_none());
         let membership_key_file = artifacts
-            .nix
             .membership_key_file
             .as_deref()
             .expect("managed membership key path");
@@ -36190,7 +36190,7 @@ mod tests {
             fs::read_to_string(membership_key_file).expect("managed membership key"),
             format!("{membership_key}\n")
         );
-        assert_eq!(artifacts.nix.member_records.len(), 2);
+        assert_eq!(artifacts.member_records.len(), 2);
         fs::remove_dir_all(state_path.parent().expect("state directory"))
             .expect("remove test state");
 

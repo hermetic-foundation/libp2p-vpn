@@ -1,6 +1,7 @@
 //! The original rpc-v1 artifact encoding. Only unnegotiated callers need this layout.
 use super::{
-    EnrollmentArtifacts, PairRpcMembershipRole, PairRpcPeer, PairRpcReceipt, PairRpcRoute,
+    EnrollmentArtifacts, EnrollmentResponse, PairRpcMembershipRole, PairRpcOutcome, PairRpcPeer,
+    PairRpcReceipt, PairRpcResponseEnvelope, PairRpcResult, PairRpcRoute,
 };
 use crate::membership::{MembershipRecordPayload, SignedMembershipRecord};
 use serde::{Deserialize, Serialize};
@@ -53,6 +54,21 @@ pub struct PairRpcMembershipRecordPayload {
     pub issued_at_unix_seconds: u64,
     #[serde(default)]
     pub expires_at_unix_seconds: Option<u64>,
+}
+
+impl TryFrom<PairRpcResponseEnvelope> for EnrollmentResponse {
+    type Error = std::io::Error;
+
+    fn try_from(response: PairRpcResponseEnvelope) -> Result<Self, Self::Error> {
+        let value = match response.outcome {
+            PairRpcOutcome::Ok {
+                result: PairRpcResult::Artifacts(artifacts),
+            } => Ok(EnrollmentArtifacts::try_from(*artifacts).map_err(super::invalid_data)?),
+            PairRpcOutcome::Error { error } => Err(error),
+            _ => return Err(super::invalid_data("expected pairing artifacts")),
+        };
+        Ok(Self::enrollment(value))
+    }
 }
 
 impl TryFrom<PairRpcCompletionArtifacts> for EnrollmentArtifacts {
