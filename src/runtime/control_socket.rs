@@ -1,5 +1,10 @@
+mod artifacts_v1;
 mod enrollment;
-pub use enrollment::{EnrollmentArtifacts, default_pairing_instance_name};
+pub use artifacts_v1::{
+    PairRpcCompletionArtifacts, PairRpcMembershipRecordPayload, PairRpcNixPlan,
+    PairRpcSignedMembershipRecord, default_pairing_instance_name,
+};
+pub use enrollment::EnrollmentArtifacts;
 mod health;
 pub use health::RuntimeHealth;
 
@@ -407,12 +412,6 @@ pub enum PairRpcFailureCode {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PairRpcCompletionArtifacts {
-    pub receipt: PairRpcReceipt,
-    pub nix: PairRpcNixPlan,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PairRpcReceipt {
     pub network_name: String,
     pub local_peer: String,
@@ -420,22 +419,6 @@ pub struct PairRpcReceipt {
     pub role: PairRpcRole,
     pub transcript_sha256: String,
     pub completed_at_unix_seconds: u64,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PairRpcNixPlan {
-    pub instance_name: String,
-    pub network_name: String,
-    pub local_peer: String,
-    #[serde(default)]
-    pub assigned_vpn_ip: Option<String>,
-    #[serde(default)]
-    pub additional_local_routes: Vec<PairRpcRoute>,
-    pub peer: PairRpcPeer,
-    #[serde(default)]
-    pub member_records: Vec<PairRpcSignedMembershipRecord>,
-    #[serde(default)]
-    pub membership_key_file: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -447,34 +430,6 @@ pub struct PairRpcPeer {
     pub vpn_ip: Option<String>,
     #[serde(default)]
     pub routes: Vec<PairRpcRoute>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PairRpcSignedMembershipRecord {
-    pub payload: PairRpcMembershipRecordPayload,
-    pub signature: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct PairRpcMembershipRecordPayload {
-    pub version: u8,
-    pub network_name: String,
-    pub member_peer: String,
-    pub member_public_key: String,
-    pub issuer_peer: String,
-    pub issuer_public_key: String,
-    pub membership_epoch: u64,
-    pub sequence: u64,
-    pub revoked: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hostname: Option<String>,
-    #[serde(default)]
-    pub roles: Vec<PairRpcMembershipRole>,
-    #[serde(default)]
-    pub route_grants: Vec<PairRpcRoute>,
-    pub issued_at_unix_seconds: u64,
-    #[serde(default)]
-    pub expires_at_unix_seconds: Option<u64>,
 }
 
 pub use crate::membership::MembershipRole as PairRpcMembershipRole;
@@ -1857,6 +1812,32 @@ mod tests {
         let mut wrong = original;
         wrong.nix.peer.id.push('x');
         assert!(EnrollmentArtifacts::try_from(wrong).is_err());
+    }
+
+    #[test]
+    fn pair_rpc_enrollment_reads_both_formats_without_accepting_conflicting_identities() {
+        let legacy = completion_artifacts();
+        let old = serde_json::to_value(&legacy).unwrap();
+        let enrollment: EnrollmentArtifacts = serde_json::from_value(old.clone()).unwrap();
+        let mut current = serde_json::to_value(&enrollment).unwrap();
+        assert!(current.get("nix").is_none());
+        assert!(current.get("instance_name").is_none());
+        assert_eq!(current["peer"], old["nix"]["peer"]);
+        assert_eq!(current["receipt"], old["receipt"]);
+        assert_eq!(
+            serde_json::from_value::<EnrollmentArtifacts>(current.clone()).unwrap(),
+            enrollment
+        );
+        for field in ["network_name", "local_peer", "remote_peer"] {
+            let mut wrong = old.clone();
+            wrong["receipt"][field] = "other".into();
+            assert!(serde_json::from_value::<EnrollmentArtifacts>(wrong).is_err());
+        }
+        current["nix"] = old["nix"].clone();
+        assert!(serde_json::from_value::<EnrollmentArtifacts>(current.clone()).is_err());
+        current.as_object_mut().unwrap().remove("nix");
+        current["peer"]["id"] = "other".into();
+        assert!(serde_json::from_value::<EnrollmentArtifacts>(current).is_err());
     }
 
     fn completion_artifacts() -> PairRpcCompletionArtifacts {
